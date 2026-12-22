@@ -1,0 +1,1074 @@
+"""Unit and integration tests for ai-panel core modules."""
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from ai_panel import ansi_html, detector, sanitizer, skills
+from ai_panel.config import DEFAULT_CONFIG
+from ai_panel.hub import NodeHub
+from ai_panel.notifier import Notifier, should_notify_transition
+from ai_panel.remote import BotOpenAPIAdapter
+from ai_panel.router import CommandRouter, parse_chat_command, parse_duration
+from ai_panel.store import StateStore
+from ai_panel.web import WebConsoleServer, hash_password, verify_password
+from scripts import install_hooks
+
+
+class TestSanitizer(unittest.TestCase):
+    def test_strip_ansi_and_redact(self):
+        raw = "\x1b[32mOK\x1b[0m api_key=sk-1234567890abcdefghijklmnop Bearer eyJhbGciOiJIUzI1NiJ9.payload ghp_1234567890abcdefghij"
+        clean = sanitizer.redact_secrets(sanitizer.strip_ansi(raw))
+        self.assertIn("OK", clean)
+        self.assertNotIn("sk-1234567890", clean)
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", clean)
+        self.assertNotIn("ghp_1234567890", clean)
+        self.assertEqual(clean.count("REDACTED"), 3)
+
+    def test_cjk_display_width_and_pad(self):
+        self.assertEqual(sanitizer.display_width("中文ab"), 6)
+        padded = sanitizer.pad_width("中文", 8)
+        self.assertEqual(sanitizer.display_width(padded), 8)
+        trunc = sanitizer.truncate_width("一二三四五六", 6)
+        self.assertLessEqual(sanitizer.display_width(trunc), 6)
+
+    def test_extract_summary_limits_lines(self):
+        raw = "\n".join("line {}".format(i) for i in range(30))
+        summary = sanitizer.extract_summary(raw, max_lines=5)
+        self.assertEqual(summary.splitlines(), ["line 25", "line 26", "line 27", "line 28", "line 29"])
+
+
+class TestDetector(unittest.TestCase):
+    def test_detect_wrapped_claude_and_codex_and_agy_and_agent(self):
+        self.assertEqual(
+            detector.detect_tool("sh", "", [(1, "claude-wrapper", "/bin/sh /opt/claude-code/bin/claude")]),
+            "claude",
+        )
+        self.assertEqual(
+            detector.detect_tool("codex", "⠼ task", [(2, "codex", "codex resume --last")]),
+            "codex",
+        )
+        self.assertEqual(
+            detector.detect_tool("agy", "", [(3, "agy", "/home/u/.local/opt/antigravity-cli/agy")]),
+            "agy",
+        )
+        self.assertEqual(
+            detector.detect_tool("bash", "", [(4, "cursor-agent", "/home/u/.local/share/cursor-agent/versions/1/cursor-agent")]),
+            "agent",
+        )
+        self.assertIsNone(detector.detect_tool("bash", "", [(5, "bash", "-bash")]))
+
+    def test_infer_status_transitions(self):
+        now = 1000.0
+        # Waiting input beats everything
+        st, h, _ = detector.infer_status("claude", "✳ Done", "Allow once? [Y/n]", now, 8.0, None)
+        self.assertEqual(st, "waiting_input")
+
+        # Braille spinner in title => running
+        st, h, _ = detector.infer_status("codex", "⠦ 转换代码", "working", now, 8.0, None)
+        self.assertEqual(st, "running")
+
+        # Running -> done after idle timeout
+        prev = {
+            "status": "running",
+            "last_output_hash": h,
+            "last_change_at": now - 10.0,
+            "last_hook_at": 0.0,
+            "source": "poll",
+        }
+        st2, _, _ = detector.infer_status("codex", "done title", "working", now, 8.0, prev)
+        self.assertEqual(st2, "done")
+
+        # Running -> error when fatal marker present after idle
+        err_out = "Traceback (most recent call last):\nValueError: boom"
+        err_h = detector.output_hash(err_out)
+        prev_err = dict(prev, last_output_hash=err_h)
+        st3, _, hint = detector.infer_status("codex", "done title", err_out, now, 8.0, prev_err)
+        self.assertEqual(st3, "error")
+        self.assertTrue(bool(hint))
+
+        # Claude ✳ title transitions running -> done promptly
+        claude_out = "all set"
+        claude_h = detector.output_hash(claude_out)
+        prev_c = {
+            "status": "running",
+            "last_output_hash": claude_h,
+            "last_change_at": now - 2.0,
+            "last_hook_at": 0.0,
+            "source": "poll",
+        }
+        st4, _, _ = detector.infer_status("claude", "✳ Task finished", claude_out, now, 8.0, prev_c)
+        self.assertEqual(st4, "done")
+
+        # Codex /status overlay with ↑/↓ footer must NOT be misclassified as waiting_input
+        status_overlay = (
+            "  >_ Session status   v0.177.3\n"
+            "  Overview  Configuration  Session\n"
+            "  Context window: [███░░░] 15% left\n"
+            "  ←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close\n"
+        )
+        st5, _, _ = detector.infer_status("codex", "继续之前的任务 | quant_int4", status_overlay, now, 8.0, None)
+        self.assertEqual(st5, "idle")
+
+        # Prose containing the word "deny" must NOT falsely trigger waiting_input
+        prose = "We should configure ACL to deny unauthorized traffic."
+        st6, _, _ = detector.infer_status("claude", "✳ Done", prose, now, 8.0, None)
+        self.assertNotEqual(st6, "waiting_input")
+
+
+class TestStoreNotifierRouter(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "state.db")
+        self.store = StateStore(self.db_path)
+        self.cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        self.cfg["notifiers"]["tmux_message"]["enabled"] = False
+        self.cfg["notifiers"]["log_file"]["enabled"] = False
+        self.notifier = Notifier(self.cfg, self.store)
+        self.router = CommandRouter(self.cfg, self.store, self.notifier)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmpdir.cleanup()
+
+    def _seed_pane(self, pane_id="%99", session="demo", status="idle"):
+        now = time.time()
+        self.store.upsert_pane(
+            {
+                "pane_id": pane_id,
+                "session": session,
+                "window_index": 1,
+                "pane_index": 1,
+                "target": "{}:1.1".format(session),
+                "tool": "claude",
+                "status": status,
+                "prev_status": "",
+                "source": "poll",
+                "title": "demo task",
+                "cwd": "/tmp",
+                "pane_pid": 1234,
+                "status_since": now,
+                "last_change_at": now,
+                "last_output_hash": "abc",
+                "last_hook_at": 0.0,
+                "last_seen_at": now,
+                "last_summary": "ready",
+                "last_error": "",
+                "stuck_notified_at": 0.0,
+                "alive": 1,
+            }
+        )
+
+    def test_edge_triggers_and_cooldown_and_mute(self):
+        self.assertFalse(should_notify_transition("idle", "running"))
+        self.assertFalse(should_notify_transition("idle", "done"))
+        self.assertTrue(should_notify_transition("running", "done"))
+        self.assertTrue(should_notify_transition("running", "waiting_input"))
+        self.assertTrue(should_notify_transition("idle", "error"))
+        self.assertTrue(should_notify_transition("running", "exited"))
+
+        pane = {"session": "demo", "pane_id": "%99", "tool": "claude", "target": "demo:1.1"}
+        self.assertTrue(self.notifier.notify(pane, "done", "running", 12.0, "ok"))
+        # Within cooldown => suppressed
+        self.assertFalse(self.notifier.notify(pane, "done", "running", 15.0, "ok"))
+
+        # Muted => suppressed even for new status
+        self.store.set_mute("demo", duration_sec=60.0)
+        self.assertFalse(self.notifier.notify(pane, "waiting_input", "running", 5.0, "confirm?"))
+
+    def test_send_queues_when_busy_and_sends_when_forced(self):
+        self._seed_pane(status="running")
+        with mock.patch("ai_panel.tmux_ctl.send_text_safe", return_value=(True, "ok")) as m_send:
+            # Default: direct send straight to the agent CLI even while running.
+            r0 = self.router.execute("send", {"target": "demo", "text": "直发测试"})
+            self.assertTrue(r0["ok"])
+            self.assertFalse(r0.get("queued", False))
+            m_send.assert_called_once_with("%99", "直发测试", enter=True)
+
+            # Explicit queue=True holds the message for editing/sending later.
+            r_opt = self.router.execute("send", {"target": "demo", "text": "暂存测试", "queue": True})
+            self.assertTrue(r_opt["ok"] and r_opt["queued"])
+            self.assertEqual(m_send.call_count, 1)
+
+            # Editing pending message works; empty text is rejected.
+            self.assertFalse(self.router.execute("edit_queue", {"id": r_opt["queue_id"], "text": "   "})["ok"])
+            ed = self.router.execute("edit_queue", {"id": r_opt["queue_id"], "text": "修改后的消息"})
+            self.assertTrue(ed["ok"])
+            q_items = self.router.execute("queue", {"status": "pending"})["items"]
+            self.assertEqual([it["text"] for it in q_items], ["修改后的消息"])
+
+            # Opt-in require_idle_or_waiting_for_send still queues when busy.
+            self.cfg["safety"]["require_idle_or_waiting_for_send"] = True
+            r1 = self.router.execute("send", {"target": "demo", "text": "继续测试"})
+            self.assertTrue(r1["ok"] and r1["queued"])
+            self.assertEqual(m_send.call_count, 1)
+
+            r2 = self.router.execute("send", {"target": "demo", "text": "立即执行", "force": True})
+            self.assertTrue(r2["ok"] and not r2["queued"])
+            self.assertEqual(m_send.call_count, 2)
+
+            # Sent/cancelled items cannot be edited.
+            self.router.execute("drop_queue", {"id": r_opt["queue_id"]})
+            self.assertFalse(self.router.execute("edit_queue", {"id": r_opt["queue_id"], "text": "再改"})["ok"])
+
+    def test_parse_chat_commands_and_duration(self):
+        self.assertEqual(parse_duration("30m"), 1800.0)
+        self.assertEqual(parse_duration("2h"), 7200.0)
+        self.assertEqual(parse_chat_command("list"), ("list", {}))
+        self.assertEqual(
+            parse_chat_command("send api --force 继续执行"),
+            ("send", {"target": "api", "text": "继续执行", "force": True, "queue": False}),
+        )
+        self.assertEqual(parse_chat_command("/approve worker y"), ("approve", {"target": "worker", "decision": "y"}))
+
+    def test_hook_ingestion_and_bot_adapter(self):
+        self._seed_pane(status="running")
+        with mock.patch("ai_panel.tmux_ctl.capture_pane", return_value=(True, "All tests passed!")):
+            res = self.router.execute(
+                "hook",
+                {"tool": "claude", "event": "Stop", "pane_id": "%99", "session": "demo", "payload": {}},
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(res["old_status"], "running")
+
+        adapter = BotOpenAPIAdapter({"allowed_senders": ["alice"]}, self.router)
+        blocked = adapter.handle_incoming_payload({"sender": "mallory", "text": "list"})
+        self.assertFalse(blocked["ok"])
+        ok = adapter.handle_incoming_payload({"sender": "alice", "text": "list"})
+        self.assertTrue(ok["ok"])
+        self.assertIn("demo", adapter.format_reply(ok))
+
+
+class TestInstaller(unittest.TestCase):
+    def test_merge_claude_hooks_preserves_existing(self):
+        existing = {
+            "hooks": {
+                "SessionStart": [
+                    {"matcher": "", "hooks": [{"type": "command", "command": "existing-cmd"}]}
+                ]
+            }
+        }
+        merged = install_hooks.merge_claude_hooks(existing)
+        self.assertEqual(merged["hooks"]["SessionStart"], existing["hooks"]["SessionStart"])
+        self.assertIn("Stop", merged["hooks"])
+        self.assertIn("Notification", merged["hooks"])
+        self.assertIn("UserPromptSubmit", merged["hooks"])
+        # Idempotent
+        merged2 = install_hooks.merge_claude_hooks(merged)
+        self.assertEqual(merged, merged2)
+
+    def test_install_codex_inserts_top_level(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = os.path.join(td, "config.toml")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write('model = "gpt-x"\n[tui]\nfoo = true\n')
+            msg = install_hooks.install_codex(cfg, apply=True)
+            self.assertIn("APPLIED", msg)
+            with open(cfg, "r", encoding="utf-8") as f:
+                text = f.read()
+            self.assertLess(text.index("notify = ["), text.index("[tui]"))
+
+
+class TestWebConsole(unittest.TestCase):
+    def test_password_hash_and_verify(self):
+        h = hash_password("S3cur3!Pass")
+        self.assertTrue(verify_password("S3cur3!Pass", h))
+        self.assertFalse(verify_password("wrong", h))
+        self.assertFalse(verify_password("", h))
+
+    def test_web_auth_csrf_and_session_validation(self):
+        import urllib.error
+        import urllib.request
+
+        tmpdir = tempfile.TemporaryDirectory()
+        store = StateStore(os.path.join(tmpdir.name, "state.db"))
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg["notifiers"]["tmux_message"]["enabled"] = False
+        cfg["notifiers"]["log_file"]["enabled"] = False
+        notifier = Notifier(cfg, store)
+        router = CommandRouter(cfg, store, notifier)
+
+        pw_hash = hash_password("testpass123")
+        srv = WebConsoleServer(
+            {"host": "127.0.0.1", "port": 0, "username": "alice", "password_hash": pw_hash},
+            router,
+        )
+        srv.start()
+        port = srv._server.server_address[1]
+        base = "http://127.0.0.1:{}".format(port)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            # Health ok without auth
+            with opener.open(base + "/health", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+
+            # Unauthenticated API => 401
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(base + "/api/panes", timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # Bad password => 401
+            req_bad = urllib.request.Request(
+                base + "/api/auth/login",
+                data=json.dumps({"username": "alice", "password": "bad"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(req_bad, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # Good login => cookie issued
+            req_ok = urllib.request.Request(
+                base + "/api/auth/login",
+                data=json.dumps({"username": "alice", "password": "testpass123"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req_ok, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                cookie = r.headers.get("Set-Cookie", "").split(";", 1)[0]
+                self.assertIn("ai_panel_session=", cookie)
+
+            # Authenticated GET /api/panes => 200
+            req_list = urllib.request.Request(base + "/api/panes", headers={"Cookie": cookie})
+            with opener.open(req_list, timeout=5) as r:
+                body = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+
+            # Missing CSRF header => 403
+            req_nocsrf = urllib.request.Request(
+                base + "/api/command",
+                data=json.dumps({"cmd": "new_session", "args": {"name": "bad name!"}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(req_nocsrf, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # Validation rejects unsafe session name
+            req_badname = urllib.request.Request(
+                base + "/api/command",
+                data=json.dumps({"cmd": "new_session", "args": {"name": "a;rm -rf /"}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie, "X-Requested-With": "ai-panel"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(req_badname, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+
+            # Disallowed command via web => 403
+            req_hook = urllib.request.Request(
+                base + "/api/command",
+                data=json.dumps({"cmd": "hook", "args": {}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie, "X-Requested-With": "ai-panel"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(req_hook, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # Logout invalidates cookie
+            req_out = urllib.request.Request(
+                base + "/api/auth/logout",
+                data=b"{}",
+                headers={"Cookie": cookie},
+                method="POST",
+            )
+            with opener.open(req_out, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            req_after = urllib.request.Request(base + "/api/panes", headers={"Cookie": cookie})
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(req_after, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+        finally:
+            srv.stop()
+            store.close()
+            tmpdir.cleanup()
+
+
+class TestAnsiSkillsHub(unittest.TestCase):
+    def test_ansi_to_html_styles_escape_and_redact(self):
+        raw = (
+            "\x1b[1;38;5;208mBoldOrange\x1b[0m "
+            "\x1b[38;2;10;20;30;4mRGB\x1b[0m "
+            "\x1b[7mInv\x1b[0m "
+            "<script>alert(1)</script> token=sk-1234567890abcdefghijklmnop"
+        )
+        out = ansi_html.ansi_to_html(raw, redact=True)
+        self.assertIn("font-weight:700", out)
+        self.assertIn("color:#ff8700", out)
+        self.assertIn("color:#0a141e", out)
+        self.assertIn("text-decoration:underline", out)
+        self.assertIn("background-color:#e2e8f0", out)  # inverse fg->bg
+        self.assertNotIn("<script>", out)
+        self.assertIn("&lt;script&gt;", out)
+        self.assertNotIn("sk-1234567890", out)
+        self.assertIn("REDACTED", out)
+
+    def test_skills_discovery_tempdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            sk_dir = os.path.join(td, ".claude", "skills", "my-skill")
+            os.makedirs(sk_dir)
+            with open(os.path.join(sk_dir, "SKILL.md"), "w", encoding="utf-8") as f:
+                f.write("---\nname: my-skill\ndescription: Demo test skill\n---\nBody\n")
+            res = skills.discover_tools_and_skills(tool="claude", cwd=td)
+            self.assertTrue(res["ok"])
+            names = [s["name"] for s in res["data"]["skills"]]
+            self.assertIn("my-skill", names)
+            cmds = [c["cmd"] for c in res["data"]["commands"]]
+            self.assertIn("/compact", cmds)
+
+    def test_hub_long_poll_roundtrip_and_ansi_render(self):
+        import threading
+
+        hub = NodeHub(offline_after_sec=10.0)
+        hb = hub.heartbeat({"node_id": "gpu-01", "hostname": "gpu01.internal", "panes": [{"pane_id": "%1", "session": "train", "tool": "codex", "status": "running", "tracked": True}]})
+        self.assertTrue(hb["ok"])
+        self.assertTrue(hub.is_online("gpu-01"))
+        self.assertEqual(hub.aggregate_counts({"idle": 2}), {"idle": 2, "running": 1})
+
+        def fake_agent():
+            cmd_obj = hub.poll_command("gpu-01", timeout_sec=5.0)
+            assert cmd_obj is not None and cmd_obj["cmd"] == "tail"
+            hub.submit_result(cmd_obj["req_id"], {"ok": True, "raw_ansi": "\x1b[1mHi\x1b[0m", "text": "Hi"})
+
+        t = threading.Thread(target=fake_agent, daemon=True)
+        t.start()
+        res = hub.call_node("gpu-01", "tail", {"target": "%1"}, timeout_sec=5.0)
+        t.join(timeout=2.0)
+        self.assertTrue(res["ok"])
+        self.assertIn("font-weight:700", res["html"])
+        self.assertNotIn("raw_ansi", res)
+
+    def test_tool_inspector_and_send_key_validation(self):
+        from ai_panel import tool_inspector
+
+        for t in ("claude", "codex", "agy"):
+            info = tool_inspector.inspect_tool_features(t)
+            self.assertTrue(info["ok"])
+            self.assertTrue(len(info["data"]["shortcuts"]) >= 3)
+
+        tmpdir = tempfile.TemporaryDirectory()
+        store = StateStore(os.path.join(tmpdir.name, "state.db"))
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg["notifiers"]["tmux_message"]["enabled"] = False
+        cfg["notifiers"]["log_file"]["enabled"] = False
+        router = CommandRouter(cfg, store, Notifier(cfg, store))
+        try:
+            bad = router.execute("send_key", {"target": "%1", "key": "rm -rf"})
+            self.assertFalse(bad["ok"])
+            with mock.patch("ai_panel.tmux_ctl.send_key", return_value=(True, "ok")) as mk:
+                ok_bt = router.execute("send_key", {"target": "%1", "key": "btab"})
+                self.assertTrue(ok_bt["ok"])
+                mk.assert_called_with("%1", "BTab")
+            with mock.patch("ai_panel.tmux_ctl.split_pane", return_value=(True, "ok", "%55")) as ms:
+                sp = router.execute("split_pane", {"target": "%1", "direction": "h", "tool": "bash"})
+                self.assertTrue(sp["ok"])
+                self.assertEqual(sp["pane_id"], "%55")
+                self.assertTrue(ms.called)
+            bad_nw = router.execute("new_window", {"session": "demo", "window_name": "bad name!"})
+            self.assertFalse(bad_nw["ok"])
+        finally:
+            store.close()
+            tmpdir.cleanup()
+
+    def test_persistent_sessions_nodes_and_git_diff_and_artifact_security(self):
+        import subprocess
+        from ai_panel import git_view, tool_inspector
+        from ai_panel.web import _SessionManager
+
+        tmpdir = tempfile.TemporaryDirectory()
+        db_path = os.path.join(tmpdir.name, "state.db")
+        s1 = StateStore(db_path)
+        try:
+            sm1 = _SessionManager(ttl_sec=3600, store=s1)
+            tok = sm1.create("alice")
+            hub1 = NodeHub(offline_after_sec=10.0, store=s1)
+            hub1.heartbeat({"node_id": "node-b", "hostname": "nb.local", "panes": []})
+        finally:
+            s1.close()
+
+        # Simulate daemon restart with brand new store & in-memory instances.
+        s2 = StateStore(db_path)
+        try:
+            sm2 = _SessionManager(ttl_sec=3600, store=s2)
+            self.assertEqual(sm2.validate(tok), "alice")
+            hub2 = NodeHub(offline_after_sec=10.0, store=s2)
+            nodes = hub2.list_nodes()
+            self.assertEqual([n["node_id"] for n in nodes], ["node-b"])
+
+            # Non-git dir check
+            non_git = git_view.inspect_git_diff(tmpdir.name)
+            self.assertTrue(non_git["ok"])
+            self.assertFalse(non_git["is_git"])
+
+            # Real temp git repo diff check
+            repo = os.path.join(tmpdir.name, "repo")
+            os.makedirs(repo)
+            subprocess.check_call(["git", "-C", repo, "init", "-q"])
+            subprocess.check_call(["git", "-C", repo, "config", "user.email", "t@t.local"])
+            subprocess.check_call(["git", "-C", repo, "config", "user.name", "t"])
+            fp = os.path.join(repo, "a.py")
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            subprocess.check_call(["git", "-C", repo, "add", "a.py"])
+            subprocess.check_call(["git", "-C", repo, "commit", "-q", "-m", "init"])
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write("x = 2\ntoken=sk-1234567890abcdefghijklmnop\n")
+
+            gd = git_view.inspect_git_diff(repo)
+            self.assertTrue(gd["ok"] and gd["is_git"])
+            self.assertEqual(len(gd["files"]), 1)
+            self.assertIn("+x = 2", gd["diff"])
+            self.assertNotIn("sk-1234567890", gd["diff"])
+
+            # Path traversal blocked for both git_diff and read_artifact_md
+            self.assertFalse(git_view.inspect_git_diff(repo, file_path="../../etc/passwd")["ok"])
+            self.assertFalse(tool_inspector.read_artifact_md("claude_plan", "../settings.json")["ok"])
+            self.assertFalse(tool_inspector.read_artifact_md("agy_artifact", "a.md", conv_id="../../etc")["ok"])
+        finally:
+            s2.close()
+            tmpdir.cleanup()
+
+    def test_transcript_live_activity_and_shell_cmd_filtering(self):
+        from ai_panel import transcript
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) agy transcript: trailing tool_calls stay in live_activity, not merged into prior reply.
+            agy_fp = os.path.join(td, "agy_t.jsonl")
+            agy_rows = [
+                {"type": "USER_INPUT", "content": "优化前端设计", "created_at": "2026-12-22T01:00:00Z"},
+                {"type": "PLANNER_RESPONSE", "content": "好的，开始处理。", "model": "gemini-test", "input_tokens": 1200, "output_tokens": 300, "cache_read_tokens": 500, "created_at": "2026-12-22T01:00:05Z"},
+                {"type": "PLANNER_RESPONSE", "content": "", "model": "gemini-test", "input_tokens": 1500, "output_tokens": 80, "cache_read_tokens": 600, "created_at": "2026-12-22T01:00:10Z", "tool_calls": [{"name": "search_web", "args": {"query": "frontend design skills"}}]},
+                {"type": "PLANNER_RESPONSE", "content": "", "model": "gemini-test", "input_tokens": 1800, "output_tokens": 120, "cache_read_tokens": 700, "created_at": "2026-12-22T01:00:15Z", "tool_calls": [{"name": "run_command", "args": {"toolSummary": "Install skill"}}]},
+            ]
+            with open(agy_fp, "w", encoding="utf-8") as f:
+                for r in agy_rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            with mock.patch("ai_panel.transcript._find_agy_transcript", return_value=agy_fp):
+                res = transcript._parse_agy_transcript(td, limit=20)
+            self.assertTrue(res["ok"] and res["available"])
+            self.assertEqual(len(res["messages"]), 2)
+            self.assertEqual(res["messages"][-1]["tools"], [])
+            act = res["live_activity"]
+            self.assertIsNotNone(act)
+            self.assertTrue(act["active"])
+            self.assertEqual(act["tool_count"], 2)
+            self.assertIn("Install skill", act["current_tool"])
+            self.assertEqual(res["meta"]["model"], "gemini-test")
+            self.assertEqual(res["meta"]["tokens"]["output"], 120)
+
+            # 2) codex transcript: <user_shell_command> becomes a tool note, not a user bubble.
+            codex_fp = os.path.join(td, "codex_t.jsonl")
+            codex_rows = [
+                {"type": "turn_context", "timestamp": "2026-12-22T01:59:59Z", "payload": {"model": "gpt-6.3-astra", "effort": "high"}},
+                {"type": "event_msg", "timestamp": "2026-12-22T02:00:00Z", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 2000, "output_tokens": 400, "cached_input_tokens": 1500}}}},
+                {"type": "response_item", "timestamp": "2026-12-22T02:00:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}},
+                {"type": "response_item", "timestamp": "2026-12-22T02:00:02Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<user_shell_command>\n<command>\npwd\n</command>\n<result>\n/tmp\n</result>\n</user_shell_command>"}]}},
+                {"type": "response_item", "timestamp": "2026-12-22T02:00:05Z", "payload": {"type": "function_call", "name": "send_message_to_user_async", "arguments": json.dumps({"message": "进度汇报：已完成 29%"}, ensure_ascii=False)}},
+                {"type": "event_msg", "timestamp": "2026-12-22T02:00:06Z", "payload": {"type": "task_complete"}},
+            ]
+            with open(codex_fp, "w", encoding="utf-8") as f:
+                for r in codex_rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            with mock.patch("ai_panel.transcript._find_codex_rollout", return_value=codex_fp):
+                cres = transcript._parse_codex_transcript(td, limit=20)
+            self.assertTrue(cres["ok"] and cres["available"])
+            self.assertEqual(len(cres["messages"]), 2)
+            self.assertEqual(cres["messages"][0]["text"], "hello")
+            self.assertEqual(cres["messages"][1]["role"], "assistant")
+            self.assertIn("已完成 29%", cres["messages"][1]["text"])
+            self.assertEqual(len(cres["messages"][1]["tools"]), 1)
+            self.assertIn("pwd", cres["messages"][1]["tools"][0])
+            self.assertIsNone(cres["live_activity"])
+            self.assertEqual(cres["meta"]["model"], "gpt-6.3-astra · high")
+            self.assertEqual(cres["meta"]["tokens"], {"input": 2000, "output": 400, "cache": 1500})
+
+            # 3) claude transcript: strips ANSI & <local-command-*> wrappers, attaches tool-only entries to next reply.
+            claude_fp = os.path.join(td, "claude_t.jsonl")
+            claude_rows = [
+                {"type": "user", "timestamp": "2026-12-22T03:00:00Z", "message": {"content": "<local-command-stdout>Set model\x1b[2m foo\x1b[22m</local-command-stdout>"}},
+                {"type": "user", "timestamp": "2026-12-22T03:00:02Z", "message": {"content": "修复报告"}},
+                {"type": "assistant", "timestamp": "2026-12-22T03:00:03Z", "message": {"model": "claude-test", "usage": {"input_tokens": 400, "output_tokens": 20}, "content": [{"type": "thinking", "thinking": "Checking router branch logic"}]}},
+                {"type": "assistant", "timestamp": "2026-12-22T03:00:04Z", "message": {"model": "claude-test", "usage": {"input_tokens": 500, "output_tokens": 10}, "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls -la"}}]}},
+                {"type": "assistant", "timestamp": "2026-12-22T03:00:06Z", "message": {"model": "claude-test", "usage": {"input_tokens": 600, "output_tokens": 80}, "content": [{"type": "text", "text": "已修复完成"}]}},
+            ]
+            with open(claude_fp, "w", encoding="utf-8") as f:
+                for r in claude_rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            with mock.patch("ai_panel.transcript._find_claude_jsonl", return_value=claude_fp):
+                clres = transcript._parse_claude_transcript(td, limit=20)
+            self.assertTrue(clres["ok"] and clres["available"])
+            self.assertEqual(len(clres["messages"]), 2)
+            self.assertEqual(clres["messages"][0]["text"], "修复报告")
+            self.assertEqual(clres["messages"][1]["text"], "已修复完成")
+            self.assertEqual(clres["messages"][1]["tool_count"], 1)
+            self.assertEqual(clres["meta"]["model"], "claude-test")
+            self.assertIsNone(clres["live_activity"])
+
+            # Claude in-flight thinking surfaces in live_activity while waiting for reply.
+            claude_rows_live = claude_rows[:-1]
+            with open(claude_fp, "w", encoding="utf-8") as f:
+                for r in claude_rows_live:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            with mock.patch("ai_panel.transcript._find_claude_jsonl", return_value=claude_fp):
+                cl_live = transcript._parse_claude_transcript(td, limit=20)
+            self.assertIsNotNone(cl_live["live_activity"])
+            self.assertIn("router", cl_live["live_activity"]["thinking"])
+
+    def test_queue_history_send_now_clear_and_single_dispatch(self):
+        from ai_panel.daemon import MonitorDaemon
+
+        tmpdir = tempfile.TemporaryDirectory()
+        store = StateStore(os.path.join(tmpdir.name, "state.db"))
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg["notifiers"]["tmux_message"]["enabled"] = False
+        cfg["notifiers"]["log_file"]["enabled"] = False
+        cfg["safety"]["require_idle_or_waiting_for_send"] = True
+        notifier = Notifier(cfg, store)
+        router = CommandRouter(cfg, store, notifier)
+        try:
+            now = time.time()
+            store.upsert_pane({
+                "pane_id": "%9", "session": "demo", "window_index": 0, "pane_index": 0,
+                "target": "demo:0.0", "tool": "agy", "status": "running", "prev_status": "idle",
+                "source": "poll", "title": "", "cwd": tmpdir.name, "pane_pid": 123,
+                "status_since": now, "last_change_at": now, "last_output_hash": "h",
+                "last_hook_at": 0.0, "last_seen_at": now, "last_summary": "",
+                "last_error": "", "stuck_notified_at": 0.0, "alive": 1,
+            })
+            store.upsert_pane({
+                "pane_id": "%10", "session": "other", "window_index": 0, "pane_index": 0,
+                "target": "other:0.0", "tool": "codex", "status": "idle", "prev_status": "",
+                "source": "poll", "title": "", "cwd": tmpdir.name, "pane_pid": 124,
+                "status_since": now, "last_change_at": now, "last_output_hash": "h2",
+                "last_hook_at": 0.0, "last_seen_at": now, "last_summary": "",
+                "last_error": "", "stuck_notified_at": 0.0, "alive": 1,
+            })
+            r1 = router.execute("send", {"target": "%9", "text": "task one"})
+            r2 = router.execute("send", {"target": "%9", "text": "task two"})
+            r3 = router.execute("send", {"target": "%10", "text": "other task", "queue": True})
+            self.assertTrue(r1["queued"] and r2["queued"] and r3["queued"])
+
+            # Filtered queue lists enrich session/tool/pane_status.
+            q_demo = router.execute("queue", {"status": "all", "target": "%9"})
+            self.assertEqual(len(q_demo["items"]), 2)
+            self.assertEqual(q_demo["items"][0]["session"], "demo")
+            self.assertEqual(q_demo["items"][0]["tool"], "agy")
+            self.assertEqual(q_demo["items"][0]["pane_status"], "running")
+
+            # send_queue_now force-sends one item and transitions pane to running.
+            with mock.patch("ai_panel.tmux_ctl.send_text_safe", return_value=(True, "ok")) as ms:
+                sn = router.execute("send_queue_now", {"id": r1["queue_id"]})
+                self.assertTrue(sn["ok"])
+                ms.assert_called_once_with("%9", "task one", enter=True)
+
+            # Daemon _dispatch_queue sends at most 1 item per pane per poll tick (FIFO).
+            p9 = store.get_pane("%9")
+            p9["status"] = "done"
+            store.upsert_pane(p9)
+            store.enqueue_command("%9", "task three", force=False, source="web")
+            daemon = MonitorDaemon.__new__(MonitorDaemon)
+            daemon.cfg = cfg
+            daemon.store = store
+            sent_texts = []
+            with mock.patch("ai_panel.tmux_ctl.send_text_safe", side_effect=lambda tid, txt, enter=True: (sent_texts.append((tid, txt)) or (True, "ok"))):
+                daemon._dispatch_queue()
+            self.assertEqual(sent_texts, [("%9", "task two"), ("%10", "other task")])
+
+            # History includes sent items; clear_queue_history removes only non-pending.
+            q_all = router.execute("queue", {"status": "all"})
+            self.assertEqual(len(q_all["items"]), 4)
+            clr = router.execute("clear_queue_history", {})
+            self.assertTrue(clr["ok"])
+            q_after = router.execute("queue", {"status": "all"})
+            self.assertEqual([it["text"] for it in q_after["items"]], ["task three"])
+            self.assertEqual(q_after["items"][0]["status"], "pending")
+        finally:
+            store.close()
+            tmpdir.cleanup()
+
+    def test_fs_browser_list_dir_and_mkdir_security(self):
+        from ai_panel import fs_browser
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = os.path.join(td, "my_repo")
+            os.makedirs(os.path.join(repo_dir, ".git"))
+            os.makedirs(os.path.join(td, ".hidden_dir"))
+            with open(os.path.join(td, "README.md"), "w", encoding="utf-8") as f:
+                f.write("hello")
+            with open(os.path.join(td, "secret.key"), "w", encoding="utf-8") as f:
+                f.write("secret")
+            with open(os.path.join(td, ".env"), "w", encoding="utf-8") as f:
+                f.write("TOKEN=123")
+
+            res = fs_browser.list_dir(td, show_hidden=False)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["path"], os.path.abspath(td))
+            self.assertEqual([d["name"] for d in res["dirs"]], ["my_repo"])
+            self.assertTrue(res["dirs"][0]["is_git"])
+            self.assertEqual([f["name"] for f in res["files"]], ["README.md"])
+            self.assertEqual(res["breadcrumbs"][-1]["path"], os.path.abspath(td))
+
+            res_hid = fs_browser.list_dir(td, show_hidden=True)
+            self.assertIn(".hidden_dir", [d["name"] for d in res_hid["dirs"]])
+            self.assertNotIn("secret.key", [f["name"] for f in res_hid["files"]])
+            self.assertNotIn(".env", [f["name"] for f in res_hid["files"]])
+
+            # mkdir valid & invalid cases
+            mk = fs_browser.make_dir(td, "new_proj")
+            self.assertTrue(mk["ok"])
+            self.assertTrue(os.path.isdir(os.path.join(td, "new_proj")))
+            self.assertFalse(fs_browser.make_dir(td, "new_proj")["ok"])
+            self.assertFalse(fs_browser.make_dir(td, "../escape")["ok"])
+            self.assertFalse(fs_browser.make_dir(td, "a/b")["ok"])
+            self.assertFalse(fs_browser.make_dir(td, "..")["ok"])
+            self.assertFalse(fs_browser.make_dir(td, "README.md")["ok"])
+            self.assertFalse(fs_browser.list_dir(os.path.join(td, "nonexistent"))["ok"])
+
+            # Verify through CommandRouter as well
+            store = StateStore(os.path.join(td, "state.db"))
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg, store, Notifier(cfg, store))
+            try:
+                rl = router.execute("list_dir", {"path": td})
+                self.assertTrue(rl["ok"])
+                rm = router.execute("mkdir", {"parent": td, "name": "router_dir"})
+                self.assertTrue(rm["ok"])
+                self.assertTrue(os.path.isdir(os.path.join(td, "router_dir")))
+            finally:
+                store.close()
+
+    def test_web_static_js_delimiters_ids_and_handlers(self):
+        import re
+        from ai_panel.web_static import APP_HTML
+
+        m = re.search(r"<script>([\s\S]*)</script>", APP_HTML)
+        self.assertIsNotNone(m)
+        js = m.group(1)
+
+        # Regex- & template-literal-aware bracket/brace balancer.
+        i, n, line = 0, len(js), 1
+        stack = []
+        prev_tok = ""
+
+        def skip_regex(pos):
+            j = pos + 1
+            in_cc = False
+            while j < n:
+                c = js[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "[":
+                    in_cc = True
+                elif c == "]":
+                    in_cc = False
+                elif c == "/" and not in_cc:
+                    j += 1
+                    while j < n and js[j].isalpha():
+                        j += 1
+                    return j
+                elif c == "\n":
+                    return pos + 1
+                j += 1
+            return pos + 1
+
+        def skip_str(pos, q):
+            j = pos + 1
+            while j < n:
+                c = js[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if q == "`" and c == "$" and j + 1 < n and js[j + 1] == "{":
+                    return j + 2, True
+                if c == q:
+                    return j + 1, False
+                j += 1
+            return j, False
+
+        while i < n:
+            ch = js[i]
+            nxt = js[i + 1] if i + 1 < n else ""
+            if ch == "\n":
+                line += 1
+                i += 1
+                continue
+            if ch in " \t\r":
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                end = js.find("\n", i)
+                i = n if end == -1 else end
+                continue
+            if ch == "/" and nxt == "*":
+                end = js.find("*/", i + 2)
+                self.assertNotEqual(end, -1, "unclosed block comment at L{}".format(line))
+                line += js[i:end + 2].count("\n")
+                i = end + 2
+                continue
+            if ch == "/" and (not prev_tok or prev_tok in "(=,;:!?&|{[+-%^~<>"):
+                j = skip_regex(i)
+                if j > i + 1:
+                    i = j
+                    prev_tok = "regex"
+                    continue
+            if ch in ("'", '"', "`"):
+                j, opened = skip_str(i, ch)
+                line += js[i:j].count("\n")
+                i = j
+                if opened:
+                    stack.append(("${", line))
+                    prev_tok = "{"
+                else:
+                    prev_tok = "str"
+                continue
+            if ch in "{([":
+                stack.append((ch, line))
+                prev_tok = ch
+                i += 1
+                continue
+            if ch in "})]":
+                self.assertTrue(stack, "extra closing {} at L{}".format(ch, line))
+                op, ol = stack.pop()
+                if op == "${" and ch == "}":
+                    j, opened = skip_str(i, "`")
+                    line += js[i:j].count("\n")
+                    i = j
+                    if opened:
+                        stack.append(("${", line))
+                        prev_tok = "{"
+                    else:
+                        prev_tok = "str"
+                    continue
+                self.assertNotEqual(op, "${", "unclosed template expr at L{}".format(ol))
+                self.assertEqual("{([".index(op), "})]".index(ch), "mismatch {} vs {} at L{}".format(op, ch, line))
+                prev_tok = ch
+                i += 1
+                continue
+            if ch.isalnum() or ch in "_$":
+                j = i
+                while j < n and (js[j].isalnum() or js[j] in "_$"):
+                    j += 1
+                prev_tok = js[i:j]
+                i = j
+                continue
+            prev_tok = ch
+            i += 1
+        self.assertEqual(stack, [])
+
+        ids_html = set(re.findall(r'\bid="([^"]+)"', APP_HTML))
+        for gid in set(re.findall(r"getElementById\('([^']+)'\)", js)):
+            self.assertIn(gid, ids_html, "missing HTML id: {}".format(gid))
+        fns = set(re.findall(r"\bfunction\s+([A-Za-z_]\w*)\s*\(", js))
+        for fn in set(re.findall(r'onclick="([A-Za-z_]\w*)\(', APP_HTML)):
+            self.assertIn(fn, fns, "missing onclick handler: {}".format(fn))
+
+    def test_a2a_cross_node_list_send_ask_and_http_auth(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from ai_panel import a2a
+
+        self.assertEqual(a2a.parse_target_spec("gpu-01::claude_dev"), ("gpu-01", "claude_dev"))
+        self.assertEqual(a2a.parse_target_spec("worker", "local"), ("local", "worker"))
+
+        tmpdir = tempfile.TemporaryDirectory()
+        store = StateStore(os.path.join(tmpdir.name, "state.db"))
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg["notifiers"]["tmux_message"]["enabled"] = False
+        cfg["notifiers"]["log_file"]["enabled"] = False
+        router = CommandRouter(cfg, store, Notifier(cfg, store))
+        now = time.time()
+        store.upsert_pane({
+            "pane_id": "%5", "session": "local_codex", "window_index": 0, "pane_index": 0,
+            "target": "local_codex:0.0", "tool": "codex", "status": "idle", "prev_status": "",
+            "source": "poll", "title": "", "cwd": tmpdir.name, "pane_pid": 1,
+            "status_since": now, "last_change_at": now, "last_output_hash": "h",
+            "last_hook_at": 0.0, "last_seen_at": now, "last_summary": "",
+            "last_error": "", "stuck_notified_at": 0.0, "alive": 1,
+        })
+        agent_tok = "tok_test_a2a_secret_123"
+        srv = WebConsoleServer(
+            {"host": "127.0.0.1", "port": 0, "username": "alice", "password_hash": hash_password("pw"), "agent_token": agent_tok},
+            router,
+        )
+        try:
+            srv.start()
+            port = srv._server.server_address[1]
+            base = "http://127.0.0.1:{}".format(port)
+
+            # Register a mock online remote node running Claude Code.
+            remote_status = {"val": "idle"}
+            remote_tail = {"val": "ready\n"}
+            srv.hub.heartbeat({
+                "node_id": "h62ni7-0051", "hostname": "h62ni7-0051",
+                "panes": [{"pane_id": "%9", "session": "dx-us", "tool": "claude", "status": "idle", "tracked": True, "cwd": "/tmp"}],
+            })
+
+            # Verify HTTP auth: missing/wrong Bearer token -> 401.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(base + "/api/a2a/agents", timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # Valid Bearer token lists BOTH local codex AND remote claude.
+            req = urllib.request.Request(base + "/api/a2a/agents", headers={"Authorization": "Bearer " + agent_tok})
+            with opener.open(req, timeout=5) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(data["ok"])
+            refs = {a["call_ref"] for a in data["agents"]}
+            self.assertIn("local::local_codex", refs)
+            self.assertIn("h62ni7-0051::dx-us", refs)
+
+            # Simulate remote agent long-poll worker handling tail + send + reply completion.
+            stop_ev = threading.Event()
+            sent_payloads = []
+            def fake_remote_agent():
+                while not stop_ev.is_set():
+                    cmd_obj = srv.hub.poll_command("h62ni7-0051", timeout_sec=1.0)
+                    if not cmd_obj:
+                        continue
+                    c = cmd_obj["cmd"]
+                    if c == "tail":
+                        srv.hub.submit_result(cmd_obj["req_id"], {"ok": True, "text": remote_tail["val"]})
+                    elif c == "send":
+                        sent_payloads.append(cmd_obj["args"]["text"])
+                        remote_status["val"] = "done"
+                        remote_tail["val"] = "ready\n指标正常：Recall@50 = 55.6%\n"
+                        srv.hub.heartbeat({
+                            "node_id": "h62ni7-0051", "hostname": "h62ni7-0051",
+                            "panes": [{"pane_id": "%9", "session": "dx-us", "tool": "claude", "status": remote_status["val"], "tracked": True, "cwd": "/tmp"}],
+                        })
+                        srv.hub.submit_result(cmd_obj["req_id"], {"ok": True, "message": "sent"})
+
+            t = threading.Thread(target=fake_remote_agent, daemon=True)
+            t.start()
+            try:
+                ask_res = a2a.call_and_wait(
+                    srv.hub, router, "h62ni7-0051", "dx-us", "汇报指标",
+                    caller="local::codex", timeout_sec=10.0, poll_sec=0.3,
+                )
+            finally:
+                stop_ev.set()
+                t.join(timeout=2.0)
+
+            self.assertTrue(ask_res["ok"])
+            self.assertEqual(ask_res["node_id"], "h62ni7-0051")
+            self.assertEqual(ask_res["tool"], "claude")
+            self.assertIn("来自 local::codex", sent_payloads[0])
+            self.assertIn("55.6%", ask_res["reply"])
+        finally:
+            srv.stop()
+            store.close()
+            tmpdir.cleanup()
+
+    def test_cli_control_models_status_and_switch_model(self):
+        from ai_panel import cli_control
+
+        self.assertTrue(cli_control.validate_model_id("gpt-6.3-astra")[0])
+        self.assertFalse(cli_control.validate_model_id("bad;rm -rf")[0])
+        self.assertFalse(cli_control.validate_model_id("   ")[0])
+
+        tmpdir = tempfile.TemporaryDirectory()
+        store = StateStore(os.path.join(tmpdir.name, "state.db"))
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg["notifiers"]["tmux_message"]["enabled"] = False
+        cfg["notifiers"]["log_file"]["enabled"] = False
+        router = CommandRouter(cfg, store, Notifier(cfg, store))
+        now = time.time()
+        store.upsert_pane({
+            "pane_id": "%7", "session": "mtest", "window_index": 0, "pane_index": 0,
+            "target": "mtest:0.0", "tool": "codex", "status": "idle", "prev_status": "",
+            "source": "poll", "title": "", "cwd": tmpdir.name, "pane_pid": 1,
+            "status_since": now, "last_change_at": now, "last_output_hash": "h",
+            "last_hook_at": 0.0, "last_seen_at": now, "last_summary": "",
+            "last_error": "", "stuck_notified_at": 0.0, "alive": 1,
+        })
+        try:
+            for t in ("claude", "codex", "agy"):
+                cat = cli_control.get_models_catalog(t, cwd=tmpdir.name)
+                self.assertTrue(cat["ok"])
+                st = cli_control.get_cli_status(t, cwd=tmpdir.name, pane_status="idle", session="mtest")
+                self.assertTrue(st["ok"])
+                self.assertTrue(len(st["quick_commands"]) >= 4)
+
+            with mock.patch("ai_panel.tmux_ctl.send_text_safe", return_value=(True, "ok")) as ms:
+                sw = router.execute("switch_model", {"target": "%7", "model": "gpt-6.2-sol"})
+                self.assertTrue(sw["ok"])
+                self.assertEqual(sw["cmd"], "/model gpt-6.2-sol")
+                ms.assert_called_once_with("%7", "/model gpt-6.2-sol", enter=True)
+            bad = router.execute("switch_model", {"target": "%7", "model": "bad;cmd"})
+            self.assertFalse(bad["ok"])
+
+            # Effort validation and tool-specific routing
+            self.assertTrue(cli_control.validate_effort("high")[0])
+            self.assertFalse(cli_control.validate_effort("turbo;rm")[0])
+            with mock.patch("ai_panel.tmux_ctl.send_text_safe", return_value=(True, "ok")) as ms2:
+                ef_cx = router.execute("switch_effort", {"target": "%7", "effort": "xhigh"})
+                self.assertTrue(ef_cx["ok"] and ef_cx["open_terminal"])
+                ms2.assert_called_with("%7", "/model", enter=True)
+
+            store.upsert_pane({
+                "pane_id": "%8", "session": "ctest", "window_index": 0, "pane_index": 0,
+                "target": "ctest:0.0", "tool": "claude", "status": "idle", "prev_status": "",
+                "source": "poll", "title": "", "cwd": tmpdir.name, "pane_pid": 1,
+                "status_since": now, "last_change_at": now, "last_output_hash": "h",
+                "last_hook_at": 0.0, "last_seen_at": now, "last_summary": "",
+                "last_error": "", "stuck_notified_at": 0.0, "alive": 1,
+            })
+            with mock.patch("ai_panel.tmux_ctl.send_text_safe", return_value=(True, "ok")) as ms3:
+                ef_cl = router.execute("switch_effort", {"target": "%8", "effort": "high"})
+                self.assertTrue(ef_cl["ok"] and not ef_cl["open_terminal"])
+                ms3.assert_called_with("%8", "/effort high", enter=True)
+            self.assertFalse(router.execute("switch_effort", {"target": "%8", "effort": "invalid"})["ok"])
+        finally:
+            store.close()
+            tmpdir.cleanup()
+
+    def test_agy_trust_prompt_and_strict_transcript_isolation(self):
+        from ai_panel import detector, transcript
+
+        st, _, _ = detector.infer_status(
+            "agy",
+            "host",
+            "Accessing workspace:\n/tmp/repo\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm",
+            now=100.0,
+            idle_done_sec=8.0,
+            prev_record=None,
+        )
+        self.assertEqual(st, "waiting_input")
+
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = os.path.join(td, "11111111-1111-1111-1111-111111111111", ".system_generated", "logs")
+            os.makedirs(old_dir)
+            old_fp = os.path.join(old_dir, "transcript.jsonl")
+            # Mentions /tmp/research ONLY inside PLANNER_RESPONSE (must NOT match fresh session!)
+            with open(old_fp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "content": "hi", "created_at": "2026-12-20T00:00:00Z"}) + "\n")
+                f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "saw /tmp/research in list", "created_at": "2026-12-20T00:00:02Z"}) + "\n")
+
+            real_eu = os.path.expanduser
+            with mock.patch("ai_panel.transcript.os.path.expanduser", side_effect=lambda p: td if "brain" in p else real_eu(p)), \
+                 mock.patch("ai_panel.transcript._get_proc_start_ts", return_value=time.time()), \
+                 mock.patch("ai_panel.tmux_ctl.list_process_tree", return_value=({999: ("agy", "agy")}, {})), \
+                 mock.patch("ai_panel.tmux_ctl.get_descendants", return_value=[]):
+                self.assertIsNone(transcript._find_agy_transcript("/tmp/research", pane_pid=999))
+
+
+if __name__ == "__main__":
+    unittest.main()

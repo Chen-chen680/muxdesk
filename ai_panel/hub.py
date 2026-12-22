@@ -1,0 +1,202 @@
+"""Multi-node Hub coordinator for remote dev machines connecting to the central Web console."""
+
+import collections
+import threading
+import time
+import uuid
+from typing import Any, Deque, Dict, List, Optional
+
+from .ansi_html import ansi_to_html
+
+
+class _PendingRPC:
+    __slots__ = ("req_id", "cmd", "args", "event", "result")
+
+    def __init__(self, req_id: str, cmd: str, args: Dict[str, Any]):
+        self.req_id = req_id
+        self.cmd = cmd
+        self.args = args
+        self.event = threading.Event()
+        self.result: Optional[Dict[str, Any]] = None
+
+
+class NodeHub:
+    """In-memory coordinator for remote ai_panel_agent.py instances using outbound long-poll."""
+
+    def __init__(self, offline_after_sec: float = 20.0, store: Any = None):
+        self.offline_after_sec = offline_after_sec
+        self.store = store
+        self._lock = threading.RLock()
+        self._nodes: Dict[str, Dict[str, Any]] = {}
+        self._queues: Dict[str, Deque[_PendingRPC]] = {}
+        self._conds: Dict[str, threading.Condition] = {}
+        self._inflight: Dict[str, _PendingRPC] = {}
+        if self.store is not None:
+            for meta in self.store.list_nodes_meta():
+                nid = str(meta.get("node_id", ""))
+                if nid and nid != "local":
+                    self._nodes[nid] = {
+                        "node_id": nid,
+                        "hostname": str(meta.get("hostname", "")),
+                        "ip": str(meta.get("ip", "")),
+                        "remote_ip": str(meta.get("remote_ip", "")),
+                        "version": str(meta.get("version", "")),
+                        "panes": [],
+                        "counts": dict(meta.get("counts") or {}),
+                        "last_seen": float(meta.get("last_seen", 0.0)),
+                        "skills_summary": {},
+                    }
+
+    def _get_cond(self, node_id: str) -> threading.Condition:
+        with self._lock:
+            cond = self._conds.get(node_id)
+            if cond is None:
+                cond = threading.Condition(self._lock)
+                self._conds[node_id] = cond
+            return cond
+
+    def heartbeat(self, payload: Dict[str, Any], remote_ip: str = "") -> Dict[str, Any]:
+        node_id = str(payload.get("node_id", "")).strip()
+        if not node_id or node_id == "local":
+            return {"ok": False, "error": "invalid node_id (must be non-empty and not 'local')"}
+        now = time.time()
+        panes = payload.get("panes") if isinstance(payload.get("panes"), list) else []
+        norm_panes: List[Dict[str, Any]] = []
+        counts: Dict[str, int] = {}
+        for p in panes:
+            if not isinstance(p, dict):
+                continue
+            item = dict(p)
+            item["node_id"] = node_id
+            item["remote_key"] = "{}::{}".format(node_id, item.get("pane_id", ""))
+            st = str(item.get("status", "idle"))
+            if item.get("tracked", True) and st not in ("shell", "exited"):
+                counts[st] = counts.get(st, 0) + 1
+            norm_panes.append(item)
+
+        with self._lock:
+            node_rec = {
+                "node_id": node_id,
+                "hostname": str(payload.get("hostname", "")),
+                "ip": str(payload.get("ip", "") or remote_ip),
+                "remote_ip": remote_ip,
+                "version": str(payload.get("version", "")),
+                "panes": norm_panes,
+                "counts": counts,
+                "last_seen": now,
+                "skills_summary": payload.get("skills_summary") or {},
+            }
+            self._nodes[node_id] = node_rec
+            self._queues.setdefault(node_id, collections.deque())
+            self._get_cond(node_id)
+        if self.store is not None:
+            self.store.upsert_node(node_rec)
+        return {"ok": True, "node_id": node_id, "server_ts": now}
+
+    def poll_command(self, node_id: str, timeout_sec: float = 20.0) -> Optional[Dict[str, Any]]:
+        timeout_sec = max(1.0, min(float(timeout_sec), 30.0))
+        deadline = time.time() + timeout_sec
+        cond = self._get_cond(node_id)
+        with cond:
+            # Refresh last_seen on active long-poll.
+            if node_id in self._nodes:
+                self._nodes[node_id]["last_seen"] = time.time()
+            q = self._queues.setdefault(node_id, collections.deque())
+            while not q:
+                remain = deadline - time.time()
+                if remain <= 0:
+                    return None
+                cond.wait(timeout=remain)
+            rpc = q.popleft()
+            self._inflight[rpc.req_id] = rpc
+            return {"req_id": rpc.req_id, "cmd": rpc.cmd, "args": rpc.args}
+
+    def submit_result(self, req_id: str, result: Dict[str, Any]) -> bool:
+        with self._lock:
+            rpc = self._inflight.pop(req_id, None)
+            if not rpc:
+                return False
+            # If agent returned raw_ansi for tail, render safe HTML centrally on Hub.
+            if isinstance(result, dict) and result.get("raw_ansi") and not result.get("html"):
+                result = dict(result)
+                result["html"] = ansi_to_html(str(result.pop("raw_ansi")), redact=True)
+            rpc.result = result
+            rpc.event.set()
+            return True
+
+    def is_online(self, node_id: str) -> bool:
+        with self._lock:
+            n = self._nodes.get(node_id)
+            if not n:
+                return False
+            return (time.time() - float(n.get("last_seen", 0.0))) < self.offline_after_sec
+
+    def call_node(
+        self, node_id: str, cmd: str, args: Optional[Dict[str, Any]] = None, timeout_sec: float = 12.0
+    ) -> Dict[str, Any]:
+        if not self.is_online(node_id):
+            return {"ok": False, "error": "remote node '{}' is offline".format(node_id)}
+        req_id = uuid.uuid4().hex
+        rpc = _PendingRPC(req_id, cmd, args or {})
+        cond = self._get_cond(node_id)
+        with cond:
+            self._queues.setdefault(node_id, collections.deque()).append(rpc)
+            cond.notify()
+
+        finished = rpc.event.wait(timeout=timeout_sec)
+        if not finished:
+            with self._lock:
+                self._inflight.pop(req_id, None)
+                q = self._queues.get(node_id)
+                if q:
+                    try:
+                        q.remove(rpc)
+                    except ValueError:
+                        pass
+            return {"ok": False, "error": "remote node '{}' timed out on '{}'".format(node_id, cmd)}
+        return rpc.result or {"ok": False, "error": "empty remote result"}
+
+    def list_nodes(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        out: List[Dict[str, Any]] = []
+        with self._lock:
+            for nid, info in sorted(self._nodes.items()):
+                online = (now - float(info.get("last_seen", 0.0))) < self.offline_after_sec
+                out.append(
+                    {
+                        "node_id": nid,
+                        "hostname": info.get("hostname", ""),
+                        "ip": info.get("ip", ""),
+                        "online": online,
+                        "last_seen": info.get("last_seen", 0.0),
+                        "pane_count": len(info.get("panes") or []),
+                        "counts": dict(info.get("counts") or {}),
+                        "skills_summary": dict(info.get("skills_summary") or {}),
+                    }
+                )
+        return out
+
+    def get_remote_panes(self, include_all: bool = False) -> List[Dict[str, Any]]:
+        now = time.time()
+        out: List[Dict[str, Any]] = []
+        with self._lock:
+            for nid, info in sorted(self._nodes.items()):
+                online = (now - float(info.get("last_seen", 0.0))) < self.offline_after_sec
+                if not online:
+                    continue
+                for p in info.get("panes") or []:
+                    if not include_all and not p.get("tracked", True):
+                        continue
+                    out.append(dict(p))
+        return out
+
+    def aggregate_counts(self, local_counts: Dict[str, int]) -> Dict[str, int]:
+        merged = dict(local_counts)
+        now = time.time()
+        with self._lock:
+            for info in self._nodes.values():
+                if (now - float(info.get("last_seen", 0.0))) >= self.offline_after_sec:
+                    continue
+                for k, v in (info.get("counts") or {}).items():
+                    merged[k] = merged.get(k, 0) + int(v)
+        return merged

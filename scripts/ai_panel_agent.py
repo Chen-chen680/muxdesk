@@ -1,0 +1,1311 @@
+#!/usr/bin/env python3
+"""Standalone zero-dependency remote node agent for ai-panel Hub.
+
+Run on any other Linux dev machine to unify its tmux AI CLI sessions into the
+central ai-panel Web console (outbound HTTP only — no open ports needed):
+
+  curl -sS http://<hub-host>:8455/agent/ai_panel_agent.py -o ai_panel_agent.py
+  python3 ai_panel_agent.py --hub http://<hub-host>:8455 --token "$AGENT_TOKEN" --node "$(hostname -s)"
+"""
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+AGENT_VERSION = "0.2.4"
+SEP = "<<<AIP>>>"
+BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,40}$")
+WAITING_PATTERNS = [
+    re.compile(r"\[\s*[Yy]\s*/\s*[Nn]\s*\]"),
+    re.compile(r"\(\s*[Yy]\s*/\s*[Nn]\s*\)"),
+    re.compile(r"\byes\s*/\s*no\b", re.IGNORECASE),
+    re.compile(r"do you want to (?:proceed|continue|run|allow|apply|create|edit|delete)", re.IGNORECASE),
+    re.compile(r"allow once|allow always|approve\s*\?|press enter to continue", re.IGNORECASE),
+    re.compile(r"do you trust the contents of this project|yes,\s*i trust this folder|enter confirm\b", re.IGNORECASE),
+    re.compile(r"(?:是否继续|确认执行|请确认|等待审批|等待确认)"),
+]
+ALLOWED_TOOLS = {"": None, "bash": None, "claude": "claude", "codex": "codex", "agy": "agy", "agent": "agent"}
+BUILTIN_CMDS = {
+    "claude": [{"cmd": "/help", "desc": "查看帮助与可用命令"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/clear", "desc": "清空对话"}, {"cmd": "/model", "desc": "查看或切换模型"}, {"cmd": "/resume", "desc": "恢复历史会话"}, {"cmd": "/cost", "desc": "查看 Token / 费用统计"}, {"cmd": "/diff", "desc": "查看改动"}, {"cmd": "/review", "desc": "代码评审"}, {"cmd": "/plan", "desc": "计划模式"}, {"cmd": "/mcp", "desc": "查看 MCP 服务状态"}, {"cmd": "/memory", "desc": "查看或编辑记忆"}, {"cmd": "/status", "desc": "查看会话状态"}, {"cmd": "/exit", "desc": "退出 Claude Code"}],
+    "codex": [{"cmd": "/help", "desc": "查看可用命令"}, {"cmd": "/model", "desc": "切换模型与推理强度"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/new", "desc": "开启新对话"}, {"cmd": "/resume", "desc": "恢复历史会话"}, {"cmd": "/diff", "desc": "查看 diff"}, {"cmd": "/review", "desc": "代码审查"}, {"cmd": "/status", "desc": "查看会话与用量状态"}, {"cmd": "/approvals", "desc": "调整审批模式"}, {"cmd": "/mcp", "desc": "查看 MCP 工具"}, {"cmd": "/skills", "desc": "查看 Skills"}, {"cmd": "/quit", "desc": "退出 Codex"}],
+    "agy": [{"cmd": "/help", "desc": "查看帮助"}, {"cmd": "/goal", "desc": "长时程目标模式"}, {"cmd": "/plan", "desc": "先做分步规划再执行"}, {"cmd": "/grill-me", "desc": "逐项对齐设计决策"}, {"cmd": "/compact", "desc": "压缩当前上下文"}, {"cmd": "/schedule", "desc": "设置定时任务"}, {"cmd": "/browser", "desc": "浏览器检索/交互"}, {"cmd": "/teamwork", "desc": "多 Agent 协作"}, {"cmd": "/learn", "desc": "沉淀经验为持久规则"}, {"cmd": "/boost", "desc": "深度分析与严格验证"}, {"cmd": "/artifact", "desc": "查看/审核产物"}],
+    "agent": [{"cmd": "/help", "desc": "查看帮助"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/clear", "desc": "清空对话"}, {"cmd": "/model", "desc": "切换模型"}, {"cmd": "/review", "desc": "代码评审"}, {"cmd": "/exit", "desc": "退出 agent"}],
+}
+SECRET_PATTERNS = [
+    (re.compile(r"\b(sk-[A-Za-z0-9_\-]{16,})\b"), "sk-***REDACTED***"),
+    (re.compile(r"\b(ghp_[A-Za-z0-9]{20,})\b"), "ghp_***REDACTED***"),
+    (re.compile(r"\b(glpat-[A-Za-z0-9_\-]{16,})\b"), "glpat-***REDACTED***"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/=]{12,}", re.IGNORECASE), r"\1***REDACTED***"),
+    (re.compile(r"((?:api[_\-]?key|access[_\-]?token|auth[_\-]?token|secret[_\-]?key|password|token)\s*[:=]\s*['\"]?)([^'\"\s,;]{6,})", re.IGNORECASE), r"\1***REDACTED***"),
+]
+
+
+def run_cmd(args, input_text=None, timeout=6.0):
+    try:
+        proc = subprocess.run(
+            args, input=input_text, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, timeout=timeout, errors="replace",
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def redact_preserving_ansi(text):
+    parts = ANSI_RE.split(text)
+    toks = ANSI_RE.findall(text)
+    out = []
+    for i, seg in enumerate(parts):
+        s = seg
+        for pat, repl in SECRET_PATTERNS:
+            s = pat.sub(repl, s)
+        out.append(s)
+        if i < len(toks):
+            out.append(toks[i])
+    return "".join(out)
+
+
+def list_tmux_panes():
+    fmt = SEP.join(["#{pane_id}", "#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_pid}", "#{pane_current_command}", "#{pane_current_path}", "#{pane_title}", "#{pane_dead}"])
+    rc, out, _ = run_cmd(["tmux", "list-panes", "-a", "-F", fmt])
+    if rc != 0 or not out:
+        return []
+    res = []
+    for ln in out.splitlines():
+        p = ln.split(SEP)
+        if len(p) < 9 or p[8] == "1":
+            continue
+        try:
+            wi, pi, pid = int(p[2]), int(p[3]), int(p[4])
+        except ValueError:
+            wi, pi, pid = 0, 0, 0
+        res.append({
+            "pane_id": p[0], "session": p[1], "window_index": wi, "pane_index": pi,
+            "target": "{}:{}.{}".format(p[1], wi, pi), "pane_pid": pid,
+            "current_command": p[5], "cwd": p[6], "title": p[7],
+        })
+    return res
+
+
+def proc_tree():
+    rc, out, _ = run_cmd(["ps", "-eo", "pid=,ppid=,comm=,args="])
+    procs, children = {}, {}
+    if rc != 0:
+        return procs, children
+    for ln in out.splitlines():
+        parts = ln.strip().split(None, 3)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        comm = parts[2]
+        args = parts[3] if len(parts) > 3 else comm
+        procs[pid] = (comm, args)
+        children.setdefault(ppid, []).append(pid)
+    return procs, children
+
+
+def detect_tool(root_pid, current_cmd, title, procs, children):
+    q = [(root_pid, 0)]
+    seen = {root_pid}
+    desc = []
+    while q:
+        pid, d = q.pop(0)
+        if pid in procs:
+            desc.append(procs[pid])
+        if d < 5:
+            for cpid in children.get(pid, []):
+                if cpid not in seen:
+                    seen.add(cpid)
+                    q.append((cpid, d + 1))
+    for comm, args in desc:
+        c, a = comm.lower(), args.lower()
+        if c in ("claude", "claude.exe", "claude-go") or "claude-code/bin/claude" in a:
+            return "claude"
+        if c == "codex" or "openai-codex-" in a or "codex-code-mode" in a:
+            return "codex"
+        if c == "agy" or "antigravity-cli/agy" in a:
+            return "agy"
+        if c in ("cursor-agent", "agent") or "cursor-agent/versions/" in a:
+            return "agent"
+    cl, tl = current_cmd.lower(), title.lower()
+    if cl in ("claude", "claude.exe", "claude-go") or "claude code" in tl:
+        return "claude"
+    if cl in ("codex", "agy", "agent", "cursor-agent"):
+        return "agent" if cl == "cursor-agent" else cl
+    return None
+
+
+def discover_skills(tool="", cwd=""):
+    home = os.path.expanduser("~")
+    fm_re = re.compile(r"^---\s*\n(.*?)\n---", re.DOTALL)
+    def scan_dir(path, prefix, src):
+        items = []
+        if not path or not os.path.isdir(path):
+            return items
+        for entry in sorted(os.listdir(path)):
+            md = os.path.join(path, entry, "SKILL.md")
+            if not os.path.isfile(md):
+                continue
+            desc = ""
+            try:
+                head = open(md, "r", encoding="utf-8", errors="replace").read(1500)
+                m = fm_re.match(head)
+                if m:
+                    for ln in m.group(1).splitlines():
+                        if ln.startswith("description:"):
+                            desc = ln.split(":", 1)[1].strip().strip("\"'")[:110]
+                            break
+            except OSError:
+                pass
+            items.append({"name": entry, "display": entry, "invoke": prefix + entry, "desc": desc or "(无描述)", "source": src})
+        return items
+
+    targets = [tool] if tool in BUILTIN_CMDS else list(BUILTIN_CMDS.keys())
+    out = {}
+    for t in targets:
+        sk = []
+        if t == "claude":
+            sk += scan_dir(os.path.join(home, ".claude", "skills"), "/", "global")
+            if cwd: sk += scan_dir(os.path.join(cwd, ".claude", "skills"), "/", "project")
+        elif t == "codex":
+            sk += scan_dir(os.path.join(home, ".codex", "skills"), "$", "global")
+        elif t == "agy":
+            sk += scan_dir(os.path.join(home, ".gemini", "config", "skills"), "/", "global")
+        elif t == "agent":
+            sk += scan_dir(os.path.join(home, ".cursor", "skills"), "/", "global")
+        out[t] = {"commands": list(BUILTIN_CMDS.get(t, [])), "skills": sk, "skill_count": len(sk)}
+    if tool and tool in out:
+        return {"ok": True, "tool": tool, "data": out[tool]}
+    return {"ok": True, "tools": out}
+
+
+def _redact_plain(text):
+    s = str(text or "")
+    for pat, repl in SECRET_PATTERNS:
+        s = pat.sub(repl, s)
+    return s
+
+
+_INJECTED_PREFIXES = (
+    "# AGENTS.md instructions",
+    "<INSTRUCTIONS>",
+    "<environment_context>",
+    "<user_instructions>",
+    "<permissions instructions>",
+    "<turn_aborted>",
+    "<subagent_notification>",
+    "<system_message>",
+    "<local-command-caveat>",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<command-name>",
+    "<command-message>",
+    "<command-args>",
+)
+_MAX_MSG_CHARS = 32000
+
+
+def _read_jsonl_tail_lines(path, max_bytes=4 * 1024 * 1024):
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if size > max_bytes:
+            f.seek(size - max_bytes)
+            f.readline()
+        raw = f.read()
+    return raw.decode("utf-8", errors="replace").splitlines()
+
+
+def _is_injected_prompt(text):
+    s = (text or "").lstrip()
+    return any(s.startswith(p) for p in _INJECTED_PREFIXES)
+
+
+def _extract_shell_summary(text):
+    if not (text or "").lstrip().startswith("<user_shell_command>"):
+        return None
+    mc = re.search(r"<command>\s*(.*?)\s*</command>", text, re.DOTALL)
+    me = re.search(r"Exit code:\s*(\d+)", text)
+    cmd = (mc.group(1).replace("\n", " ").strip()[:60]) if mc else "shell"
+    code = (" (exit {})".format(me.group(1))) if me else ""
+    return "shell: " + cmd + code
+
+
+def _find_codex_rollout(cwd):
+    norm_cwd = os.path.normpath(os.path.expanduser(cwd or ""))
+    if not norm_cwd:
+        return None
+    files = glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/*.jsonl"))
+    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for fp in files[:80]:
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                first = f.readline()
+            if not first:
+                continue
+            meta = json.loads(first)
+            payload = meta.get("payload") if isinstance(meta.get("payload"), dict) else meta
+            if os.path.normpath(str(payload.get("cwd", ""))) == norm_cwd:
+                return fp
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _parse_codex_transcript(cwd, limit=80):
+    fp = _find_codex_rollout(cwd)
+    if not fp:
+        return {"ok": True, "available": False, "tool": "codex", "messages": [], "message": "远端未找到匹配的 Codex 会话记录文件"}
+    messages, pending_tools = [], []
+    last_ts, last_model, last_tokens, turn_ended = "", "", {}, False
+    for ln in _read_jsonl_tail_lines(fp):
+        if not ln.strip():
+            continue
+        try:
+            o = json.loads(ln)
+        except ValueError:
+            continue
+        otype = o.get("type")
+        p = o.get("payload") or {}
+        if not isinstance(p, dict):
+            continue
+        if otype == "turn_context":
+            m = str(p.get("model") or "").strip()
+            eff = str(p.get("effort") or "").strip()
+            if m:
+                last_model = "{} · {}".format(m, eff) if eff else m
+            continue
+        if otype == "event_msg":
+            et = str(p.get("type") or "")
+            if et == "token_count":
+                info = p.get("info") if isinstance(p.get("info"), dict) else {}
+                lu = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
+                if lu:
+                    last_tokens = {
+                        "input": int(lu.get("input_tokens") or 0),
+                        "output": int(lu.get("output_tokens") or 0),
+                        "cache": int(lu.get("cached_input_tokens") or 0),
+                    }
+            elif et in ("task_complete", "turn_aborted"):
+                turn_ended = True
+            elif et == "task_started":
+                turn_ended = False
+            continue
+        if otype != "response_item":
+            continue
+        if o.get("timestamp"):
+            last_ts = str(o.get("timestamp"))
+        ptype = p.get("type")
+        if ptype in ("custom_tool_call", "function_call"):
+            tname = str(p.get("name") or "tool")
+            raw_in = str(p.get("input") or p.get("arguments") or "").strip()
+            if tname in ("send_message_to_user_async", "send_message_to_user") and raw_in:
+                reply_text = ""
+                try:
+                    pa = json.loads(raw_in)
+                    if isinstance(pa, dict):
+                        reply_text = str(pa.get("message") or "").strip()
+                except ValueError:
+                    reply_text = ""
+                if reply_text:
+                    red = _redact_plain(reply_text)
+                    trunc = len(red) > _MAX_MSG_CHARS
+                    if trunc:
+                        red = red[:_MAX_MSG_CHARS] + "\n...(内容过长已截断)"
+                    messages.append({
+                        "role": "assistant", "text": red, "tools": pending_tools[-12:],
+                        "ts": o.get("timestamp") or "", "raw_head": reply_text[:200], "truncated": trunc,
+                    })
+                    pending_tools = []
+                    continue
+            rc_in = raw_in.replace("\n", " ").strip()
+            hint = (": " + rc_in[:64] + ("..." if len(rc_in) > 64 else "")) if rc_in else ""
+            pending_tools.append(_redact_plain(tname + hint))
+            turn_ended = False
+            continue
+        if ptype != "message":
+            continue
+        role = str(p.get("role", ""))
+        if role not in ("user", "assistant"):
+            continue
+        content = p.get("content")
+        parts = []
+        if isinstance(content, list):
+            for c in content:
+                if isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text"):
+                    t = str(c.get("text", ""))
+                    if t:
+                        parts.append(t)
+        elif isinstance(content, str):
+            parts.append(content)
+        text = "\n".join(parts).strip()
+        if not text:
+            continue
+        if role == "user":
+            sh_sum = _extract_shell_summary(text)
+            if sh_sum:
+                pending_tools.append(_redact_plain(sh_sum))
+                continue
+            if _is_injected_prompt(text):
+                continue
+            if messages and messages[-1]["role"] == "user" and messages[-1]["raw_head"] == text[:200]:
+                continue
+            pending_tools = []
+        red = _redact_plain(text)
+        trunc = len(red) > _MAX_MSG_CHARS
+        if trunc:
+            red = red[:_MAX_MSG_CHARS] + "\n...(内容过长已截断)"
+        msg_tools = pending_tools[-12:] if (role == "assistant" and pending_tools) else []
+        if role == "assistant":
+            pending_tools = []
+        messages.append({
+            "role": role, "text": red, "tools": msg_tools,
+            "ts": o.get("timestamp") or "", "raw_head": text[:200], "truncated": trunc,
+        })
+    for m in messages:
+        m.pop("raw_head", None)
+    last_msg = messages[-1] if messages else None
+    live_activity = None
+    if pending_tools or (not turn_ended and last_msg and last_msg["role"] == "user"):
+        live_activity = {
+            "active": not turn_ended,
+            "tool_count": len(pending_tools),
+            "current_tool": pending_tools[-1] if pending_tools else "",
+            "recent_tools": pending_tools[-12:],
+            "started_at": (last_msg.get("ts") if last_msg and last_msg["role"] == "user" else ""),
+            "last_update_at": last_ts,
+        }
+    messages = messages[-max(10, min(int(limit or 80), 200)):]
+    return {
+        "ok": True, "available": True, "tool": "codex", "source_file": os.path.basename(fp),
+        "message_count": len(messages), "messages": messages, "live_activity": live_activity,
+        "meta": {"model": last_model, "tokens": last_tokens, "last_update_at": last_ts},
+    }
+
+
+def _find_claude_jsonl(cwd):
+    norm_cwd = os.path.normpath(os.path.expanduser(cwd or ""))
+    if not norm_cwd:
+        return None
+    base = os.path.expanduser("~/.claude/projects")
+    if not os.path.isdir(base):
+        return None
+    slug = norm_cwd.replace("/", "-").replace("_", "-")
+    cand = os.path.join(base, slug)
+    files = glob.glob(os.path.join(cand, "*.jsonl")) if os.path.isdir(cand) else []
+    if files:
+        files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        return files[0]
+    all_files = glob.glob(os.path.join(base, "*", "*.jsonl"))
+    all_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for fp in all_files[:40]:
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                for _ in range(8):
+                    ln = f.readline()
+                    if not ln:
+                        break
+                    if '"cwd"' in ln and os.path.normpath(str(json.loads(ln).get("cwd", ""))) == norm_cwd:
+                        return fp
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _parse_claude_transcript(cwd, limit=80):
+    fp = _find_claude_jsonl(cwd)
+    if not fp:
+        return {"ok": True, "available": False, "tool": "claude", "messages": [], "message": "远端未找到匹配的 Claude Code 会话记录文件"}
+    messages, pending_tools = [], []
+    last_model, last_tokens, last_ts, last_thinking = "", {}, "", ""
+    for ln in _read_jsonl_tail_lines(fp):
+        if not ln.strip():
+            continue
+        try:
+            o = json.loads(ln)
+        except ValueError:
+            continue
+        typ = o.get("type")
+        if typ not in ("user", "assistant"):
+            continue
+        msg = o.get("message")
+        if not isinstance(msg, dict):
+            continue
+        if o.get("timestamp"):
+            last_ts = str(o.get("timestamp"))
+        if typ == "assistant":
+            if msg.get("model"):
+                last_model = str(msg.get("model"))
+            usage = msg.get("usage")
+            if isinstance(usage, dict):
+                last_tokens = {
+                    "input": int(usage.get("input_tokens") or 0),
+                    "output": int(usage.get("output_tokens") or 0),
+                    "cache": int(usage.get("cache_read_input_tokens") or 0),
+                }
+        content = msg.get("content")
+        parts, tool_notes = [], []
+        if isinstance(content, str) and content.strip():
+            parts.append(content.strip())
+        elif isinstance(content, list):
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "text":
+                    t = str(b.get("text", "")).strip()
+                    if t:
+                        parts.append(t)
+                elif bt == "thinking":
+                    th = str(b.get("thinking") or "").strip().replace("\n", " ")
+                    if th:
+                        last_thinking = _redact_plain(th[:180])
+                elif bt == "tool_use":
+                    tname = str(b.get("name") or "tool")
+                    inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                    note = tname
+                    for k in ("file_path", "path", "command", "pattern", "query", "url"):
+                        if inp.get(k):
+                            sv = str(inp[k]).replace("\n", " ").strip()
+                            note = "{}: {}".format(tname, sv[:69] + "..." if len(sv) > 72 else sv)
+                            break
+                    tool_notes.append(_redact_plain(note))
+        text = ANSI_RE.sub("", "\n\n".join(parts)).strip()
+        if typ == "user" and _is_injected_prompt(text):
+            continue
+        if not text and not tool_notes:
+            continue
+        if typ == "assistant" and not text and tool_notes:
+            pending_tools.extend(tool_notes)
+            continue
+        if typ == "user":
+            pending_tools = []
+            last_thinking = ""
+        red = _redact_plain(text)
+        trunc = len(red) > _MAX_MSG_CHARS
+        if trunc:
+            red = red[:_MAX_MSG_CHARS] + "\n...(内容过长已截断)"
+        if typ == "assistant" and (pending_tools or tool_notes):
+            merged = pending_tools + tool_notes
+            att_tools, total_cnt, pending_tools = merged[-20:], len(merged), []
+        else:
+            att_tools, total_cnt = [], 0
+        messages.append({
+            "role": typ, "text": red, "tools": att_tools, "tool_count": total_cnt,
+            "ts": o.get("timestamp") or "", "truncated": trunc,
+        })
+    last_msg = messages[-1] if messages else None
+    live_activity = None
+    if pending_tools or (last_msg and last_msg["role"] == "user"):
+        live_activity = {
+            "active": True, "tool_count": len(pending_tools),
+            "current_tool": pending_tools[-1] if pending_tools else "",
+            "recent_tools": pending_tools[-14:],
+            "started_at": (last_msg.get("ts") if last_msg and last_msg["role"] == "user" else ""),
+            "last_update_at": last_ts, "thinking": last_thinking,
+        }
+    messages = messages[-max(10, min(int(limit or 80), 200)):]
+    return {
+        "ok": True, "available": True, "tool": "claude", "source_file": os.path.basename(fp),
+        "message_count": len(messages), "messages": messages, "live_activity": live_activity,
+        "meta": {"model": last_model, "tokens": last_tokens, "last_update_at": last_ts},
+    }
+
+
+def _find_agy_transcript(cwd, pane_pid=0):
+    import calendar
+    brain_root = os.path.expanduser("~/.gemini/antigravity-cli/brain")
+    if not os.path.isdir(brain_root):
+        return None
+    proc_start = 0.0
+    if pane_pid > 0:
+        try:
+            proc_start = float(os.path.getctime("/proc/{}".format(pane_pid)))
+        except OSError:
+            proc_start = 0.0
+        procs, children = proc_tree()
+        q, seen = [pane_pid], {pane_pid}
+        while q:
+            pid = q.pop(0)
+            _, args = procs.get(pid, ("", ""))
+            m = re.search(r"(?:--conversation[=\s]+|--resume[=\s]+|-r\s+)([0-9a-fA-F\-]{36})", args or "")
+            if m:
+                cid = m.group(1)
+                for fn in ("transcript.jsonl", "transcript_full.jsonl"):
+                    cand = os.path.join(brain_root, cid, ".system_generated", "logs", fn)
+                    if os.path.isfile(cand):
+                        return cand
+            for cp in children.get(pid, []):
+                if cp not in seen:
+                    seen.add(cp)
+                    q.append(cp)
+    norm_cwd = os.path.normpath(os.path.expanduser(cwd or ""))
+    if not norm_cwd:
+        return None
+    cwd_pat = re.compile(re.escape(norm_cwd) + r'(?=[\\"\s,\n\r]|$)')
+    cands = []
+    for d in os.listdir(brain_root):
+        fp = os.path.join(brain_root, d, ".system_generated", "logs", "transcript.jsonl")
+        if os.path.isfile(fp):
+            cands.append((os.path.getmtime(fp), fp))
+    cands.sort(reverse=True)
+    for _, fp in cands[:20]:
+        if proc_start > 0:
+            t_start = 0.0
+            try:
+                first = open(fp, "r", encoding="utf-8", errors="replace").readline()
+                m_ts = re.match(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})", str(json.loads(first).get("created_at") or ""))
+                if m_ts:
+                    t_start = float(calendar.timegm(tuple(int(x) for x in m_ts.groups()) + (0, 0, 0)))
+            except (OSError, ValueError):
+                pass
+            if t_start > 0 and t_start < (proc_start - 10.0):
+                continue
+        try:
+            head = _read_jsonl_tail_lines(fp, max_bytes=2 * 1024 * 1024)
+            if cwd_pat.search("\n".join(head[:120])):
+                return fp
+        except OSError:
+            continue
+    return None
+
+
+def _parse_agy_transcript(cwd, pane_pid=0, limit=80):
+    fp = _find_agy_transcript(cwd, pane_pid=pane_pid)
+    if not fp:
+        return {"ok": True, "available": False, "tool": "agy", "messages": [], "message": "远端未找到匹配的 agy 对话记录"}
+    messages, pending_tools = [], []
+    last_model, last_tokens, last_step_ts = "", {}, ""
+    for ln in _read_jsonl_tail_lines(fp):
+        if not ln.strip():
+            continue
+        try:
+            o = json.loads(ln)
+        except ValueError:
+            continue
+        tp = str(o.get("type") or "")
+        if tp == "USER_INPUT":
+            txt = str(o.get("content") or "").strip()
+            txt = re.sub(r"<USER_REQUEST>\s*", "", txt)
+            txt = re.sub(r"\s*</USER_REQUEST>[\s\S]*$", "", txt).strip()
+            if not txt:
+                continue
+            pending_tools = []
+            red = _redact_plain(txt)
+            messages.append({
+                "role": "user", "text": red[:_MAX_MSG_CHARS], "tools": [],
+                "ts": str(o.get("created_at") or ""), "truncated": len(red) > _MAX_MSG_CHARS,
+            })
+        elif tp == "PLANNER_RESPONSE":
+            if o.get("model"):
+                last_model = str(o.get("model"))
+            if o.get("input_tokens") or o.get("output_tokens"):
+                last_tokens = {
+                    "input": int(o.get("input_tokens") or 0),
+                    "output": int(o.get("output_tokens") or 0),
+                    "cache": int(o.get("cache_read_tokens") or 0),
+                }
+            if o.get("created_at"):
+                last_step_ts = str(o.get("created_at"))
+            tcs = o.get("tool_calls") or []
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if isinstance(tc, dict):
+                        tname = str(tc.get("name") or tc.get("tool_name") or "tool")
+                        targs = tc.get("args") or tc.get("arguments") or {}
+                        hint = ""
+                        if isinstance(targs, dict):
+                            for k in ("toolSummary", "Path", "CommandLine", "query"):
+                                if targs.get(k):
+                                    s = str(targs[k]).replace("\n", " ").strip()
+                                    hint = ": " + (s[:64] + "..." if len(s) > 64 else s)
+                                    break
+                        pending_tools.append(_redact_plain(tname + hint))
+            content = str(o.get("content") or "").strip()
+            if not content:
+                continue
+            red = _redact_plain(content)
+            trunc = len(red) > _MAX_MSG_CHARS
+            if trunc:
+                red = red[:_MAX_MSG_CHARS] + "\n...(内容过长已截断)"
+            messages.append({
+                "role": "assistant", "text": red, "tools": pending_tools[-16:],
+                "ts": last_step_ts, "truncated": trunc,
+            })
+            pending_tools = []
+    last_msg = messages[-1] if messages else None
+    live_activity = None
+    if pending_tools or (last_msg and last_msg["role"] == "user"):
+        live_activity = {
+            "active": True, "tool_count": len(pending_tools),
+            "current_tool": pending_tools[-1] if pending_tools else "",
+            "recent_tools": pending_tools[-14:],
+            "started_at": (last_msg.get("ts") if last_msg and last_msg["role"] == "user" else ""),
+            "last_update_at": last_step_ts, "last_model": last_model, "last_tokens": last_tokens,
+        }
+    conv_id = fp.split("/brain/")[1].split("/")[0] if "/brain/" in fp else os.path.basename(fp)
+    messages = messages[-max(10, min(int(limit or 80), 200)):]
+    return {
+        "ok": True, "available": True, "tool": "agy", "source_file": conv_id[:8] + "/transcript",
+        "message_count": len(messages), "messages": messages, "live_activity": live_activity,
+        "meta": {"model": last_model, "tokens": last_tokens, "last_update_at": last_step_ts},
+    }
+
+
+def extract_live_pane_status(pane_id, pane_status="idle"):
+    out = {"pane_status": pane_status, "status_line": "", "live_preview": []}
+    if not pane_id:
+        return out
+    rc, raw, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", pane_id, "-S", "-18"])
+    if rc != 0 or not raw:
+        return out
+    skip_re = re.compile(
+        r"^(?:[─━═\-]{4,}|>\s*$|›\s*$|›\s*Ask Codex|esc to cancel|\?\s*for shortcuts|←\s*for agents|└\s*Tip:|Tip:|⏵|bypass permissions)",
+        re.IGNORECASE,
+    )
+    useful = [ANSI_RE.sub("", ln).strip() for ln in raw.splitlines()]
+    useful = [st for st in useful if st and not skip_re.match(st)]
+    status_re = re.compile(
+        r"([\u2800-\u28ff✽✦✶·]\s*\S+|thinking|pondering|working|generating|running command|searching|reading|editing|waiting|pursuing goal|esc to interrupt|ctrl\+c to interrupt)",
+        re.IGNORECASE,
+    )
+    for st in reversed(useful[-8:]):
+        if re.search(r"·\s*~/", st):
+            continue
+        if status_re.search(st):
+            out["status_line"] = _redact_plain(st)[:140]
+            break
+    if pane_status in ("running", "waiting_input") and useful:
+        filtered = [u for u in useful[-6:] if not re.search(r"·\s*~/", u) and u != out["status_line"]]
+        out["live_preview"] = [_redact_plain(u)[:160] for u in filtered[-3:]]
+    return out
+
+
+def read_remote_transcript(tool, cwd, limit=80, pane_pid=0):
+    t = (tool or "").strip().lower()
+    if t == "codex":
+        return _parse_codex_transcript(cwd, limit=limit)
+    if t == "claude":
+        return _parse_claude_transcript(cwd, limit=limit)
+    if t == "agy":
+        return _parse_agy_transcript(cwd, pane_pid=pane_pid, limit=limit)
+    return {"ok": True, "available": False, "tool": t, "messages": [], "message": "该工具暂无结构化对话记录，请切换到「终端」视图查看。"}
+
+
+class RemoteAgent:
+    def __init__(self, hub_url, token, node_id, poll_sec=3.0):
+        self.hub_url = hub_url.rstrip("/")
+        self.token = token
+        self.node_id = node_id
+        self.poll_sec = poll_sec
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.hostname = socket.gethostname()
+        try:
+            self.ip = socket.gethostbyname(self.hostname)
+        except OSError:
+            self.ip = ""
+        self.state = {}
+        self.lock = threading.Lock()
+        self.stop_flag = False
+
+    def _http(self, method, path, payload=None, timeout=10.0):
+        url = self.hub_url + path
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+        headers = {"Authorization": "Bearer " + self.token}
+        if data is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with self.opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def scan_panes(self):
+        now = time.time()
+        panes = list_tmux_panes()
+        procs, children = proc_tree()
+        result = []
+        for p in panes:
+            tool = detect_tool(p["pane_pid"], p["current_command"], p["title"], procs, children)
+            pid = p["pane_id"]
+            if not tool:
+                result.append({
+                    "pane_id": pid, "session": p["session"], "window_index": p["window_index"],
+                    "pane_index": p["pane_index"], "target": p["target"],
+                    "tool": p["current_command"] or "bash", "status": "shell",
+                    "title": p["title"], "cwd": p["cwd"], "status_since": now, "tracked": False,
+                })
+                continue
+            rc, raw, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", pid, "-S", "-40"])
+            clean = ANSI_RE.sub("", raw or "") if rc == 0 else ""
+            tail = "\n".join([ln for ln in clean.splitlines() if ln.strip()][-12:])
+            h = hashlib.sha1(tail.encode("utf-8", errors="replace")).hexdigest()[:16]
+            with self.lock:
+                prev = self.state.get(pid)
+                changed = bool(prev and prev["hash"] != h)
+                last_change = now if (not prev or changed) else prev["last_change"]
+                old_status = prev["status"] if prev else "idle"
+                status_since = prev["status_since"] if prev else now
+
+            if any(pt.search(tail) for pt in WAITING_PATTERNS):
+                st = "waiting_input"
+            elif BRAILLE_RE.search(p["title"] or "") or BRAILLE_RE.search(tail[-200:]):
+                st = "running"
+            elif changed:
+                st = "running"
+            elif old_status == "running" and (now - last_change) >= 8.0:
+                st = "done"
+            else:
+                st = old_status if old_status in ("running", "done", "waiting_input") else "idle"
+
+            if st != old_status:
+                status_since = now
+            with self.lock:
+                self.state[pid] = {"hash": h, "last_change": last_change, "status": st, "status_since": status_since}
+            result.append({
+                "pane_id": pid, "session": p["session"], "window_index": p["window_index"],
+                "pane_index": p["pane_index"], "target": p["target"], "tool": tool,
+                "status": st, "title": p["title"], "cwd": p["cwd"], "status_since": status_since,
+                "tracked": True, "last_summary": redact_preserving_ansi(tail)[:600],
+            })
+        return result
+
+    def exec_command(self, cmd, args):
+        args = args or {}
+        if cmd == "tail":
+            target = str(args.get("target", ""))
+            lines = max(5, min(int(args.get("lines", 120)), 500))
+            rc, raw, err = run_cmd(["tmux", "capture-pane", "-e", "-p", "-t", target, "-S", "-{}".format(max(lines, 60))])
+            if rc != 0:
+                return {"ok": False, "error": err.strip() or "capture-pane failed"}
+            rows = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            while rows and not ANSI_RE.sub("", rows[-1]).strip():
+                rows.pop()
+            sliced = "\n".join(rows[-lines:])
+            redacted = redact_preserving_ansi(sliced)
+            plain = ANSI_RE.sub("", redacted)
+            _, dim_out, _ = run_cmd(["tmux", "display-message", "-p", "-t", target, "#{pane_width} #{pane_height} #{alternate_on} #{mouse_any_flag} #{history_size}"])
+            w = h = hist = 0
+            alt_on = mouse_on = False
+            dp = dim_out.strip().split()
+            if len(dp) >= 2:
+                try: w, h = int(dp[0]), int(dp[1])
+                except ValueError: pass
+            if len(dp) >= 4:
+                alt_on = dp[2] == "1"
+                mouse_on = dp[3] == "1"
+            if len(dp) >= 5:
+                try: hist = int(dp[4])
+                except ValueError: pass
+            scrolled_hint = "back to bottom" in "\n".join(plain.splitlines()[-8:]).lower()
+            return {"ok": True, "target": target, "pane_width": w, "pane_height": h, "alternate_on": alt_on, "mouse_on": mouse_on, "history_size": hist, "scrolled_hint": scrolled_hint, "raw_ansi": redacted, "text": plain}
+
+        if cmd == "send":
+            target = str(args.get("target", ""))
+            text = str(args.get("text", ""))
+            buf = "aip_" + uuid.uuid4().hex[:8]
+            rc, _, err = run_cmd(["tmux", "load-buffer", "-b", buf, "-"], input_text=text)
+            if rc != 0:
+                return {"ok": False, "error": err.strip()}
+            rc, _, err = run_cmd(["tmux", "paste-buffer", "-d", "-p", "-b", buf, "-t", target])
+            if rc != 0:
+                run_cmd(["tmux", "load-buffer", "-b", buf, "-"], input_text=text)
+                rc, _, err = run_cmd(["tmux", "paste-buffer", "-d", "-b", buf, "-t", target])
+                if rc != 0:
+                    return {"ok": False, "error": err.strip()}
+            time.sleep(0.15)
+            run_cmd(["tmux", "send-keys", "-t", target, "Enter"])
+            return {"ok": True, "message": "sent to {}@{}".format(target, self.node_id)}
+
+        if cmd == "approve":
+            target = str(args.get("target", ""))
+            dec = str(args.get("decision", "y")).lower()
+            key = {"y": "y", "yes": "y", "n": "n", "no": "n", "enter": "Enter"}.get(dec, dec)
+            if key not in ("y", "n", "Enter", "1", "2", "3"):
+                return {"ok": False, "error": "invalid decision"}
+            rc, _, err = run_cmd(["tmux", "send-keys", "-t", target, key])
+            if rc == 0 and key != "Enter":
+                time.sleep(0.08)
+                run_cmd(["tmux", "send-keys", "-t", target, "Enter"])
+            return {"ok": rc == 0, "message": "sent '{}' to {}@{}".format(key, target, self.node_id), "error": err.strip()}
+
+        if cmd == "cancel":
+            target = str(args.get("target", ""))
+            rc, _, err = run_cmd(["tmux", "send-keys", "-t", target, "C-c"])
+            return {"ok": rc == 0, "message": "sent Ctrl-C to {}@{}".format(target, self.node_id), "error": err.strip()}
+
+        if cmd == "new_session":
+            name = str(args.get("name", "")).strip()
+            if not SESSION_NAME_RE.match(name):
+                return {"ok": False, "error": "invalid session name"}
+            cwd = os.path.expanduser(str(args.get("cwd", "")).strip() or "~")
+            if not os.path.isdir(cwd):
+                return {"ok": False, "error": "cwd not found: " + cwd}
+            tool = str(args.get("tool", "bash")).strip().lower()
+            if tool not in ALLOWED_TOOLS:
+                return {"ok": False, "error": "unsupported tool"}
+            argv = ["tmux", "new-session", "-d", "-s", name, "-c", cwd]
+            if ALLOWED_TOOLS[tool]:
+                res = shutil.which(ALLOWED_TOOLS[tool])
+                if not res:
+                    return {"ok": False, "error": "command not found: " + ALLOWED_TOOLS[tool]}
+                argv.append(res)
+            rc, _, err = run_cmd(argv)
+            return {"ok": rc == 0, "message": "created '{}'@{}".format(name, self.node_id), "error": err.strip()}
+
+        if cmd == "rename_session":
+            old_n = str(args.get("old_name") or args.get("target") or "").strip()
+            new_n = str(args.get("new_name", "")).strip()
+            if not old_n or not SESSION_NAME_RE.match(new_n):
+                return {"ok": False, "error": "invalid names"}
+            rc, _, err = run_cmd(["tmux", "rename-session", "-t", old_n, new_n])
+            return {"ok": rc == 0, "message": "renamed '{}'@'{}' -> '{}'".format(old_n, self.node_id, new_n), "error": err.strip()}
+
+        if cmd == "kill_session":
+            name = str(args.get("session") or args.get("target") or "").strip()
+            rc, _, err = run_cmd(["tmux", "kill-session", "-t", name])
+            return {"ok": rc == 0, "message": "killed '{}'@{}".format(name, self.node_id), "error": err.strip()}
+
+        if cmd == "skills":
+            return discover_skills(str(args.get("tool", "")), str(args.get("cwd", "")))
+
+        if cmd == "new_window":
+            session = str(args.get("session") or args.get("target") or "").strip()
+            win_name = str(args.get("window_name", "")).strip()
+            cwd = os.path.expanduser(str(args.get("cwd", "")).strip())
+            tool = str(args.get("tool", "bash")).strip().lower()
+            argv = ["tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", session]
+            if win_name and SESSION_NAME_RE.match(win_name):
+                argv.extend(["-n", win_name])
+            if cwd and os.path.isdir(cwd):
+                argv.extend(["-c", cwd])
+            if ALLOWED_TOOLS.get(tool):
+                res = shutil.which(ALLOWED_TOOLS[tool])
+                if not res:
+                    return {"ok": False, "error": "command not found: " + ALLOWED_TOOLS[tool]}
+                argv.append(res)
+            rc, out, err = run_cmd(argv)
+            return {"ok": rc == 0, "pane_id": out.strip(), "message": "new window in {}@{}".format(session, self.node_id), "error": err.strip()}
+
+        if cmd == "split_pane":
+            target = str(args.get("target", "")).strip()
+            flag = "-v" if str(args.get("direction", "h")).lower() == "v" else "-h"
+            cwd = os.path.expanduser(str(args.get("cwd", "")).strip())
+            tool = str(args.get("tool", "bash")).strip().lower()
+            argv = ["tmux", "split-window", flag, "-d", "-P", "-F", "#{pane_id}", "-t", target]
+            if cwd and os.path.isdir(cwd):
+                argv.extend(["-c", cwd])
+            if ALLOWED_TOOLS.get(tool):
+                res = shutil.which(ALLOWED_TOOLS[tool])
+                if not res:
+                    return {"ok": False, "error": "command not found: " + ALLOWED_TOOLS[tool]}
+                argv.append(res)
+            rc, out, err = run_cmd(argv)
+            return {"ok": rc == 0, "pane_id": out.strip(), "message": "split {}@{}".format(target, self.node_id), "error": err.strip()}
+
+        if cmd == "kill_pane":
+            target = str(args.get("target", "")).strip()
+            rc, _, err = run_cmd(["tmux", "kill-pane", "-t", target])
+            return {"ok": rc == 0, "message": "closed pane {}@{}".format(target, self.node_id), "error": err.strip()}
+
+        if cmd == "zoom_pane":
+            target = str(args.get("target", "")).strip()
+            rc, _, err = run_cmd(["tmux", "resize-pane", "-Z", "-t", target])
+            return {"ok": rc == 0, "message": "toggled zoom {}@{}".format(target, self.node_id), "error": err.strip()}
+
+        if cmd == "rename_window":
+            target = str(args.get("target", "")).strip()
+            new_name = str(args.get("new_name", "")).strip()
+            if not SESSION_NAME_RE.match(new_name):
+                return {"ok": False, "error": "invalid window name"}
+            rc, _, err = run_cmd(["tmux", "rename-window", "-t", target, new_name])
+            return {"ok": rc == 0, "message": "renamed window -> " + new_name, "error": err.strip()}
+
+        if cmd == "send_key":
+            target = str(args.get("target", "")).strip()
+            k = str(args.get("key", "")).strip().lower()
+            keymap = {
+                "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+                "pgup": "PageUp", "pgdn": "PageDown", "pageup": "PageUp", "pagedown": "PageDown",
+                "home": "Home", "end": "End",
+                "enter": "Enter", "tab": "Tab", "btab": "BTab", "shift-tab": "BTab",
+                "esc": "Escape", "escape": "Escape", "space": "Space", "bspace": "BSpace",
+                "c-c": "C-c", "c-d": "C-d", "c-l": "C-l", "c-o": "C-o", "c-b": "C-b",
+                "y": "y", "n": "n", "a": "a", "p": "p", "1": "1", "2": "2", "3": "3", "4": "4", "q": "q",
+            }
+            if k == "esc2":
+                rc1, _, err1 = run_cmd(["tmux", "send-keys", "-t", target, "Escape"])
+                time.sleep(0.1)
+                rc2, _, err2 = run_cmd(["tmux", "send-keys", "-t", target, "Escape"])
+                return {"ok": (rc1 == 0 and rc2 == 0), "message": "sent Esc x2", "error": err2 or err1}
+            tk = keymap.get(k)
+            if not tk:
+                return {"ok": False, "error": "unsupported key: " + k}
+            rc, _, err = run_cmd(["tmux", "send-keys", "-t", target, tk])
+            return {"ok": rc == 0, "message": "sent key " + k, "error": err.strip()}
+
+        if cmd == "tool_info":
+            t = str(args.get("tool", "")).strip().lower()
+            shortcuts = {
+                "claude": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Ctrl+O 详情", "key": "c-o"}, {"label": "Ctrl+B 后台", "key": "c-b"}, {"label": "Esc 中断", "key": "esc"}, {"label": "Esc×2 回退", "key": "esc2"}],
+                "codex": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Tab 补全", "key": "tab"}, {"label": "Esc 取消", "key": "esc"}, {"label": "批准 y", "key": "y"}, {"label": "总是 a", "key": "a"}],
+                "agy": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Tab 补全", "key": "tab"}, {"label": "Esc 取消", "key": "esc"}, {"label": "Ctrl+C 中断", "key": "c-c"}, {"label": "Ctrl+L 清屏", "key": "c-l"}],
+            }
+            return {"ok": True, "tool": t, "data": {"tool": t, "shortcuts": shortcuts.get(t, [{"label": "Shift+Tab", "key": "btab"}, {"label": "Esc", "key": "esc"}])}}
+
+        if cmd == "git_diff":
+            cwd = os.path.expanduser(str(args.get("cwd", "")).strip())
+            if not cwd or not os.path.isdir(cwd):
+                return {"ok": False, "error": "directory not found: " + cwd}
+            rc_t, top_out, _ = run_cmd(["git", "-C", cwd, "rev-parse", "--show-toplevel"])
+            if rc_t != 0:
+                return {"ok": True, "is_git": False, "cwd": cwd, "message": "当前目录不是 Git 仓库"}
+            repo = top_out.strip()
+            _, br_out, _ = run_cmd(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"])
+            _, st_out, _ = run_cmd(["git", "-C", repo, "status", "--short", "-uall"])
+            files = [{"status": (ln[:2].strip() or "?"), "path": ln[3:].strip()} for ln in st_out.splitlines()[:100] if len(ln) >= 3]
+            _, stat_out, _ = run_cmd(["git", "-C", repo, "diff", "--stat", "HEAD"])
+            d_args = ["git", "-C", repo, "diff", "--no-color", "HEAD"]
+            sf = str(args.get("file", "")).strip()
+            if sf:
+                rp = os.path.realpath(os.path.join(repo, sf))
+                if not rp.startswith(os.path.realpath(repo) + os.sep):
+                    return {"ok": False, "error": "invalid file path"}
+                d_args.extend(["--", os.path.relpath(rp, os.path.realpath(repo))])
+            _, diff_out, _ = run_cmd(d_args)
+            if not diff_out.strip():
+                _, diff_out, _ = run_cmd(["git", "-C", repo, "diff", "--no-color"] + (["--", sf] if sf else []))
+            trunc = len(diff_out) > 60000
+            return {
+                "ok": True, "is_git": True, "repo_root": repo, "branch": br_out.strip() or "HEAD",
+                "files": files, "stat": redact_preserving_ansi(stat_out.strip()),
+                "diff": redact_preserving_ansi(diff_out[:60000]), "file": sf, "truncated": trunc,
+            }
+
+        if cmd == "transcript":
+            tool_q = str(args.get("tool", "")).strip().lower()
+            target_q = str(args.get("target", "")).strip()
+            cwd_q = str(args.get("cwd", "")).strip()
+            try:
+                lim_q = int(args.get("limit") or 80)
+            except (TypeError, ValueError):
+                lim_q = 80
+            pane_pid_q = 0
+            pane_status_q = "idle"
+            resolved_pane_id = target_q
+            if target_q:
+                for p in list_tmux_panes():
+                    if p["pane_id"] == target_q or p["session"] == target_q:
+                        resolved_pane_id = p["pane_id"]
+                        cwd_q = cwd_q or p["cwd"]
+                        pane_pid_q = int(p.get("pane_pid") or 0)
+                        break
+                with self.lock:
+                    st_rec = self.state.get(resolved_pane_id)
+                    if st_rec:
+                        pane_status_q = str(st_rec.get("status") or "idle")
+            res = read_remote_transcript(tool_q, cwd_q, limit=lim_q, pane_pid=pane_pid_q)
+            if resolved_pane_id:
+                res["live_status"] = extract_live_pane_status(resolved_pane_id, pane_status=pane_status_q)
+            return res
+
+        if cmd == "list_dir":
+            home = os.path.expanduser("~")
+            raw = str(args.get("path", "")).strip()
+            show_hidden = bool(args.get("show_hidden", False))
+            if "\x00" in raw:
+                return {"ok": False, "error": "invalid path"}
+            expanded = os.path.expanduser(raw) if raw else home
+            if not os.path.isabs(expanded):
+                expanded = os.path.join(home, expanded)
+            target = os.path.abspath(expanded)
+            if not os.path.exists(target):
+                return {"ok": False, "error": "目录不存在: " + target}
+            if not os.path.isdir(target):
+                target = os.path.dirname(target)
+            try:
+                entries = os.listdir(target)
+            except OSError as exc:
+                return {"ok": False, "error": "无权读取目录: " + str(exc)}
+            sens_re = re.compile(r"(?:\.key$|\.pem$|^id_rsa|^id_ed25519|^credentials\.json$|^\.netrc$|^\.env$)", re.IGNORECASE)
+            dirs, files = [], []
+            for name in sorted(entries, key=lambda s: s.lower()):
+                if not show_hidden and name.startswith("."):
+                    continue
+                full = os.path.join(target, name)
+                try:
+                    if os.path.isdir(full):
+                        dirs.append({"name": name, "path": full, "is_git": os.path.exists(os.path.join(full, ".git"))})
+                    elif os.path.isfile(full) and not sens_re.search(name):
+                        try:
+                            sz = int(os.path.getsize(full))
+                        except OSError:
+                            sz = 0
+                        files.append({"name": name, "size": sz})
+                except OSError:
+                    continue
+            crumbs = [{"label": "/", "path": "/"}]
+            cur = ""
+            for part in target.strip("/").split("/"):
+                if part:
+                    cur = cur + "/" + part
+                    crumbs.append({"label": part, "path": cur})
+            parent = os.path.dirname(target)
+            if parent == target:
+                parent = ""
+            return {
+                "ok": True, "path": target, "parent": parent, "home": home,
+                "breadcrumbs": crumbs, "dirs": dirs[:300], "files": files[:150],
+                "dir_count": len(dirs), "file_count": len(files),
+                "truncated": (len(dirs) > 300 or len(files) > 150),
+            }
+
+        if cmd == "mkdir":
+            raw_parent = str(args.get("parent", "") or args.get("path", "")).strip()
+            raw_name = str(args.get("name", "")).strip()
+            if not raw_parent or "\x00" in raw_parent:
+                return {"ok": False, "error": "请先选择有效的父目录"}
+            if not raw_name or "\x00" in raw_name or raw_name in (".", "..") or "/" in raw_name or "\\" in raw_name:
+                return {"ok": False, "error": "目录名无效"}
+            if len(raw_name) > 80 or any(ord(ch) < 32 for ch in raw_name):
+                return {"ok": False, "error": "目录名长度需在 1-80 之间"}
+            parent_abs = os.path.realpath(os.path.expanduser(raw_parent))
+            if not os.path.isdir(parent_abs):
+                return {"ok": False, "error": "父目录不存在: " + parent_abs}
+            target = os.path.join(parent_abs, raw_name)
+            if not os.path.realpath(target).startswith(parent_abs + os.sep):
+                return {"ok": False, "error": "非法目录路径"}
+            if os.path.exists(target):
+                return {"ok": False, "error": "目录或文件已存在: " + raw_name}
+            try:
+                os.mkdir(target, 0o755)
+            except OSError as exc:
+                return {"ok": False, "error": "创建目录失败: " + str(exc)}
+            return {"ok": True, "path": target, "name": raw_name, "message": "已创建目录: " + raw_name}
+
+        if cmd == "models":
+            t = str(args.get("tool", "")).strip().lower()
+            target_q = str(args.get("target", "")).strip()
+            cwd_q = str(args.get("cwd", "")).strip()
+            pane_pid_q = 0
+            if target_q:
+                for p in list_tmux_panes():
+                    if p["pane_id"] == target_q or p["session"] == target_q:
+                        cwd_q = cwd_q or p["cwd"]
+                        pane_pid_q = int(p.get("pane_pid") or 0)
+                        break
+            home = os.path.expanduser("~")
+            models, seen, cur_model = [], set(), ""
+            def add_m(mid, label="", desc="", efforts=None):
+                m_id = str(mid or "").strip()
+                if not m_id or m_id.lower() in seen:
+                    return
+                seen.add(m_id.lower())
+                models.append({"id": m_id, "label": str(label or m_id), "desc": str(desc or "")[:100], "efforts": list(efforts or [])})
+            tr = read_remote_transcript(t, cwd_q, limit=10, pane_pid=pane_pid_q)
+            raw_meta_model = str((tr.get("meta") or {}).get("model") or "")
+            cur_model = raw_meta_model.split(" · ")[0]
+            cur_effort = raw_meta_model.split(" · ")[1] if " · " in raw_meta_model else ""
+            if t == "codex":
+                try:
+                    mc = json.load(open(os.path.join(home, ".codex", "models_cache.json"), "r", encoding="utf-8", errors="replace"))
+                    for it in (mc.get("models") or []):
+                        if isinstance(it, dict) and it.get("slug"):
+                            effs = [str(e.get("effort")) if isinstance(e, dict) else str(e) for e in (it.get("supported_reasoning_levels") or [])]
+                            add_m(it["slug"], it.get("display_name") or it["slug"], it.get("description") or "", effs)
+                except Exception:
+                    pass
+            elif t == "claude":
+                try:
+                    cs = json.load(open(os.path.join(home, ".claude", "settings.json"), "r", encoding="utf-8", errors="replace"))
+                    if cs.get("model"):
+                        cur_model = cur_model or str(cs["model"])
+                        add_m(cs["model"], cs["model"], "默认配置模型")
+                    for opt in ((cs.get("modelPicker") or {}).get("options") or []):
+                        if isinstance(opt, dict) and opt.get("model"):
+                            add_m(opt["model"], opt.get("label") or opt["model"], opt.get("description") or "")
+                except Exception:
+                    pass
+                for al in ("sonnet", "opus", "haiku"):
+                    add_m(al, al, "Claude 别名")
+            if cur_model:
+                add_m(cur_model, cur_model, "当前会话模型")
+            avail_eff, eff_mode = [], "interactive"
+            if t == "claude":
+                avail_eff, eff_mode = ["low", "medium", "high", "xhigh", "max"], "direct"
+            elif t == "codex":
+                for mm in models:
+                    if cur_model and mm["id"].lower() == cur_model.lower() and mm.get("efforts"):
+                        avail_eff = list(mm["efforts"])
+                        break
+                avail_eff = avail_eff or ["low", "medium", "high", "xhigh", "max", "ultra"]
+            elif t == "agy":
+                avail_eff, eff_mode = ["low", "medium", "high"], "model_suffix"
+                if not cur_effort and cur_model:
+                    ms = re.search(r"-(low|medium|high|xhigh|max)$", cur_model, re.IGNORECASE)
+                    if ms:
+                        cur_effort = ms.group(1).lower()
+            return {"ok": True, "tool": t, "current_model": cur_model, "current_effort": cur_effort, "available_efforts": avail_eff, "effort_mode": eff_mode, "models": models, "note": "点击模型发送 /model <模型名>；Claude 直发 /effort，Codex 打开 /model 菜单选档位。"}
+
+        if cmd == "cli_status":
+            t = str(args.get("tool", "")).strip().lower()
+            target_q = str(args.get("target", "")).strip()
+            cwd_q = str(args.get("cwd", "")).strip()
+            pane_pid_q, pane_st, sess = 0, "idle", ""
+            if target_q:
+                for p in list_tmux_panes():
+                    if p["pane_id"] == target_q or p["session"] == target_q:
+                        cwd_q = cwd_q or p["cwd"]
+                        pane_pid_q = int(p.get("pane_pid") or 0)
+                        sess = p["session"]
+                        with self.lock:
+                            sr = self.state.get(p["pane_id"])
+                            if sr:
+                                pane_st = str(sr.get("status") or "idle")
+                        break
+            tr = read_remote_transcript(t, cwd_q, limit=10, pane_pid=pane_pid_q)
+            meta = tr.get("meta") or {}
+            qcmds = {
+                "claude": [{"cmd": "/status", "desc": "查看状态"}, {"cmd": "/usage", "desc": "查看用量"}, {"cmd": "/cost", "desc": "查看费用"}, {"cmd": "/context", "desc": "上下文占用"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/mcp", "desc": "MCP 服务"}, {"cmd": "/diff", "desc": "查看改动"}],
+                "codex": [{"cmd": "/status", "desc": "查看状态"}, {"cmd": "/usage", "desc": "查看用量"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/approvals", "desc": "审批模式"}, {"cmd": "/skills", "desc": "查看 Skills"}, {"cmd": "/diff", "desc": "查看 diff"}],
+                "agy": [{"cmd": "/status", "desc": "查看状态"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/plan", "desc": "分步规划"}, {"cmd": "/goal", "desc": "目标模式"}, {"cmd": "/help", "desc": "查看帮助"}],
+            }
+            return {
+                "ok": True, "tool": t, "session": sess, "pane_status": pane_st, "cwd": cwd_q,
+                "model": str(meta.get("model") or "").split(" · ")[0],
+                "effort": (str(meta.get("model") or "").split(" · ")[1] if " · " in str(meta.get("model") or "") else ""),
+                "last_tokens": meta.get("tokens") or {}, "total_tokens": {},
+                "context_window": 0, "context_used": 0, "context_used_pct": 0.0,
+                "source_file": tr.get("source_file", ""), "last_update_at": meta.get("last_update_at", ""),
+                "quick_commands": qcmds.get(t, [{"cmd": "/help", "desc": "帮助"}]),
+            }
+
+        if cmd == "switch_model":
+            target_q = str(args.get("target", "")).strip()
+            mid = str(args.get("model", "")).strip()
+            if not mid or not re.match(r"^[A-Za-z0-9_.\-/: ]{1,80}$", mid):
+                return {"ok": False, "error": "模型名称无效"}
+            cmd_txt = "/model " + mid
+            rc1, _, err1 = run_cmd(["tmux", "send-keys", "-t", target_q, "-l", "--", cmd_txt])
+            time.sleep(0.08)
+            rc2, _, err2 = run_cmd(["tmux", "send-keys", "-t", target_q, "Enter"])
+            ok = (rc1 == 0 and rc2 == 0)
+            return {"ok": ok, "model": mid, "cmd": cmd_txt, "message": "已发送: " + cmd_txt if ok else "", "error": "" if ok else (err2 or err1)}
+
+        if cmd == "switch_effort":
+            target_q = str(args.get("target", "")).strip()
+            eff = str(args.get("effort", "")).strip().lower()
+            allowed_eff = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+            if eff not in allowed_eff:
+                return {"ok": False, "error": "不支持的 effort 档位: " + eff}
+            tool_q = ""
+            for p in list_tmux_panes():
+                if p["pane_id"] == target_q or p["session"] == target_q:
+                    target_q = p["pane_id"]
+                    with self.lock:
+                        sr = self.state.get(target_q)
+                        tool_q = str((sr or {}).get("tool") or p.get("current_command") or "").lower()
+                    break
+            open_term = False
+            if tool_q == "claude":
+                cmd_txt = "/effort " + eff
+                msg_ok = "已发送: " + cmd_txt
+            else:
+                cmd_txt = "/model"
+                open_term = True
+                msg_ok = "已打开 /model 菜单，请选择 " + eff
+            rc1, _, err1 = run_cmd(["tmux", "send-keys", "-t", target_q, "-l", "--", cmd_txt])
+            time.sleep(0.08)
+            rc2, _, err2 = run_cmd(["tmux", "send-keys", "-t", target_q, "Enter"])
+            ok = (rc1 == 0 and rc2 == 0)
+            return {"ok": ok, "effort": eff, "cmd": cmd_txt, "open_terminal": open_term, "message": msg_ok if ok else "", "error": "" if ok else (err2 or err1)}
+
+        if cmd == "self_update":
+            script_path = os.path.abspath(__file__)
+            url = self.hub_url + "/agent/ai_panel_agent.py"
+            try:
+                req = urllib.request.Request(url, method="GET")
+                with self.opener.open(req, timeout=15.0) as resp:
+                    new_bytes = resp.read()
+                src = new_bytes.decode("utf-8")
+                compile(src, script_path, "exec")
+                tmp_path = script_path + ".new"
+                with open(tmp_path, "wb") as f:
+                    f.write(new_bytes)
+                os.replace(tmp_path, script_path)
+            except Exception as exc:
+                return {"ok": False, "error": "self_update failed: " + str(exc)}
+            def _reexec():
+                time.sleep(0.5)
+                os.execv(sys.executable, [sys.executable, script_path] + sys.argv[1:])
+            threading.Thread(target=_reexec, daemon=True).start()
+            return {"ok": True, "message": "已下载新版 agent，正在自动重启..."}
+
+        return {"ok": False, "error": "unsupported remote cmd: " + cmd}
+
+    def heartbeat_loop(self):
+        while not self.stop_flag:
+            try:
+                panes = self.scan_panes()
+                self._http("POST", "/api/agent/heartbeat", {
+                    "node_id": self.node_id,
+                    "hostname": self.hostname,
+                    "ip": self.ip,
+                    "version": AGENT_VERSION,
+                    "panes": panes,
+                }, timeout=8.0)
+            except Exception as exc:
+                sys.stderr.write("[agent] heartbeat error: {}\n".format(exc))
+            time.sleep(self.poll_sec)
+
+    def poll_loop(self):
+        q = "/api/agent/poll?node={}&timeout=20".format(urllib.parse.quote(self.node_id))
+        while not self.stop_flag:
+            try:
+                resp = self._http("GET", q, timeout=28.0)
+                cmd_obj = resp.get("command")
+                if cmd_obj:
+                    res = self.exec_command(cmd_obj.get("cmd", ""), cmd_obj.get("args") or {})
+                    self._http("POST", "/api/agent/result", {"req_id": cmd_obj["req_id"], "result": res}, timeout=10.0)
+            except Exception as exc:
+                sys.stderr.write("[agent] poll error: {}\n".format(exc))
+                time.sleep(2.0)
+
+    def run(self):
+        print("[ai-panel agent] node={} hub={} started".format(self.node_id, self.hub_url), flush=True)
+        t = threading.Thread(target=self.heartbeat_loop, daemon=True)
+        t.start()
+        try:
+            self.poll_loop()
+        except KeyboardInterrupt:
+            self.stop_flag = True
+
+
+def main():
+    p = argparse.ArgumentParser(description="ai-panel remote node agent")
+    p.add_argument("--hub", required=True, help="Central Hub URL, e.g. http://<hub-host>:8455")
+    p.add_argument("--token", required=True, help="Agent auth token from Hub console")
+    p.add_argument("--node", default=socket.gethostname().split(".")[0], help="Unique node name")
+    p.add_argument("--interval", type=float, default=3.0, help="Heartbeat interval seconds")
+    args = p.parse_args()
+    agent = RemoteAgent(args.hub, args.token, args.node, poll_sec=max(1.0, args.interval))
+    agent.run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,276 @@
+<div align="center">
+
+# MuxDesk
+
+**Your zero-dependency mission control for AI coding CLIs in `tmux`.**
+
+Monitor, read, steer, and connect **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, and **Cursor Agent** across local & remote dev machines — from one calm desktop/mobile Web console, TUI dashboard, and cross-node Agent-to-Agent (A2A) API.
+
+![Python 3.7+](https://img.shields.io/badge/python-3.7%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-22c55e?style=flat-square)
+![tmux](https://img.shields.io/badge/tmux-3.x-1bb91f?style=flat-square&logo=tmux&logoColor=white)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
+
+[Quick Start](#quick-start) · [Features](#features) · [Multi-Node & A2A](#multi-node--agent-to-agent-a2a) · [Mobile Experience](#desktop--mobile-web-console) · [Security](#security--privacy) · [Roadmap](#roadmap)
+
+<!-- Replace with your own demo GIF / screenshots before launch -->
+<!-- <p><img src="docs/assets/demo.gif" alt="MuxDesk Demo" width="90%" /></p> -->
+
+</div>
+
+---
+
+## Why MuxDesk?
+
+If you run multiple AI coding agents inside `tmux` panes, you know the pain:
+
+- You have to **attach to every pane** just to know whether an agent is still thinking, stuck waiting for a `y/n` approval, or already finished.
+- Raw terminal scrollback is hard to read on laptops — and **painful on phones**.
+- Running agents across **multiple remote dev boxes** scatters your workflow across SSH windows.
+- Your agents can't easily **talk to each other** across machines (e.g., local Codex asking a remote Claude Code session to review or run a task).
+
+**MuxDesk** sits lightly on top of your *existing* `tmux` sessions without wrapping or replacing your CLI tools. Clone it, start the daemon, and open your browser — **no Node.js, no Docker, no Redis, no `pip install`**.
+
+---
+
+## Highlights
+
+| Capability | What you get |
+| --- | --- |
+| **Zero-dependency core** | Pure Python 3.7+ standard library (`http.server`, `sqlite3`, `subprocess`). Works on legacy dev servers out of the box. |
+| **Multi-CLI unified control** | First-class support for **Claude Code**, **OpenAI Codex CLI**, **Antigravity (`agy`)**, and **Cursor Agent** — including wrapper chains like `sh -> wrapper -> claude`. |
+| **Reading-first chat view** | Turns structured agent transcripts into a calm, borderless Markdown stream with syntax highlighting, **offline LaTeX math**, collapsible tool traces, live thinking preview, and CLI-matched color accents. |
+| **Sidebar Prompt Outline** | Browse every previous user prompt in the sidebar, click to jump straight to that message with flash highlight, and sync highlight as you scroll. |
+| **Mobile-ready remote control** | Master-detail responsive layout, `100dvh` safe-area composer, auto-sizing input, one-tap `y`/`n`/Ctrl-C approval, interactive keypad (`↑`/`↓`/`Tab`/`Esc`/`1-4`), and desktop notifications. |
+| **Full CLI parity** | Switch `/model` and `/effort`, inspect `/status` / `/usage` / `/cost`, browse discovered Skills & slash commands, preview Git diffs, and navigate/create working directories visually. |
+| **Multi-machine Hub** | Join any remote machine with one `curl` + `python3` agent command (`self_update` supported) and manage every node from a single Web UI. |
+| **Cross-node A2A API & CLI** | Let any agent discover, inspect, message, `ask` (send & wait for reply), or `spawn` sessions on local or remote nodes. |
+| **Privacy & safety first** | ANSI stripping, automatic secret/token redaction, `0600` Unix control socket, PBKDF2-HMAC-SHA256 Web auth, and optional `--dry-run` hook installation. |
+
+---
+
+## Supported Tools & Comparison
+
+| Feature | Claude Code | Codex CLI | Antigravity (`agy`) | Cursor Agent | Plain Shell |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Hybrid status detection (`running`/`waiting`/`done`/`error`/`idle`) | ✅ | ✅ | ✅ | ✅ | Optional |
+| Structured Markdown chat view (local & remote) | ✅ | ✅ | ✅ | Terminal | Terminal |
+| Live progress, thinking summary & token telemetry | ✅ | ✅ | ✅ | — | — |
+| `/model` & `/effort` control | ✅ | ✅ | ✅ | — | — |
+| Skills & slash command discovery | ✅ | ✅ | ✅ | ✅ | — |
+| Artifacts / Plans / Sub-agents inspector | ✅ | ✅ | ✅ | — | — |
+| Approval / trust-prompt detection & 1-tap confirm | ✅ | ✅ | ✅ | ✅ | — |
+
+---
+
+## Quick Start
+
+### Requirements
+
+- Linux / macOS with `tmux` 3.x
+- Python **3.7+** (no third-party packages required)
+
+### 1. Clone & start the daemon
+
+```bash
+git clone https://github.com/Chen-chen680/muxdesk.git
+cd muxdesk
+chmod +x bin/ai-panel scripts/install_hooks.py
+
+# Optional: initialize runtime/config.json from config.example.json
+./bin/ai-panel init-config
+
+# Start background monitoring daemon
+./bin/ai-panel start
+```
+
+### 2. Enable the Web Console (recommended)
+
+```bash
+# Set login username & password (stored as PBKDF2-HMAC-SHA256 hash)
+./bin/ai-panel web-passwd admin
+
+# Restart to apply
+./bin/ai-panel restart
+```
+
+Open `http://<your-host>:8455` in your desktop or mobile browser.
+
+### 3. Or stay in the terminal (TUI & CLI)
+
+```bash
+# Interactive TUI dashboard (great with a tmux popup keybinding)
+./bin/ai-panel dashboard
+
+# Everyday CLI commands
+./bin/ai-panel list
+./bin/ai-panel status
+./bin/ai-panel badge --plain
+./bin/ai-panel tail <session> -n 40
+./bin/ai-panel send <session> "Run the unit tests and summarize failures"
+./bin/ai-panel approve <session> y
+./bin/ai-panel cancel <session>
+./bin/ai-panel mute <session> 30m
+./bin/ai-panel events -n 20
+./bin/ai-panel stop
+```
+
+---
+
+## Desktop & Mobile Web Console
+
+- **Three calm themes**: Graphite (dark), Paper (light), and Slate (cool dark), with per-CLI authentic accent colors.
+- **Unified workspace tabs**: `Chat` (reading-first Markdown transcript) · `Terminal` (ANSI-rendered live pane output with auto-fit/wrap/1:1 modes) · `Diff` (Git changes) · `Details` (plans, sub-agents, artifacts, recent prompts) · `Events` · `Queue`.
+- **Direct send + optional local staging**: Press `Enter` to send straight to the agent (`Shift+Enter` for newline, `↑`/`↓` to recall unsent/sent history with IME safety). Toggle **Stage** if you want to hold and edit messages locally before sending.
+- **Sub-window & session management**: Spawn new `claude` / `codex` / `agy` / `agent` / `bash` sessions with a visual directory picker (`mkdir` included), split panes horizontally/vertically, zoom, rename, or close.
+- **Sidebar Prompt Outline**: Collapsible list of previous user prompts for the active session — click any item to smoothly scroll and flash-highlight that exact turn, with automatic scroll-position tracking.
+- **Mobile optimized**: Clean master-detail navigation (`← Sessions`), `100dvh` keyboard-safe layout, scrollable action bar, and `env(safe-area-inset-bottom)` spacing.
+
+---
+
+## Multi-Node & Agent-to-Agent (A2A)
+
+### Connect a remote dev machine
+
+Open **Nodes** in the Web Console to copy the exact command pre-filled with your Hub URL and Bearer token, or run directly on the remote host:
+
+```bash
+curl -sS http://<your-hub-host>:8455/agent/ai_panel_agent.py -o ai_panel_agent.py
+nohup python3 ai_panel_agent.py \
+  --hub http://<your-hub-host>:8455 \
+  --token <AGENT_TOKEN> \
+  --node "$(hostname -s)" > agent.log 2>&1 &
+```
+
+Once connected, remote machines enjoy the **same** Chat transcript view, terminal tail, skills discovery, directory browsing, session spawning, and one-click `self_update` from the Hub.
+
+### Cross-node Agent-to-Agent (A2A) calls
+
+Any CLI agent (or script) on the Hub or a connected node can talk to agents on *any* other machine using Bearer `agent_token` auth:
+
+```bash
+# Discover all reachable agents across nodes
+./bin/ai-panel a2a list
+
+# Inspect status & recent redacted output
+./bin/ai-panel a2a status gpu-node::reviewer
+./bin/ai-panel a2a tail gpu-node::reviewer -n 40
+
+# Send a prompt (fire-and-forget)
+./bin/ai-panel a2a send gpu-node::reviewer "Check the failed shard logs"
+
+# Send a prompt and wait for the agent's reply
+./bin/ai-panel a2a ask gpu-node::reviewer "Summarize the root cause in 3 bullets" --timeout 180
+
+# Spawn a new agent session on a remote node
+./bin/ai-panel a2a spawn --node gpu-node --session exp_fix --tool claude --cwd /path/to/repo
+```
+
+---
+
+## Optional: `tmux` Status Bar & CLI Hooks
+
+Preview changes safely first (default is `--dry-run` — modifies nothing):
+
+```bash
+./scripts/install_hooks.py
+```
+
+When satisfied, apply incrementally (creates timestamped `.bak.*` backups automatically):
+
+```bash
+./scripts/install_hooks.py --apply --tmux
+./scripts/install_hooks.py --apply --claude --codex
+tmux source-file ~/.tmux.conf
+```
+
+---
+
+## Architecture
+
+```
+                         ┌───────────────────────────┐
+  Desktop / Mobile Web ──┤                           │
+  TUI Dashboard / CLI  ──┤     MuxDesk Hub Daemon    ├── Local tmux panes
+  A2A Agents & Scripts ──┤  (Python 3.7+ stdlib +    │   (claude / codex / agy / agent)
+                         │   SQLite + Unix socket)   │
+                         └─────────────┬─────────────┘
+                                       │ HTTPS / HTTP + Bearer token
+                       ┌───────────────┴───────────────┐
+                       ▼                               ▼
+             Remote Agent (node-a)           Remote Agent (node-b)
+             ai_panel_agent.py               ai_panel_agent.py
+             (zero-dep single file)          (zero-dep single file)
+```
+
+### Repository Layout
+
+| Path | Description |
+| --- | --- |
+| `ai_panel/daemon.py` | Background polling loop, hook ingestion, edge-triggered notifications & queue dispatcher |
+| `ai_panel/detector.py` | Process-tree discovery & heuristic state inference (`running`/`waiting_input`/`done`/`error`/`idle`) |
+| `ai_panel/transcript.py` | Structured transcript parsers for Claude Code, Codex CLI, and `agy` |
+| `ai_panel/web.py` / `web_static.py` | Authenticated HTTP API & zero-build single-page Web Console |
+| `ai_panel/hub.py` / `a2a.py` | Multi-node Hub registry, proxy routing, and cross-node A2A orchestration |
+| `ai_panel/cli_control.py` | `/model`, `/effort`, `/status`, `/usage`, and `/cost` integration across CLIs |
+| `ai_panel/skills.py` / `tool_inspector.py` | Slash command, Skill, plan, sub-agent, and artifact discovery |
+| `ai_panel/fs_browser.py` / `git_view.py` | Safe directory browser (`mkdir`) and read-only Git diff viewer |
+| `ai_panel/sanitizer.py` | ANSI stripping, CJK width calculation, and secret/token redaction |
+| `ai_panel/tui.py` / `router.py` | Interactive terminal dashboard and unified command router |
+| `scripts/ai_panel_agent.py` | Standalone zero-dependency remote node agent (supports `self_update`) |
+| `scripts/install_hooks.py` | Safe `--dry-run`-first installer for `tmux`, Claude Code, and Codex hooks |
+| `tests/test_core.py` | Unit tests covering state detection, transcripts, Hub/A2A, security, and frontend JS integrity |
+
+---
+
+## Security & Privacy
+
+- **Local control socket**: `runtime/control.sock` with `0600` permissions.
+- **Web authentication**: Salted `PBKDF2-HMAC-SHA256` password hashing and opaque expiring sessions (`Cache-Control: no-store`).
+- **Node & A2A auth**: Separate random Bearer `agent_token` stored in `runtime/config.json` (`0600`, gitignored).
+- **Redaction by default**: Terminal tails, summaries, logs, and notifications scrub ANSI codes and common API keys/tokens automatically.
+- **Read-only by default on hooks**: `install_hooks.py` previews diffs unless `--apply` is explicitly passed.
+
+> **Network note**: For internet-facing access, place MuxDesk behind HTTPS (e.g., Caddy, Nginx, Tailscale, or SSH port forwarding) rather than exposing plain HTTP directly.
+
+---
+
+## Development & Tests
+
+```bash
+python3 -m unittest discover -s tests -q
+```
+
+---
+
+## Roadmap
+
+- [ ] Multi-agent visual workflow orchestration (DAG / parallel hand-offs built on A2A)
+- [ ] Optional CLI binary alias (`muxdesk`) alongside `ai-panel`
+- [ ] Generic Slack / Discord / Telegram / Webhook notification adapters
+- [ ] WebSocket/SSE streaming upgrade for sub-200ms token feedback
+- [ ] Docker / systemd / launchd deployment templates
+
+---
+
+## Contributing
+
+Issues, PRs, and support for additional AI coding CLIs are very welcome! Before opening a PR:
+
+1. Keep the core **zero-dependency** (Python 3.7+ stdlib only).
+2. Run `python3 -m unittest discover -s tests -q` (includes JS syntax & DOM checks for `web_static.py`).
+3. Never commit `runtime/` or secrets.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) (recommended before publishing).
+
+---
+
+<div align="center">
+
+If MuxDesk helps you tame your `tmux` AI agents, consider giving it a ⭐ on GitHub!
+
+</div>

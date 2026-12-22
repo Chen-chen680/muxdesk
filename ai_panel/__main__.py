@@ -1,0 +1,549 @@
+"""CLI entrypoint for ai-panel."""
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import time
+from typing import Any, Dict
+
+from . import a2a, tmux_ctl
+from .config import PROJECT_ROOT, get_config_path, get_db_path, load_config
+from .daemon import (
+    MonitorDaemon,
+    call_daemon,
+    is_daemon_running,
+    read_pid,
+    run_daemon_foreground,
+    start_daemon_background,
+    stop_daemon,
+)
+from .notifier import Notifier, format_duration
+from .router import CommandRouter
+from .sanitizer import pad_width
+from .store import StateStore
+from .tui import run_dashboard
+
+
+def _exec_command(cfg: Dict[str, Any], cmd: str, args: Dict[str, Any], source: str = "cli") -> Dict[str, Any]:
+    resp = call_daemon(cfg, cmd, args, source=source)
+    if resp is not None:
+        return resp
+    # Graceful local fallback when daemon isn't running yet.
+    store = StateStore(get_db_path())
+    try:
+        notifier = Notifier(cfg, store)
+        router = CommandRouter(cfg, store, notifier)
+        return router.execute(cmd, args, source=source)
+    finally:
+        store.close()
+
+
+def _print_panes_table(panes: list) -> None:
+    if not panes:
+        print("No tracked AI CLI panes found. Run 'ai-panel scan' or 'ai-panel start'.")
+        return
+    now = time.time()
+    print(
+        pad_width("STATE", 14)
+        + " "
+        + pad_width("TOOL", 7)
+        + " "
+        + pad_width("SESSION", 18)
+        + " "
+        + pad_width("PANE", 6)
+        + " "
+        + pad_width("AGE", 7)
+        + " "
+        + pad_width("M", 2)
+        + " TITLE"
+    )
+    print("-" * 88)
+    for p in panes:
+        age = format_duration(now - float(p.get("status_since") or now))
+        mute = "M" if p.get("muted") else " "
+        print(
+            pad_width(str(p.get("status", "")), 14)
+            + " "
+            + pad_width(str(p.get("tool", "")), 7)
+            + " "
+            + pad_width(str(p.get("session", "")), 18)
+            + " "
+            + pad_width(str(p.get("pane_id", "")), 6)
+            + " "
+            + pad_width(age, 7)
+            + " "
+            + pad_width(mute, 2)
+            + " "
+            + str(p.get("title", ""))[:40]
+        )
+
+
+def _format_badge(counts: Dict[str, int], plain: bool = False) -> str:
+    w = counts.get("waiting_input", 0)
+    r = counts.get("running", 0)
+    d = counts.get("done", 0)
+    e = counts.get("error", 0)
+    parts = []
+    if plain:
+        if w:
+            parts.append("WAIT:{}".format(w))
+        if e:
+            parts.append("ERR:{}".format(e))
+        if r:
+            parts.append("RUN:{}".format(r))
+        if d:
+            parts.append("DONE:{}".format(d))
+        return " ".join(parts) or "AI:0"
+
+    if w:
+        parts.append("#[fg=yellow,bold]⏳{}#[default]".format(w))
+    if e:
+        parts.append("#[fg=red,bold]✗{}#[default]".format(e))
+    if r:
+        parts.append("#[fg=cyan]▶{}#[default]".format(r))
+    if d:
+        parts.append("#[fg=green]✓{}#[default]".format(d))
+    return " ".join(parts) if parts else "#[fg=colour244]AI:0#[default]"
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ai-panel",
+        description="Zero-dependency tmux AI CLI monitor & remote controller",
+    )
+    parser.add_argument("--config", default="", help="Path to config.json")
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("start", help="Start background monitoring daemon")
+    sub.add_parser("ensure", help="Ensure daemon is running (idempotent watchdog for cron)")
+    sub.add_parser("stop", help="Stop background monitoring daemon")
+    sub.add_parser("restart", help="Restart background monitoring daemon")
+    sub.add_parser("status", help="Show daemon status and pane counts")
+    sub.add_parser("scan", help="Run a single tmux discovery scan now")
+    sub.add_parser("init-config", help="Create runtime/config.json from config.example.json")
+
+    p_dash = sub.add_parser("dashboard", aliases=["tui"], help="Open interactive ANSI TUI dashboard")
+    p_dash.add_argument("--noop", action="store_true", help=argparse.SUPPRESS)
+
+    p_badge = sub.add_parser("badge", help="Print compact tmux status-line badge")
+    p_badge.add_argument("--plain", action="store_true")
+
+    p_ls = sub.add_parser("list", aliases=["ls"], help="List tracked AI CLI panes")
+    p_ls.add_argument("--all", action="store_true", help="Include exited panes")
+    p_ls.add_argument("--json", action="store_true")
+
+    p_tail = sub.add_parser("tail", help="Show cleaned/redacted tail output for a pane")
+    p_tail.add_argument("target")
+    p_tail.add_argument("-n", "--lines", type=int, default=40)
+
+    p_send = sub.add_parser("send", help="Safely inject a prompt into a tmux pane")
+    p_send.add_argument("target")
+    p_send.add_argument("text")
+    p_send.add_argument("--force", action="store_true", help="Send even if pane is busy")
+    p_send.add_argument("--queue", action="store_true", help="Enqueue until pane is ready")
+    p_send.add_argument("--no-enter", action="store_true")
+
+    p_app = sub.add_parser("approve", help="Send approval/confirmation key (y|n|enter|1|2|3)")
+    p_app.add_argument("target")
+    p_app.add_argument("decision", nargs="?", default="y")
+
+    p_can = sub.add_parser("cancel", help="Send Ctrl-C to a pane")
+    p_can.add_argument("target")
+
+    p_mute = sub.add_parser("mute", help="Mute notifications for a session/pane")
+    p_mute.add_argument("target")
+    p_mute.add_argument("duration", nargs="?", default="", help="Optional duration, e.g. 30m, 1h")
+
+    p_unmute = sub.add_parser("unmute", help="Unmute notifications for a session/pane")
+    p_unmute.add_argument("target")
+
+    sub.add_parser("queue", help="List pending queued commands")
+
+    p_ev = sub.add_parser("events", help="Show recent events")
+    p_ev.add_argument("-n", "--limit", type=int, default=20)
+    p_ev.add_argument("--json", action="store_true")
+
+    p_wp = sub.add_parser("web-passwd", help="Configure Web console username/password (PBKDF2-HMAC-SHA256)")
+    p_wp.add_argument("username", help="Login username")
+    p_wp.add_argument("password", nargs="?", default="", help="Login password (omit to prompt securely)")
+    p_wp.add_argument("--port", type=int, default=8455)
+    p_wp.add_argument("--host", default="0.0.0.0")
+    p_wp.add_argument("--disable", action="store_true", help="Disable Web console")
+
+    p_hook = sub.add_parser("hook", help="Ingest a hook event from Claude/Codex/agy/agent")
+    p_hook.add_argument("--tool", required=True)
+    p_hook.add_argument("--event", required=True)
+    p_hook.add_argument("--pane", default="")
+    p_hook.add_argument("--session", default="")
+    p_hook.add_argument("--payload", default="", help="Optional JSON string (otherwise reads stdin)")
+
+    p_a2a = sub.add_parser("a2a", help="Cross-node Agent-to-Agent (A2A) calls across local & remote machines")
+    p_a2a.add_argument("--hub", default="", help="Hub URL (default: env AI_PANEL_HUB or local web port)")
+    p_a2a.add_argument("--token", default="", help="Bearer agent_token (default: env AI_PANEL_TOKEN or config.json)")
+    a2a_sub = p_a2a.add_subparsers(dest="a2a_cmd")
+
+    pa_ls = a2a_sub.add_parser("list", aliases=["ls"], help="List all reachable agents across nodes")
+    pa_ls.add_argument("--node", default="all")
+    pa_ls.add_argument("--all", action="store_true", help="Include plain shells")
+    pa_ls.add_argument("--json", action="store_true")
+
+    pa_st = a2a_sub.add_parser("status", help="Inspect one agent (node::session or session)")
+    pa_st.add_argument("target")
+    pa_st.add_argument("--node", default="")
+    pa_st.add_argument("--json", action="store_true")
+
+    pa_tl = a2a_sub.add_parser("tail", help="Read redacted tail output from any node's agent")
+    pa_tl.add_argument("target")
+    pa_tl.add_argument("--node", default="")
+    pa_tl.add_argument("-n", "--lines", type=int, default=40)
+    pa_tl.add_argument("--json", action="store_true")
+
+    pa_sn = a2a_sub.add_parser("send", help="Send a prompt directly to another agent (fire-and-forget)")
+    pa_sn.add_argument("target", help="node::session, node::%%pane, or session")
+    pa_sn.add_argument("text")
+    pa_sn.add_argument("--node", default="")
+    pa_sn.add_argument("--from", dest="caller", default="", help="Caller label, e.g. local::codex")
+    pa_sn.add_argument("--raw", action="store_true", help="Do not prepend caller attribution")
+    pa_sn.add_argument("--queue", action="store_true", help="Queue instead of direct send")
+    pa_sn.add_argument("--json", action="store_true")
+
+    pa_ak = a2a_sub.add_parser("ask", help="Send prompt to another agent and wait for its reply")
+    pa_ak.add_argument("target", help="node::session, node::%%pane, or session")
+    pa_ak.add_argument("text")
+    pa_ak.add_argument("--node", default="")
+    pa_ak.add_argument("--from", dest="caller", default="", help="Caller label, e.g. local::codex")
+    pa_ak.add_argument("--raw", action="store_true", help="Do not prepend caller attribution")
+    pa_ak.add_argument("--timeout", type=float, default=120.0)
+    pa_ak.add_argument("--json", action="store_true")
+
+    pa_sp = a2a_sub.add_parser("spawn", help="Start a new AI CLI session on local or remote node")
+    pa_sp.add_argument("node")
+    pa_sp.add_argument("name")
+    pa_sp.add_argument("--tool", default="claude")
+    pa_sp.add_argument("--cwd", default="")
+    pa_sp.add_argument("--from", dest="caller", default="")
+    pa_sp.add_argument("--json", action="store_true")
+
+    p_d = sub.add_parser("_daemon", help=argparse.SUPPRESS)
+    p_d.add_argument("--config", dest="d_config", default="")
+
+    args = parser.parse_args(argv)
+    cmd = args.command or "dashboard"
+    cfg_path = getattr(args, "d_config", "") or args.config
+    cfg = load_config(cfg_path)
+
+    if cmd == "_daemon":
+        run_daemon_foreground(cfg_path)
+        return 0
+    if cmd == "start":
+        res = start_daemon_background(cfg_path)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if cmd == "ensure":
+        if is_daemon_running() and (call_daemon(cfg, "ping", {}) or {}).get("ok"):
+            print(json.dumps({"ok": True, "action": "noop", "pid": read_pid()}, ensure_ascii=False))
+            return 0
+        stop_daemon()
+        res = start_daemon_background(cfg_path)
+        res["action"] = "started"
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if cmd == "stop":
+        res = stop_daemon()
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if cmd == "restart":
+        stop_daemon()
+        res = start_daemon_background(cfg_path)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if cmd == "init-config":
+        dst = get_config_path()
+        src = os.path.join(PROJECT_ROOT, "config.example.json")
+        if os.path.exists(dst):
+            print("Config already exists: {}".format(dst))
+            return 0
+        shutil.copyfile(src, dst)
+        print("Created config: {}".format(dst))
+        return 0
+    if cmd == "scan":
+        d = MonitorDaemon(cfg)
+        try:
+            count = d.poll_once()
+        finally:
+            d.store.close()
+        print("Scanned {} AI CLI pane(s).".format(count))
+        return 0
+    if cmd in ("dashboard", "tui"):
+        return run_dashboard(cfg_path)
+    if cmd == "badge":
+        res = _exec_command(cfg, "status", {})
+        print(_format_badge(res.get("counts") or {}, plain=args.plain))
+        return 0
+    if cmd == "web-passwd":
+        import getpass
+        import stat
+        from .web import hash_password
+
+        dst = cfg_path or get_config_path()
+        user_cfg: Dict[str, Any] = {}
+        if os.path.isfile(dst):
+            with open(dst, "r", encoding="utf-8") as f:
+                user_cfg = json.load(f)
+        else:
+            src = os.path.join(PROJECT_ROOT, "config.example.json")
+            if os.path.isfile(src):
+                with open(src, "r", encoding="utf-8") as f:
+                    user_cfg = json.load(f)
+
+        pw = args.password
+        if not pw and not args.disable:
+            pw = getpass.getpass("New password for '{}': ".format(args.username))
+            pw2 = getpass.getpass("Confirm password: ")
+            if pw != pw2:
+                print("Error: passwords do not match", file=sys.stderr)
+                return 1
+        if not args.disable and len(pw) < 6:
+            print("Error: password must be at least 6 characters", file=sys.stderr)
+            return 1
+
+        web_cfg = user_cfg.setdefault("web", {})
+        web_cfg["enabled"] = not args.disable
+        web_cfg["host"] = args.host
+        web_cfg["port"] = int(args.port)
+        web_cfg["username"] = args.username
+        if not args.disable:
+            web_cfg["password_hash"] = hash_password(pw)
+        web_cfg.setdefault("session_ttl_sec", 604800)
+
+        with open(dst, "w", encoding="utf-8") as f:
+            json.dump(user_cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.chmod(dst, stat.S_IRUSR | stat.S_IWUSR)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "config_path": dst,
+                    "web_enabled": web_cfg["enabled"],
+                    "host": web_cfg["host"],
+                    "port": web_cfg["port"],
+                    "username": web_cfg["username"],
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if cmd == "status":
+        running = is_daemon_running()
+        res = _exec_command(cfg, "status", {})
+        web_cfg = cfg.get("web") or {}
+        out = {
+            "daemon_running": running,
+            "pid": read_pid() if running else None,
+            "web": {
+                "enabled": bool(web_cfg.get("enabled")),
+                "host": web_cfg.get("host"),
+                "port": web_cfg.get("port"),
+                "username": web_cfg.get("username"),
+            },
+            "counts": res.get("counts") or {},
+            "pending_queue": res.get("pending_queue", 0),
+            "mutes": res.get("mutes") or [],
+            "config_path": get_config_path(),
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+    if cmd in ("list", "ls"):
+        res = _exec_command(cfg, "list", {"include_dead": args.all})
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            _print_panes_table(res.get("panes") or [])
+        return 0
+    if cmd == "tail":
+        res = _exec_command(cfg, "tail", {"target": args.target, "lines": args.lines})
+        if not res.get("ok"):
+            print("Error: {}".format(res.get("error")), file=sys.stderr)
+            return 1
+        print(res.get("text", ""))
+        return 0
+    if cmd == "send":
+        res = _exec_command(
+            cfg,
+            "send",
+            {
+                "target": args.target,
+                "text": args.text,
+                "force": args.force,
+                "queue": args.queue,
+                "enter": not args.no_enter,
+            },
+        )
+        print(res.get("message") if res.get("ok") else "Error: {}".format(res.get("error")))
+        return 0 if res.get("ok") else 1
+    if cmd == "approve":
+        res = _exec_command(cfg, "approve", {"target": args.target, "decision": args.decision})
+        print(res.get("message") if res.get("ok") else "Error: {}".format(res.get("error")))
+        return 0 if res.get("ok") else 1
+    if cmd == "cancel":
+        res = _exec_command(cfg, "cancel", {"target": args.target})
+        print(res.get("message") if res.get("ok") else "Error: {}".format(res.get("error")))
+        return 0 if res.get("ok") else 1
+    if cmd == "mute":
+        res = _exec_command(cfg, "mute", {"target": args.target, "duration": args.duration})
+        print(res.get("message") if res.get("ok") else "Error: {}".format(res.get("error")))
+        return 0 if res.get("ok") else 1
+    if cmd == "unmute":
+        res = _exec_command(cfg, "unmute", {"target": args.target})
+        print(res.get("message") if res.get("ok") else "Error: {}".format(res.get("error")))
+        return 0 if res.get("ok") else 1
+    if cmd == "queue":
+        res = _exec_command(cfg, "queue", {})
+        print(json.dumps(res.get("items") or [], ensure_ascii=False, indent=2))
+        return 0
+    if cmd == "events":
+        res = _exec_command(cfg, "events", {"limit": args.limit})
+        if args.json:
+            print(json.dumps(res.get("events") or [], ensure_ascii=False, indent=2))
+        else:
+            for ev in res.get("events") or []:
+                ts_str = time.strftime("%H:%M:%S", time.localtime(float(ev.get("ts") or 0)))
+                print(
+                    "{} [{}] {} ({}) {}->{}  {}".format(
+                        ts_str,
+                        ev.get("kind", ""),
+                        ev.get("session", ""),
+                        ev.get("tool", ""),
+                        ev.get("old_status", ""),
+                        ev.get("new_status", ""),
+                        str(ev.get("message", "")).replace("\n", " ")[:70],
+                    )
+                )
+        return 0
+    if cmd == "hook":
+        raw_payload = args.payload
+        if not raw_payload and not sys.stdin.isatty():
+            try:
+                raw_payload = sys.stdin.read()
+            except OSError:
+                raw_payload = ""
+        payload: Dict[str, Any] = {}
+        if raw_payload.strip():
+            try:
+                parsed = json.loads(raw_payload)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except ValueError:
+                payload = {"message": raw_payload[:500]}
+        pane_id = args.pane or os.environ.get("TMUX_PANE", "")
+        session = args.session or tmux_ctl.current_client_session()
+        _exec_command(
+            cfg,
+            "hook",
+            {
+                "tool": args.tool,
+                "event": args.event,
+                "pane_id": pane_id,
+                "session": session,
+                "payload": payload,
+            },
+            source="hook",
+        )
+        return 0
+
+    if cmd == "a2a":
+        import urllib.parse
+
+        web_cfg = cfg.get("web") or {}
+        hub_url = (args.hub or os.environ.get("AI_PANEL_HUB") or "http://127.0.0.1:{}".format(int(web_cfg.get("port", 8455)))).rstrip("/")
+        token = (args.token or os.environ.get("AI_PANEL_TOKEN") or str(web_cfg.get("agent_token", ""))).strip()
+        if not token:
+            print("Error: missing agent token (pass --token or set AI_PANEL_TOKEN)", file=sys.stderr)
+            return 1
+        ac = args.a2a_cmd or "list"
+        if ac in ("list", "ls"):
+            qs = urllib.parse.urlencode({"node": args.node, "include_all": "1" if args.all else "0"})
+            res = a2a.a2a_http_call(hub_url, token, "GET", "/api/a2a/agents?" + qs, timeout=15.0)
+            if not res.get("ok"):
+                print("Error: {}".format(res.get("error")), file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            print(pad_width("CALL_REF", 28) + " " + pad_width("TOOL", 8) + " " + pad_width("STATUS", 13) + " " + pad_width("PANE", 6) + " CWD")
+            print("-" * 88)
+            for ag in res.get("agents") or []:
+                print(
+                    pad_width(str(ag.get("call_ref", "")), 28) + " "
+                    + pad_width(str(ag.get("tool", "")), 8) + " "
+                    + pad_width(str(ag.get("status", "")), 13) + " "
+                    + pad_width(str(ag.get("pane_id", "")), 6) + " "
+                    + str(ag.get("cwd", ""))[:40]
+                )
+            return 0
+        if ac == "status":
+            node_v, targ_v = a2a.parse_target_spec(args.target, default_node=args.node)
+            qs = urllib.parse.urlencode({"node": node_v, "target": targ_v})
+            res = a2a.a2a_http_call(hub_url, token, "GET", "/api/a2a/status?" + qs, timeout=15.0)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        if ac == "tail":
+            node_v, targ_v = a2a.parse_target_spec(args.target, default_node=args.node)
+            qs = urllib.parse.urlencode({"node": node_v, "target": targ_v, "lines": str(args.lines)})
+            res = a2a.a2a_http_call(hub_url, token, "GET", "/api/a2a/tail?" + qs, timeout=20.0)
+            if not res.get("ok"):
+                print("Error: {}".format(res.get("error")), file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(res.get("text", ""))
+            return 0
+        if ac == "send":
+            node_v, targ_v = a2a.parse_target_spec(args.target, default_node=args.node)
+            res = a2a.a2a_http_call(
+                hub_url, token, "POST", "/api/a2a/send",
+                {"node": node_v, "target": targ_v, "text": args.text, "from": args.caller, "tag_sender": not args.raw, "queue": args.queue},
+                timeout=25.0,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif res.get("ok"):
+                print("Sent to {}::{} ({})".format(res.get("node_id"), res.get("session"), res.get("tool")))
+            else:
+                print("Error: {}".format(res.get("error")), file=sys.stderr)
+            return 0 if res.get("ok") else 1
+        if ac == "ask":
+            node_v, targ_v = a2a.parse_target_spec(args.target, default_node=args.node)
+            res = a2a.a2a_http_call(
+                hub_url, token, "POST", "/api/a2a/ask",
+                {"node": node_v, "target": targ_v, "text": args.text, "from": args.caller, "tag_sender": not args.raw, "timeout_sec": args.timeout},
+                timeout=max(30.0, float(args.timeout) + 15.0),
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif res.get("ok"):
+                print(res.get("reply", ""))
+            else:
+                print("Error: {}".format(res.get("error")), file=sys.stderr)
+            return 0 if res.get("ok") else 1
+        if ac == "spawn":
+            res = a2a.a2a_http_call(
+                hub_url, token, "POST", "/api/a2a/spawn",
+                {"node": args.node, "name": args.name, "tool": args.tool, "cwd": args.cwd, "from": args.caller},
+                timeout=25.0,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        p_a2a.print_help()
+        return 1
+
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

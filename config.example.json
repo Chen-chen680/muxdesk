@@ -1,0 +1,60 @@
+{
+  "poll_interval_sec": 2.0,
+  "idle_done_sec": 8.0,
+  "stuck_timeout_sec": 900.0,
+  "notify_cooldown_sec": 60.0,
+  "summary_lines": 12,
+  "tail_default_lines": 40,
+  "capture_lines": 120,
+  "include_plain_shells": false,
+  "socket_path": "",
+  "http": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 18765,
+    "auth_token": ""
+  },
+  "web": {
+    "enabled": false,
+    "host": "0.0.0.0",
+    "port": 8455,
+    "username": "admin",
+    "password_hash": "",
+    "session_ttl_sec": 604800,
+    "default_cwd": ""
+  },
+  "notifiers": {
+    "tmux_message": {
+      "enabled": true,
+      "bell": false,
+      "display_ms": 4000
+    },
+    "webhook": {
+      "enabled": false,
+      "url": "",
+      "format": "text",
+      "at_users": [],
+      "timeout_sec": 15.0,
+      "use_proxy": false
+    },
+    "log_file": {
+      "enabled": true
+    }
+  },
+  "bot_openapi": {
+    "enabled": false,
+    "app_key": "",
+    "app_secret": "",
+    "verify_token": "",
+    "callback_host": "127.0.0.1",
+    "callback_port": 18766,
+    "allowed_senders": [],
+    "reply_url": ""
+  },
+  "safety": {
+    "allow_free_text_send": true,
+    "require_idle_or_waiting_for_send": false,
+    "blocked_sessions": []
+  },
+  "session_aliases": {}
+}

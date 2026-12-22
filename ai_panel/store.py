@@ -1,0 +1,424 @@
+"""SQLite persistence layer for pane states, events, mutes, cooldowns, and command queue."""
+
+import json
+import sqlite3
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS panes (
+    pane_id TEXT PRIMARY KEY,
+    session TEXT NOT NULL,
+    window_index INTEGER NOT NULL DEFAULT 1,
+    pane_index INTEGER NOT NULL DEFAULT 1,
+    target TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    status TEXT NOT NULL,
+    prev_status TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'poll',
+    title TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    pane_pid INTEGER NOT NULL DEFAULT 0,
+    status_since REAL NOT NULL DEFAULT 0,
+    last_change_at REAL NOT NULL DEFAULT 0,
+    last_output_hash TEXT NOT NULL DEFAULT '',
+    last_hook_at REAL NOT NULL DEFAULT 0,
+    last_seen_at REAL NOT NULL DEFAULT 0,
+    last_summary TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    stuck_notified_at REAL NOT NULL DEFAULT 0,
+    alive INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    session TEXT NOT NULL DEFAULT '',
+    pane_id TEXT NOT NULL DEFAULT '',
+    tool TEXT NOT NULL DEFAULT '',
+    old_status TEXT NOT NULL DEFAULT '',
+    new_status TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_pane ON events(pane_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS mutes (
+    target_key TEXT PRIMARY KEY,
+    until_ts REAL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS notify_state (
+    key TEXT PRIMARY KEY,
+    last_sent_at REAL NOT NULL DEFAULT 0,
+    last_status TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS command_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target TEXT NOT NULL,
+    text TEXT NOT NULL,
+    force INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'cli',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at REAL NOT NULL,
+    sent_at REAL,
+    result TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_queue_status ON command_queue(status, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS web_sessions (
+    token TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+    node_id TEXT PRIMARY KEY,
+    hostname TEXT NOT NULL DEFAULT '',
+    ip TEXT NOT NULL DEFAULT '',
+    remote_ip TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL DEFAULT '',
+    last_seen REAL NOT NULL DEFAULT 0,
+    counts_json TEXT NOT NULL DEFAULT '{}'
+);
+"""
+
+
+class StateStore:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+            except sqlite3.OperationalError:
+                pass
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.executescript(SCHEMA_SQL)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def get_pane(self, pane_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM panes WHERE pane_id = ?", (pane_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def find_pane(self, target: str) -> Optional[Dict[str, Any]]:
+        target = (target or "").strip()
+        if not target:
+            return None
+        with self._lock:
+            for sql, param in (
+                ("SELECT * FROM panes WHERE pane_id = ? LIMIT 1", target),
+                ("SELECT * FROM panes WHERE target = ? LIMIT 1", target),
+                (
+                    "SELECT * FROM panes WHERE session = ? ORDER BY alive DESC, last_seen_at DESC LIMIT 1",
+                    target,
+                ),
+            ):
+                row = self._conn.execute(sql, (param,)).fetchone()
+                if row:
+                    return dict(row)
+            return None
+
+    def list_panes(self, include_dead: bool = False) -> List[Dict[str, Any]]:
+        with self._lock:
+            if include_dead:
+                rows = self._conn.execute(
+                    "SELECT * FROM panes ORDER BY alive DESC, session ASC, window_index ASC, pane_index ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM panes WHERE alive = 1 ORDER BY session ASC, window_index ASC, pane_index ASC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_pane(self, rec: Dict[str, Any]) -> None:
+        cols = [
+            "pane_id",
+            "session",
+            "window_index",
+            "pane_index",
+            "target",
+            "tool",
+            "status",
+            "prev_status",
+            "source",
+            "title",
+            "cwd",
+            "pane_pid",
+            "status_since",
+            "last_change_at",
+            "last_output_hash",
+            "last_hook_at",
+            "last_seen_at",
+            "last_summary",
+            "last_error",
+            "stuck_notified_at",
+            "alive",
+        ]
+        values = [rec.get(c) for c in cols]
+        placeholders = ",".join("?" for _ in cols)
+        sql = "INSERT OR REPLACE INTO panes ({cols}) VALUES ({ph})".format(
+            cols=",".join(cols), ph=placeholders
+        )
+        with self._lock:
+            self._conn.execute(sql, values)
+            self._conn.commit()
+
+    def add_event(
+        self,
+        kind: str,
+        session: str = "",
+        pane_id: str = "",
+        tool: str = "",
+        old_status: str = "",
+        new_status: str = "",
+        source: str = "",
+        message: str = "",
+        meta: Optional[Dict[str, Any]] = None,
+        ts: Optional[float] = None,
+    ) -> int:
+        event_ts = time.time() if ts is None else ts
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO events (ts, kind, session, pane_id, tool, old_status, new_status, source, message, meta_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event_ts,
+                    kind,
+                    session,
+                    pane_id,
+                    tool,
+                    old_status,
+                    new_status,
+                    source,
+                    message,
+                    json.dumps(meta or {}, ensure_ascii=False),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_events(self, limit: int = 30, pane_id: str = "") -> List[Dict[str, Any]]:
+        with self._lock:
+            if pane_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM events WHERE pane_id = ? ORDER BY ts DESC, id DESC LIMIT ?",
+                    (pane_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM events ORDER BY ts DESC, id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def set_mute(
+        self, target_key: str, duration_sec: Optional[float] = None, reason: str = ""
+    ) -> None:
+        now = time.time()
+        until_ts = (now + duration_sec) if (duration_sec and duration_sec > 0) else None
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO mutes (target_key, until_ts, reason, created_at) VALUES (?, ?, ?, ?)",
+                (target_key, until_ts, reason, now),
+            )
+            self._conn.commit()
+
+    def clear_mute(self, target_key: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM mutes WHERE target_key = ?", (target_key,)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def is_muted(self, session: str, pane_id: str = "") -> bool:
+        now = time.time()
+        keys = [k for k in (session, pane_id) if k]
+        if not keys:
+            return False
+        with self._lock:
+            placeholders = ",".join("?" for _ in keys)
+            rows = self._conn.execute(
+                "SELECT target_key, until_ts FROM mutes WHERE target_key IN ({})".format(
+                    placeholders
+                ),
+                keys,
+            ).fetchall()
+            for r in rows:
+                until_ts = r["until_ts"]
+                if until_ts is None or until_ts > now:
+                    return True
+                # Clean expired mute lazily.
+                self._conn.execute(
+                    "DELETE FROM mutes WHERE target_key = ?", (r["target_key"],)
+                )
+            self._conn.commit()
+            return False
+
+    def list_mutes(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM mutes ORDER BY target_key").fetchall()
+            out = []
+            for r in rows:
+                if r["until_ts"] is not None and r["until_ts"] <= now:
+                    self._conn.execute(
+                        "DELETE FROM mutes WHERE target_key = ?", (r["target_key"],)
+                    )
+                    continue
+                out.append(dict(r))
+            self._conn.commit()
+            return out
+
+    def check_and_mark_notify(
+        self, key: str, status: str, cooldown_sec: float, now: Optional[float] = None
+    ) -> bool:
+        """Return True if notification is allowed, and mark it sent."""
+        ts = time.time() if now is None else now
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_sent_at, last_status FROM notify_state WHERE key = ?", (key,)
+            ).fetchone()
+            if row and row["last_status"] == status and (ts - row["last_sent_at"]) < cooldown_sec:
+                return False
+            self._conn.execute(
+                "INSERT OR REPLACE INTO notify_state (key, last_sent_at, last_status) VALUES (?, ?, ?)",
+                (key, ts, status),
+            )
+            self._conn.commit()
+            return True
+
+    def enqueue_command(
+        self, target: str, text: str, force: bool = False, source: str = "cli"
+    ) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO command_queue (target, text, force, source, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'pending', ?)",
+                (target, text, 1 if force else 0, source, time.time()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_queue(self, status: str = "pending", limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM command_queue WHERE status = ? ORDER BY created_at ASC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM command_queue ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_queue_item(self, item_id: int, status: str, result: str = "") -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE command_queue SET status = ?, sent_at = ?, result = ? WHERE id = ?",
+                (status, time.time(), result, item_id),
+            )
+            self._conn.commit()
+
+    def update_queue_text(self, item_id: int, text: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE command_queue SET text = ? WHERE id = ? AND status = 'pending'",
+                (text, item_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def status_counts(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM panes WHERE alive = 1 GROUP BY status"
+            ).fetchall()
+            for r in rows:
+                counts[r["status"]] = int(r["cnt"])
+        return counts
+
+    # --- Persistent Web login sessions ---
+    def save_web_session(self, token: str, username: str, expires_at: float) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO web_sessions (token, username, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                (token, username, expires_at, time.time()),
+            )
+            self._conn.commit()
+
+    def get_web_session(self, token: str) -> Optional[Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT token, username, expires_at FROM web_sessions WHERE token = ?", (token,)
+            ).fetchone()
+            if not row:
+                return None
+            if float(row["expires_at"]) <= now:
+                self._conn.execute("DELETE FROM web_sessions WHERE token = ?", (token,))
+                self._conn.commit()
+                return None
+            return dict(row)
+
+    def delete_web_session(self, token: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM web_sessions WHERE token = ?", (token,))
+            self._conn.commit()
+
+    def prune_web_sessions(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM web_sessions WHERE expires_at <= ?", (time.time(),))
+            self._conn.commit()
+
+    # --- Persistent remote node registry ---
+    def upsert_node(self, rec: Dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO nodes (node_id, hostname, ip, remote_ip, version, last_seen, counts_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(rec.get("node_id", "")),
+                    str(rec.get("hostname", "")),
+                    str(rec.get("ip", "")),
+                    str(rec.get("remote_ip", "")),
+                    str(rec.get("version", "")),
+                    float(rec.get("last_seen", 0.0)),
+                    json.dumps(rec.get("counts") or {}, ensure_ascii=False),
+                ),
+            )
+            self._conn.commit()
+
+    def list_nodes_meta(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM nodes ORDER BY node_id ASC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["counts"] = json.loads(d.pop("counts_json", "{}") or "{}")
+                except ValueError:
+                    d["counts"] = {}
+                out.append(d)
+            return out

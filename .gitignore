@@ -1,0 +1,17 @@
+runtime/
+__pycache__/
+*.pyc
+*.pyo
+*.bak.*
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.pid
+*.sock
+*.key
+*.pem
+.env
+.env.*
+.DS_Store
+/ai_panel_agent.py

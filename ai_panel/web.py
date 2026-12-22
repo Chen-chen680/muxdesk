@@ -1,0 +1,761 @@
+"""Authenticated HTTP Web console server + multi-node Hub API for ai-panel."""
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import socket
+import threading
+import time
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+from . import a2a
+from .config import PROJECT_ROOT
+from .hub import NodeHub
+from .router import CommandRouter
+from .web_static import APP_HTML, LOGIN_HTML
+
+logger = logging.getLogger("ai_panel.web")
+
+_SESSION_COOKIE = "ai_panel_session"
+_PBKDF2_ITERS = 100000
+_AGENT_SCRIPT_PATH = os.path.join(PROJECT_ROOT, "scripts", "ai_panel_agent.py")
+
+
+def _get_latest_agent_version() -> str:
+    try:
+        with open(_AGENT_SCRIPT_PATH, "r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if ln.startswith("AGENT_VERSION"):
+                    return ln.split("=", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
+def hash_password(password: str, salt: str = "") -> str:
+    if not salt:
+        salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        _PBKDF2_ITERS,
+    )
+    return "pbkdf2_sha256${}${}${}".format(_PBKDF2_ITERS, salt, dk.hex())
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    if not stored_hash or not password:
+        return False
+    parts = stored_hash.split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iters = int(parts[1])
+    except ValueError:
+        return False
+    salt, expected_hex = parts[2], parts[3]
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        iters,
+    )
+    return hmac.compare_digest(dk.hex(), expected_hex)
+
+
+class _SessionManager:
+    def __init__(self, ttl_sec: int = 604800, store: Any = None):
+        self.ttl_sec = max(300, int(ttl_sec))
+        self.store = store
+        self._lock = threading.RLock()
+        self._sessions: Dict[str, Tuple[str, float]] = {}
+        self._fails: Dict[str, List[float]] = {}
+
+    def create(self, username: str) -> str:
+        token = secrets.token_urlsafe(32)
+        exp = time.time() + self.ttl_sec
+        with self._lock:
+            self._prune()
+            self._sessions[token] = (username, exp)
+        if self.store is not None:
+            self.store.save_web_session(token, username, exp)
+        return token
+
+    def validate(self, token: str) -> Optional[str]:
+        if not token:
+            return None
+        now = time.time()
+        with self._lock:
+            rec = self._sessions.get(token)
+            if rec:
+                username, expires_at = rec
+                if expires_at <= now:
+                    self._sessions.pop(token, None)
+                    if self.store is not None:
+                        self.store.delete_web_session(token)
+                    return None
+                return username
+        if self.store is not None:
+            row = self.store.get_web_session(token)
+            if row:
+                with self._lock:
+                    self._sessions[token] = (str(row["username"]), float(row["expires_at"]))
+                return str(row["username"])
+        return None
+
+    def delete(self, token: str) -> None:
+        with self._lock:
+            self._sessions.pop(token, None)
+        if self.store is not None:
+            self.store.delete_web_session(token)
+
+    def check_rate_limit(self, ip: str, max_fails: int = 10, window_sec: float = 300.0) -> bool:
+        now = time.time()
+        with self._lock:
+            hist = [t for t in self._fails.get(ip, []) if (now - t) < window_sec]
+            self._fails[ip] = hist
+            return len(hist) < max_fails
+
+    def record_fail(self, ip: str) -> None:
+        with self._lock:
+            self._fails.setdefault(ip, []).append(time.time())
+
+    def clear_fail(self, ip: str) -> None:
+        with self._lock:
+            self._fails.pop(ip, None)
+
+    def _prune(self) -> None:
+        now = time.time()
+        expired = [k for k, (_, exp) in self._sessions.items() if exp <= now]
+        for k in expired:
+            self._sessions.pop(k, None)
+        if self.store is not None:
+            self.store.prune_web_sessions()
+
+
+_ALLOWED_WEB_COMMANDS = {
+    "send",
+    "send_key",
+    "approve",
+    "cancel",
+    "mute",
+    "unmute",
+    "edit_queue",
+    "drop_queue",
+    "send_queue_now",
+    "clear_queue_history",
+    "new_session",
+    "rename_session",
+    "kill_session",
+    "new_window",
+    "split_pane",
+    "kill_pane",
+    "zoom_pane",
+    "rename_window",
+    "list_dir",
+    "mkdir",
+    "switch_model",
+    "switch_effort",
+    "self_update",
+}
+
+_REMOTE_ALLOWED_COMMANDS = {
+    "send",
+    "send_key",
+    "approve",
+    "cancel",
+    "new_session",
+    "rename_session",
+    "kill_session",
+    "new_window",
+    "split_pane",
+    "kill_pane",
+    "zoom_pane",
+    "rename_window",
+    "tail",
+    "skills",
+    "tool_info",
+    "git_diff",
+    "transcript",
+    "list_dir",
+    "mkdir",
+    "models",
+    "cli_status",
+    "switch_model",
+    "switch_effort",
+    "self_update",
+}
+
+
+class WebConsoleServer:
+    def __init__(self, web_cfg: Dict[str, Any], router: CommandRouter):
+        self.host = str(web_cfg.get("host", "0.0.0.0"))
+        self.port = int(web_cfg.get("port", 8455))
+        self.username = str(web_cfg.get("username", "admin")).strip() or "admin"
+        self.password_hash = str(web_cfg.get("password_hash", "")).strip()
+        self.agent_token = str(web_cfg.get("agent_token", "")).strip() or secrets.token_urlsafe(24)
+        self.sessions = _SessionManager(int(web_cfg.get("session_ttl_sec", 604800)), store=router.store)
+        self.router = router
+        self.hub = NodeHub(store=router.store)
+        self.local_hostname = socket.gethostname()
+        try:
+            self.local_ip = socket.gethostbyname(self.local_hostname)
+        except OSError:
+            self.local_ip = "127.0.0.1"
+        self._server: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if not self.password_hash:
+            raise ValueError(
+                "web.password_hash is empty; run './bin/ai-panel web-passwd <user> <password>' first"
+            )
+
+        app = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *a: Any) -> None:
+                logger.debug("web %s: " + fmt, self.client_address[0], *a)
+
+            def _send_bytes(
+                self,
+                code: int,
+                body: bytes,
+                content_type: str,
+                extra_headers: Optional[List[Tuple[str, str]]] = None,
+            ) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Cache-Control", "no-store")
+                for k, v in (extra_headers or []):
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_json(
+                self,
+                code: int,
+                obj: Dict[str, Any],
+                extra_headers: Optional[List[Tuple[str, str]]] = None,
+            ) -> None:
+                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(code, body, "application/json; charset=utf-8", extra_headers)
+
+            def _send_html(self, code: int, html: str) -> None:
+                self._send_bytes(code, html.encode("utf-8"), "text/html; charset=utf-8")
+
+            def _get_cookie_token(self) -> str:
+                raw = self.headers.get("Cookie", "")
+                if not raw:
+                    return ""
+                c = SimpleCookie()
+                try:
+                    c.load(raw)
+                except Exception:
+                    return ""
+                morsel = c.get(_SESSION_COOKIE)
+                return morsel.value if morsel else ""
+
+            def _current_user(self) -> Optional[str]:
+                return app.sessions.validate(self._get_cookie_token())
+
+            def _agent_authorized(self) -> bool:
+                if not app.agent_token:
+                    return False
+                hdr = self.headers.get("Authorization", "")
+                tok = hdr[7:].strip() if hdr.lower().startswith("bearer ") else hdr.strip()
+                if not tok:
+                    return False
+                return hmac.compare_digest(tok, app.agent_token)
+
+            def _read_json(self) -> Optional[Dict[str, Any]]:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return None
+                if length > 4 * 1024 * 1024:
+                    return None
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    data = json.loads(raw.decode("utf-8") or "{}")
+                    return data if isinstance(data, dict) else None
+                except ValueError:
+                    return None
+
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                path = parsed.path
+                qs = parse_qs(parsed.query)
+
+                if path == "/health":
+                    self._send_json(200, {"ok": True, "service": "ai-panel-web"})
+                    return
+
+                # Public standalone agent script download (contains no secrets).
+                if path == "/agent/ai_panel_agent.py":
+                    if not os.path.isfile(_AGENT_SCRIPT_PATH):
+                        self._send_json(404, {"ok": False, "error": "agent script not found"})
+                        return
+                    with open(_AGENT_SCRIPT_PATH, "rb") as f:
+                        content = f.read()
+                    self._send_bytes(200, content, "text/x-python; charset=utf-8")
+                    return
+
+                # Remote agent long-poll endpoint (Bearer agent_token).
+                if path == "/api/agent/poll":
+                    if not self._agent_authorized():
+                        self._send_json(401, {"ok": False, "error": "invalid agent token"})
+                        return
+                    node_id = (qs.get("node", [""])[0] or "").strip()
+                    if not node_id or node_id == "local":
+                        self._send_json(400, {"ok": False, "error": "invalid node"})
+                        return
+                    try:
+                        timeout = float(qs.get("timeout", ["20"])[0])
+                    except ValueError:
+                        timeout = 20.0
+                    cmd_obj = app.hub.poll_command(node_id, timeout_sec=timeout)
+                    self._send_json(200, {"ok": True, "command": cmd_obj})
+                    return
+
+                # Agent-to-Agent (A2A) cross-node endpoints (Bearer agent_token).
+                if path.startswith("/api/a2a/"):
+                    if not self._agent_authorized():
+                        self._send_json(401, {"ok": False, "error": "invalid agent token"})
+                        return
+                    node_q = (qs.get("node", [""])[0] or "").strip()
+                    target_q = (qs.get("target", [""])[0] or "").strip()
+                    if path == "/api/a2a/agents":
+                        include_all = qs.get("include_all", ["0"])[0] in ("1", "true", "yes")
+                        res = a2a.list_agents(app.hub, app.router, node_filter=node_q or "all", include_all=include_all)
+                        self._send_json(200, res)
+                        return
+                    if path == "/api/a2a/status":
+                        res = a2a.get_agent_status(app.hub, app.router, node_q, target_q)
+                        self._send_json(200 if res.get("ok") else 404, res)
+                        return
+                    if path == "/api/a2a/tail":
+                        try:
+                            lines = int(qs.get("lines", ["40"])[0])
+                        except ValueError:
+                            lines = 40
+                        res = a2a.get_agent_tail(app.hub, app.router, node_q, target_q, lines=lines)
+                        self._send_json(200 if res.get("ok") else 400, res)
+                        return
+                    if path == "/api/a2a/transcript":
+                        try:
+                            lim = int(qs.get("limit", ["20"])[0])
+                        except ValueError:
+                            lim = 20
+                        res = a2a.get_agent_transcript(app.hub, app.router, node_q, target_q, limit=lim)
+                        self._send_json(200 if res.get("ok") else 400, res)
+                        return
+                    self._send_json(404, {"ok": False, "error": "unknown a2a endpoint"})
+                    return
+
+                if path == "/login":
+                    if self._current_user():
+                        self.send_response(302)
+                        self.send_header("Location", "/")
+                        self.end_headers()
+                        return
+                    self._send_html(200, LOGIN_HTML)
+                    return
+
+                user = self._current_user()
+                if path == "/" or path == "/index.html":
+                    if not user:
+                        self.send_response(302)
+                        self.send_header("Location", "/login")
+                        self.end_headers()
+                        return
+                    self._send_html(200, APP_HTML)
+                    return
+
+                if not user:
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+
+                if path == "/api/me":
+                    self._send_json(200, {"ok": True, "username": user})
+                    return
+
+                if path == "/api/nodes":
+                    local_res = app.router.execute("list", {}, source="web:{}".format(user))
+                    local_panes = local_res.get("panes") or []
+                    local_counts = local_res.get("counts") or {}
+                    nodes = [
+                        {
+                            "node_id": "local",
+                            "hostname": app.local_hostname,
+                            "ip": app.local_ip,
+                            "online": True,
+                            "last_seen": time.time(),
+                            "pane_count": len(local_panes),
+                            "counts": local_counts,
+                        }
+                    ]
+                    nodes.extend(app.hub.list_nodes())
+                    host_hdr = self.headers.get("Host") or "{}:{}".format(app.local_ip, app.port)
+                    hub_url = "http://{}".format(host_hdr)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "nodes": nodes,
+                            "hub_url": hub_url,
+                            "agent_token": app.agent_token,
+                            "latest_agent_version": _get_latest_agent_version(),
+                        },
+                    )
+                    return
+
+                if path == "/api/panes":
+                    include_all = qs.get("include_all", ["0"])[0] in ("1", "true", "yes")
+                    node_filter = (qs.get("node", ["all"])[0] or "all").strip()
+                    cmd = "all_sessions" if include_all else "list"
+                    local_res = app.router.execute(cmd, {}, source="web:{}".format(user))
+                    panes: List[Dict[str, Any]] = []
+                    for p in local_res.get("panes") or []:
+                        item = dict(p)
+                        item["node_id"] = "local"
+                        item["remote_key"] = "local::{}".format(item.get("pane_id", ""))
+                        if node_filter in ("all", "local"):
+                            panes.append(item)
+                    remote_panes = app.hub.get_remote_panes(include_all=include_all)
+                    for rp in remote_panes:
+                        if node_filter in ("all", rp.get("node_id")):
+                            panes.append(rp)
+                    counts = app.hub.aggregate_counts(local_res.get("counts") or {})
+                    self._send_json(200, {"ok": True, "panes": panes, "counts": counts})
+                    return
+
+                if path == "/api/tail":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    target = qs.get("target", [""])[0]
+                    try:
+                        lines = int(qs.get("lines", ["120"])[0])
+                    except ValueError:
+                        lines = 120
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(node_id, "tail", {"target": target, "lines": lines})
+                    else:
+                        res = app.router.execute(
+                            "tail", {"target": target, "lines": lines}, source="web:{}".format(user)
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/skills":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    tool = (qs.get("tool", [""])[0] or "").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    cwd = (qs.get("cwd", [""])[0] or "").strip()
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(node_id, "skills", {"tool": tool, "cwd": cwd})
+                    else:
+                        res = app.router.execute(
+                            "skills", {"tool": tool, "target": target, "cwd": cwd}, source="web:{}".format(user)
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/tool_info":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    tool = (qs.get("tool", [""])[0] or "").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    cwd = (qs.get("cwd", [""])[0] or "").strip()
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(node_id, "tool_info", {"tool": tool, "cwd": cwd})
+                    else:
+                        res = app.router.execute(
+                            "tool_info", {"tool": tool, "target": target, "cwd": cwd}, source="web:{}".format(user)
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/git_diff":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    cwd = (qs.get("cwd", [""])[0] or "").strip()
+                    file_path = (qs.get("file", [""])[0] or "").strip()
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(node_id, "git_diff", {"cwd": cwd, "file": file_path})
+                    else:
+                        res = app.router.execute(
+                            "git_diff", {"target": target, "cwd": cwd, "file": file_path}, source="web:{}".format(user)
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/artifact":
+                    kind = (qs.get("kind", [""])[0] or "").strip()
+                    name = (qs.get("name", [""])[0] or "").strip()
+                    conv_id = (qs.get("conv_id", [""])[0] or "").strip()
+                    res = app.router.execute(
+                        "artifact", {"kind": kind, "name": name, "conv_id": conv_id}, source="web:{}".format(user)
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/transcript":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    tool = (qs.get("tool", [""])[0] or "").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    cwd = (qs.get("cwd", [""])[0] or "").strip()
+                    try:
+                        limit = int(qs.get("limit", ["80"])[0])
+                    except ValueError:
+                        limit = 80
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(
+                            node_id,
+                            "transcript",
+                            {"tool": tool, "target": target, "cwd": cwd, "limit": limit},
+                        )
+                    else:
+                        res = app.router.execute(
+                            "transcript",
+                            {"tool": tool, "target": target, "cwd": cwd, "limit": limit},
+                            source="web:{}".format(user),
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/events":
+                    try:
+                        limit = int(qs.get("limit", ["60"])[0])
+                    except ValueError:
+                        limit = 60
+                    pane_id = qs.get("pane_id", [""])[0]
+                    res = app.router.execute(
+                        "events", {"limit": limit, "pane_id": pane_id}, source="web:{}".format(user)
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/queue":
+                    status = (qs.get("status", ["all"])[0] or "all").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    res = app.router.execute("queue", {"status": status, "target": target}, source="web:{}".format(user))
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/list_dir":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    dir_path = (qs.get("path", [""])[0] or "").strip()
+                    show_hidden = qs.get("show_hidden", ["0"])[0] in ("1", "true", "yes")
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(
+                            node_id, "list_dir", {"path": dir_path, "show_hidden": show_hidden}
+                        )
+                    else:
+                        res = app.router.execute(
+                            "list_dir",
+                            {"path": dir_path, "show_hidden": show_hidden},
+                            source="web:{}".format(user),
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/models":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    tool = (qs.get("tool", [""])[0] or "").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    cwd = (qs.get("cwd", [""])[0] or "").strip()
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(node_id, "models", {"tool": tool, "target": target, "cwd": cwd})
+                    else:
+                        res = app.router.execute(
+                            "models", {"tool": tool, "target": target, "cwd": cwd}, source="web:{}".format(user)
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/cli_status":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    tool = (qs.get("tool", [""])[0] or "").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    cwd = (qs.get("cwd", [""])[0] or "").strip()
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(node_id, "cli_status", {"tool": tool, "target": target, "cwd": cwd})
+                    else:
+                        res = app.router.execute(
+                            "cli_status", {"tool": tool, "target": target, "cwd": cwd}, source="web:{}".format(user)
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                self._send_json(404, {"ok": False, "error": "not found"})
+
+            def do_POST(self) -> None:
+                parsed = urlparse(self.path)
+                path = parsed.path
+                ip = self.client_address[0]
+
+                # Remote agent endpoints (Bearer agent_token).
+                if path == "/api/agent/heartbeat":
+                    if not self._agent_authorized():
+                        self._send_json(401, {"ok": False, "error": "invalid agent token"})
+                        return
+                    data = self._read_json()
+                    if not data:
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+                    res = app.hub.heartbeat(data, remote_ip=ip)
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/agent/result":
+                    if not self._agent_authorized():
+                        self._send_json(401, {"ok": False, "error": "invalid agent token"})
+                        return
+                    data = self._read_json()
+                    if not data:
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+                    req_id = str(data.get("req_id", ""))
+                    result = data.get("result") if isinstance(data.get("result"), dict) else {"ok": False, "error": "bad result"}
+                    ok = app.hub.submit_result(req_id, result)
+                    self._send_json(200 if ok else 404, {"ok": ok})
+                    return
+
+                # Agent-to-Agent (A2A) cross-node POST endpoints (Bearer agent_token).
+                if path.startswith("/api/a2a/"):
+                    if not self._agent_authorized():
+                        self._send_json(401, {"ok": False, "error": "invalid agent token"})
+                        return
+                    data = self._read_json()
+                    if data is None:
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+                    node_p = str(data.get("node", "")).strip()
+                    target_p = str(data.get("target", "")).strip()
+                    caller_p = str(data.get("from", "")).strip()
+                    if path in ("/api/a2a/send", "/api/a2a/ask"):
+                        text_p = str(data.get("text", ""))
+                        tag_sender = bool(data.get("tag_sender", True))
+                        wait = (path == "/api/a2a/ask") or bool(data.get("wait", False))
+                        if wait:
+                            try:
+                                timeout_sec = float(data.get("timeout_sec", 120.0))
+                            except (TypeError, ValueError):
+                                timeout_sec = 120.0
+                            res = a2a.call_and_wait(
+                                app.hub, app.router, node_p, target_p, text_p,
+                                caller=caller_p, tag_sender=tag_sender, timeout_sec=timeout_sec,
+                            )
+                        else:
+                            res = a2a.send_to_agent(
+                                app.hub, app.router, node_p, target_p, text_p,
+                                caller=caller_p, tag_sender=tag_sender, queue=bool(data.get("queue", False)),
+                            )
+                        self._send_json(200 if res.get("ok") else 400, res)
+                        return
+                    if path == "/api/a2a/spawn":
+                        res = a2a.spawn_agent(
+                            app.hub, app.router,
+                            node_id=node_p or "local",
+                            name=str(data.get("name", "")).strip(),
+                            tool=str(data.get("tool", "claude")).strip(),
+                            cwd=str(data.get("cwd", "")).strip(),
+                            caller=caller_p,
+                        )
+                        self._send_json(200 if res.get("ok") else 400, res)
+                        return
+                    self._send_json(404, {"ok": False, "error": "unknown a2a endpoint"})
+                    return
+
+                if path == "/api/auth/login":
+                    if not app.sessions.check_rate_limit(ip):
+                        self._send_json(429, {"ok": False, "error": "登录失败次数过多，请 5 分钟后再试"})
+                        return
+                    data = self._read_json()
+                    if not data:
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+                    u = str(data.get("username", "")).strip()
+                    p = str(data.get("password", ""))
+                    user_ok = hmac.compare_digest(u, app.username)
+                    pass_ok = verify_password(p, app.password_hash)
+                    if not (user_ok and pass_ok):
+                        app.sessions.record_fail(ip)
+                        logger.warning("web login failed for user=%s ip=%s", u[:40], ip)
+                        self._send_json(401, {"ok": False, "error": "账号或密码错误"})
+                        return
+                    app.sessions.clear_fail(ip)
+                    token = app.sessions.create(u)
+                    cookie = "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}".format(
+                        _SESSION_COOKIE, token, app.sessions.ttl_sec
+                    )
+                    logger.info("web login ok for user=%s ip=%s", u, ip)
+                    self._send_json(
+                        200,
+                        {"ok": True, "username": u},
+                        extra_headers=[("Set-Cookie", cookie)],
+                    )
+                    return
+
+                if path == "/api/auth/logout":
+                    tok = self._get_cookie_token()
+                    if tok:
+                        app.sessions.delete(tok)
+                    cookie = "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".format(_SESSION_COOKIE)
+                    self._send_json(200, {"ok": True}, extra_headers=[("Set-Cookie", cookie)])
+                    return
+
+                user = self._current_user()
+                if not user:
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+
+                if self.headers.get("X-Requested-With") != "ai-panel":
+                    self._send_json(403, {"ok": False, "error": "missing X-Requested-With header"})
+                    return
+
+                if path == "/api/command":
+                    data = self._read_json()
+                    if not data:
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+                    cmd = str(data.get("cmd", "")).strip().lower()
+                    if cmd not in _ALLOWED_WEB_COMMANDS:
+                        self._send_json(403, {"ok": False, "error": "command not allowed via web: {}".format(cmd)})
+                        return
+                    args = data.get("args") if isinstance(data.get("args"), dict) else {}
+                    node_id = str(data.get("node") or args.get("node") or "local").strip()
+                    if node_id and node_id != "local":
+                        if cmd not in _REMOTE_ALLOWED_COMMANDS:
+                            self._send_json(400, {"ok": False, "error": "command '{}' not supported on remote node".format(cmd)})
+                            return
+                        res = app.hub.call_node(node_id, cmd, args)
+                    else:
+                        res = app.router.execute(cmd, args, source="web:{}".format(user))
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                self._send_json(404, {"ok": False, "error": "not found"})
+
+        class ReusableServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+
+        self._server = ReusableServer((self.host, self.port), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        logger.info("web console listening on http://%s:%d", self.host, self.port)
+
+    def stop(self) -> None:
+        if self._server:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None

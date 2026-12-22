@@ -11,7 +11,9 @@ Monitor, read, steer, and connect **Claude Code**, **Codex CLI**, **Antigravity 
 ![tmux](https://img.shields.io/badge/tmux-3.x-1bb91f?style=flat-square&logo=tmux&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
-[Quick Start](#quick-start) · [Features](#features) · [Multi-Node & A2A](#multi-node--agent-to-agent-a2a) · [Mobile Experience](#desktop--mobile-web-console) · [Security](#security--privacy) · [Roadmap](#roadmap)
+**English** · [简体中文](README.zh-CN.md)
+
+[Quick Start](#quick-start) · [Highlights](#highlights) · [Multi-Node & A2A](#multi-node--agent-to-agent-a2a) · [Mobile Experience](#desktop--mobile-web-console) · [Security](#security--privacy) · [Roadmap](#roadmap)
 
 <!-- Replace with your own demo GIF / screenshots before launch -->
 <!-- <p><img src="docs/assets/demo.gif" alt="MuxDesk Demo" width="90%" /></p> -->

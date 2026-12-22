@@ -896,9 +896,15 @@ class CommandRouter:
         }
         if not pane.get("alive", 1):
             return out
-        ok, raw = tmux_ctl.capture_pane(str(pane["pane_id"]), lines=18)
+        ok, raw = tmux_ctl.capture_pane(str(pane["pane_id"]), lines=42)
         if not ok or not raw:
             return out
+        ip = detector.parse_interactive_prompt(raw)
+        if ip:
+            out["interactive_prompt"] = ip
+            out["pane_status"] = "waiting_input"
+            if not out["status_line"]:
+                out["status_line"] = str(ip.get("title") or "等待选择")
         lines = [ln.rstrip() for ln in clean_lines(raw)]
         skip_re = re.compile(
             r"^(?:[─━═\-]{4,}|>\s*$|›\s*$|›\s*Ask Codex|esc to cancel|\?\s*for shortcuts|←\s*for agents|└\s*Tip:|Tip:|⏵|bypass permissions)",

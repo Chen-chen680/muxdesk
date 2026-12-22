@@ -18,6 +18,11 @@ WAITING_PATTERNS = [
     re.compile(r"press enter to continue|press any key", re.IGNORECASE),
     re.compile(r"select an option|enter your choice|choose an option", re.IGNORECASE),
     re.compile(r"esc to cancel.*enter to (?:confirm|submit|select)|use arrow keys to (?:select|choose)", re.IGNORECASE),
+    re.compile(r"enter to (?:confirm|submit|select).*esc to (?:cancel|exit|go back)", re.IGNORECASE),
+    re.compile(r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)", re.IGNORECASE),
+    re.compile(r"space to (?:select|toggle)|tab to switch", re.IGNORECASE),
+    re.compile(r"\bask\s*[·•]\s*question\s+\d+", re.IGNORECASE),
+    re.compile(r"[❯>]\s+submit\b", re.IGNORECASE),
     re.compile(r"do you trust the contents of this project|yes,\s*i trust this folder|enter confirm\b", re.IGNORECASE),
     re.compile(r"(?:是否继续|确认执行|请确认|请输入你的选择|等待审批|等待确认|按回车继续)"),
 ]
@@ -96,6 +101,162 @@ def _matches_any(patterns: List[re.Pattern], text: str) -> bool:
     return False
 
 
+def _dedupe_repeated_text(parts: List[str]) -> str:
+    """Collapse Claude Code's duplicated title/description wrap lines cleanly."""
+    cleaned = [re.sub(r"\s+", " ", p).strip() for p in parts if p and p.strip()]
+    if not cleaned:
+        return ""
+    joined = " ".join(cleaned)
+    n = len(cleaned)
+    # Exact half split of lines (common when TUI prints wrapped title + identical wrapped desc).
+    if n >= 2 and n % 2 == 0 and cleaned[: n // 2] == cleaned[n // 2 :]:
+        return " ".join(cleaned[: n // 2])
+    # Exact string repetition ("foo bar foo bar").
+    words = joined.split()
+    if len(words) >= 4 and len(words) % 2 == 0:
+        half = len(words) // 2
+        if words[:half] == words[half:]:
+            return " ".join(words[:half])
+    return joined
+
+
+def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
+    """Parse an active interactive option menu (Ask · Question / numbered choices / trust prompt)."""
+    if not raw_output:
+        return None
+    lines = clean_lines(raw_output)
+    # Work on bottom portion after the last long horizontal divider if present.
+    non_empty = [ln.rstrip() for ln in lines if ln.strip()]
+    if not non_empty:
+        return None
+    tail_str = "\n".join(non_empty[-36:])
+    if _matches_any(INFO_OVERLAY_PATTERNS, tail_str):
+        return None
+
+    # Only inspect the block after the last divider line (if within last 45 lines).
+    window = lines[-45:]
+    block = window
+    for i in range(len(window) - 1, -1, -1):
+        st = window[i].strip()
+        if len(st) >= 20 and all(ch in "─━═-" for ch in st):
+            block = window[i + 1 :]
+            break
+    if not block:
+        return None
+
+    block_text = "\n".join(block)
+    has_hint = bool(
+        re.search(
+            r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|enter to (?:confirm|submit|select)|esc to cancel|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+",
+            block_text,
+            re.IGNORECASE,
+        )
+    )
+    if not has_hint and not re.search(r"do you trust the contents of this project|do you want to (?:proceed|continue|run|allow)", block_text, re.IGNORECASE):
+        return None
+
+    title = ""
+    question = ""
+    hint = ""
+    options: List[Dict[str, object]] = []
+    has_submit = False
+    multi = False
+    cursor_idx = -1
+
+    opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<num>\d+)\.\s*(?:(?P<chk>\[[\s✔✓xX]\])\s*)?(?P<text>.+)$")
+    submit_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$", re.IGNORECASE)
+    trust_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Yes,.*|No,.*))$", re.IGNORECASE)
+    hint_re = re.compile(r"↑\s*/\s*↓|enter to (?:confirm|submit|select)|esc to cancel|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
+    title_re = re.compile(r"^\s*(Ask\s*[·•]\s*Question\s+\d+.*?)\s*$", re.IGNORECASE)
+
+    cur_opt_parts: List[str] = []
+
+    def _flush_opt() -> None:
+        nonlocal cur_opt_parts
+        if options and cur_opt_parts:
+            options[-1]["label"] = _dedupe_repeated_text(cur_opt_parts)[:240]
+        cur_opt_parts = []
+
+    for ln in block:
+        st = ln.strip()
+        if not st:
+            continue
+        if hint_re.search(st):
+            _flush_opt()
+            hint = st[:160]
+            continue
+        mt = title_re.match(st)
+        if mt and not options:
+            title = mt.group(1).strip()
+            continue
+        ms = submit_re.match(ln)
+        if ms and options:
+            _flush_opt()
+            has_submit = True
+            if ms.group("cur"):
+                cursor_idx = len(options)
+            continue
+        mo = opt_re.match(ln)
+        if mo:
+            _flush_opt()
+            chk = mo.group("chk") or ""
+            is_checked = bool(chk and any(c in chk for c in ("✔", "✓", "x", "X")))
+            if chk:
+                multi = True
+            is_cur = bool(mo.group("cur"))
+            if is_cur:
+                cursor_idx = len(options)
+            options.append({
+                "num": int(mo.group("num")),
+                "label": "",
+                "checked": is_checked,
+                "selected": is_cur,
+            })
+            cur_opt_parts = [mo.group("text").strip()]
+            continue
+        if options and not has_submit and (ln.startswith("      ") or ln.startswith("\t") or re.match(r"^\s{3,}", ln)):
+            cur_opt_parts.append(st)
+            continue
+        if not options and not question:
+            question = st[:200]
+            continue
+        if not options and question and st != title:
+            question = (question + " " + st)[:240]
+
+    _flush_opt()
+
+    # Fallback for unnumbered Yes/No trust prompts (e.g. "❯ Yes, I trust this folder").
+    if not options:
+        for ln in block:
+            mt = trust_re.match(ln)
+            if mt:
+                is_cur = bool(mt.group("cur"))
+                if is_cur:
+                    cursor_idx = len(options)
+                options.append({
+                    "num": len(options) + 1,
+                    "label": mt.group("text").strip()[:180],
+                    "checked": False,
+                    "selected": is_cur,
+                })
+
+    if not options:
+        return None
+    if not multi and ("多选" in question or "multiple" in question.lower()):
+        multi = True
+
+    return {
+        "kind": "ask_question" if (title or has_submit or multi) else "choice",
+        "title": title or "等待选择",
+        "question": question,
+        "multi": multi,
+        "has_submit": has_submit,
+        "cursor_idx": cursor_idx,
+        "options": options,
+        "hint": hint,
+    }
+
+
 def infer_status(
     tool: str,
     title: str,
@@ -106,7 +267,7 @@ def infer_status(
 ) -> Tuple[str, str, str]:
     """Return (new_status, new_hash, error_hint)."""
     lines = [line for line in clean_lines(raw_output) if line.strip()]
-    tail_text = "\n".join(lines[-12:])
+    tail_text = "\n".join(lines[-28:])
     bottom_text = "\n".join(lines[-5:])
     new_hash = output_hash(raw_output)
 

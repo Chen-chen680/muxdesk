@@ -25,17 +25,30 @@ import urllib.parse
 import urllib.request
 import uuid
 
-AGENT_VERSION = "0.2.4"
+AGENT_VERSION = "0.2.5"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,40}$")
+INFO_OVERLAY_PATTERNS = [
+    re.compile(r">\s*_?\s*Session status\b", re.IGNORECASE),
+    re.compile(r"←/→\s*tabs\b.*esc\s+close", re.IGNORECASE),
+    re.compile(r"\bContext window:\s*\[", re.IGNORECASE),
+    re.compile(r"\bWeekly limit:\s*\[", re.IGNORECASE),
+]
 WAITING_PATTERNS = [
     re.compile(r"\[\s*[Yy]\s*/\s*[Nn]\s*\]"),
     re.compile(r"\(\s*[Yy]\s*/\s*[Nn]\s*\)"),
     re.compile(r"\byes\s*/\s*no\b", re.IGNORECASE),
     re.compile(r"do you want to (?:proceed|continue|run|allow|apply|create|edit|delete)", re.IGNORECASE),
     re.compile(r"allow once|allow always|approve\s*\?|press enter to continue", re.IGNORECASE),
+    re.compile(r"select an option|enter your choice|choose an option", re.IGNORECASE),
+    re.compile(r"esc to cancel.*enter to (?:confirm|submit|select)|use arrow keys to (?:select|choose)", re.IGNORECASE),
+    re.compile(r"enter to (?:confirm|submit|select).*esc to (?:cancel|exit|go back)", re.IGNORECASE),
+    re.compile(r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)", re.IGNORECASE),
+    re.compile(r"space to (?:select|toggle)|tab to switch", re.IGNORECASE),
+    re.compile(r"\bask\s*[·•]\s*question\s+\d+", re.IGNORECASE),
+    re.compile(r"[❯>]\s+submit\b", re.IGNORECASE),
     re.compile(r"do you trust the contents of this project|yes,\s*i trust this folder|enter confirm\b", re.IGNORECASE),
     re.compile(r"(?:是否继续|确认执行|请确认|等待审批|等待确认)"),
 ]
@@ -669,13 +682,138 @@ def _parse_agy_transcript(cwd, pane_pid=0, limit=80):
     }
 
 
+def _dedupe_repeated_text(parts):
+    cleaned = [re.sub(r"\s+", " ", p).strip() for p in parts if p and p.strip()]
+    if not cleaned:
+        return ""
+    joined = " ".join(cleaned)
+    n = len(cleaned)
+    if n >= 2 and n % 2 == 0 and cleaned[: n // 2] == cleaned[n // 2 :]:
+        return " ".join(cleaned[: n // 2])
+    words = joined.split()
+    if len(words) >= 4 and len(words) % 2 == 0:
+        half = len(words) // 2
+        if words[:half] == words[half:]:
+            return " ".join(words[:half])
+    return joined
+
+
+def parse_interactive_prompt(raw_output):
+    if not raw_output:
+        return None
+    lines = [ANSI_RE.sub("", ln) for ln in raw_output.splitlines()]
+    non_empty = [ln.rstrip() for ln in lines if ln.strip()]
+    if not non_empty:
+        return None
+    tail_str = "\n".join(non_empty[-36:])
+    if any(pt.search(tail_str) for pt in INFO_OVERLAY_PATTERNS):
+        return None
+    window = lines[-45:]
+    block = window
+    for i in range(len(window) - 1, -1, -1):
+        st = window[i].strip()
+        if len(st) >= 20 and all(ch in "─━═-" for ch in st):
+            block = window[i + 1 :]
+            break
+    if not block:
+        return None
+    block_text = "\n".join(block)
+    has_hint = bool(re.search(
+        r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|enter to (?:confirm|submit|select)|esc to cancel|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+",
+        block_text, re.IGNORECASE,
+    ))
+    if not has_hint and not re.search(r"do you trust the contents of this project|do you want to (?:proceed|continue|run|allow)", block_text, re.IGNORECASE):
+        return None
+    title, question, hint = "", "", ""
+    options, has_submit, multi, cursor_idx = [], False, False, -1
+    opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<num>\d+)\.\s*(?:(?P<chk>\[[\s✔✓xX]\])\s*)?(?P<text>.+)$")
+    submit_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$", re.IGNORECASE)
+    trust_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Yes,.*|No,.*))$", re.IGNORECASE)
+    hint_re = re.compile(r"↑\s*/\s*↓|enter to (?:confirm|submit|select)|esc to cancel|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
+    title_re = re.compile(r"^\s*(Ask\s*[·•]\s*Question\s+\d+.*?)\s*$", re.IGNORECASE)
+    cur_opt_parts = []
+
+    def _flush():
+        if options and cur_opt_parts:
+            options[-1]["label"] = _dedupe_repeated_text(cur_opt_parts)[:240]
+        cur_opt_parts[:] = []
+
+    for ln in block:
+        st = ln.strip()
+        if not st:
+            continue
+        if hint_re.search(st):
+            _flush()
+            hint = st[:160]
+            continue
+        mt = title_re.match(st)
+        if mt and not options:
+            title = mt.group(1).strip()
+            continue
+        ms = submit_re.match(ln)
+        if ms and options:
+            _flush()
+            has_submit = True
+            if ms.group("cur"):
+                cursor_idx = len(options)
+            continue
+        mo = opt_re.match(ln)
+        if mo:
+            _flush()
+            chk = mo.group("chk") or ""
+            is_checked = bool(chk and any(c in chk for c in ("✔", "✓", "x", "X")))
+            if chk:
+                multi = True
+            is_cur = bool(mo.group("cur"))
+            if is_cur:
+                cursor_idx = len(options)
+            options.append({"num": int(mo.group("num")), "label": "", "checked": is_checked, "selected": is_cur})
+            cur_opt_parts[:] = [mo.group("text").strip()]
+            continue
+        if options and not has_submit and (ln.startswith("      ") or ln.startswith("\t") or re.match(r"^\s{3,}", ln)):
+            cur_opt_parts.append(st)
+            continue
+        if not options and not question:
+            question = st[:200]
+        elif not options and question and st != title:
+            question = (question + " " + st)[:240]
+    _flush()
+    if not options:
+        for ln in block:
+            mt = trust_re.match(ln)
+            if mt:
+                is_cur = bool(mt.group("cur"))
+                if is_cur:
+                    cursor_idx = len(options)
+                options.append({"num": len(options) + 1, "label": mt.group("text").strip()[:180], "checked": False, "selected": is_cur})
+    if not options:
+        return None
+    if not multi and ("多选" in question or "multiple" in question.lower()):
+        multi = True
+    return {
+        "kind": "ask_question" if (title or has_submit or multi) else "choice",
+        "title": title or "等待选择",
+        "question": question,
+        "multi": multi,
+        "has_submit": has_submit,
+        "cursor_idx": cursor_idx,
+        "options": options,
+        "hint": hint,
+    }
+
+
 def extract_live_pane_status(pane_id, pane_status="idle"):
     out = {"pane_status": pane_status, "status_line": "", "live_preview": []}
     if not pane_id:
         return out
-    rc, raw, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", pane_id, "-S", "-18"])
+    rc, raw, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", pane_id, "-S", "-42"])
     if rc != 0 or not raw:
         return out
+    ip = parse_interactive_prompt(raw)
+    if ip:
+        out["interactive_prompt"] = ip
+        out["pane_status"] = "waiting_input"
+        out["status_line"] = _redact_plain(str(ip.get("title") or "等待选择"))[:140]
     skip_re = re.compile(
         r"^(?:[─━═\-]{4,}|>\s*$|›\s*$|›\s*Ask Codex|esc to cancel|\?\s*for shortcuts|←\s*for agents|└\s*Tip:|Tip:|⏵|bypass permissions)",
         re.IGNORECASE,
@@ -751,9 +889,9 @@ class RemoteAgent:
                     "title": p["title"], "cwd": p["cwd"], "status_since": now, "tracked": False,
                 })
                 continue
-            rc, raw, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", pid, "-S", "-40"])
+            rc, raw, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", pid, "-S", "-45"])
             clean = ANSI_RE.sub("", raw or "") if rc == 0 else ""
-            tail = "\n".join([ln for ln in clean.splitlines() if ln.strip()][-12:])
+            tail = "\n".join([ln for ln in clean.splitlines() if ln.strip()][-28:])
             h = hashlib.sha1(tail.encode("utf-8", errors="replace")).hexdigest()[:16]
             with self.lock:
                 prev = self.state.get(pid)
@@ -762,7 +900,9 @@ class RemoteAgent:
                 old_status = prev["status"] if prev else "idle"
                 status_since = prev["status_since"] if prev else now
 
-            if any(pt.search(tail) for pt in WAITING_PATTERNS):
+            if any(pt.search(tail) for pt in INFO_OVERLAY_PATTERNS):
+                st = "idle"
+            elif any(pt.search(tail) for pt in WAITING_PATTERNS):
                 st = "waiting_input"
             elif BRAILLE_RE.search(p["title"] or "") or BRAILLE_RE.search(tail[-200:]):
                 st = "running"
@@ -946,7 +1086,7 @@ class RemoteAgent:
                 "enter": "Enter", "tab": "Tab", "btab": "BTab", "shift-tab": "BTab",
                 "esc": "Escape", "escape": "Escape", "space": "Space", "bspace": "BSpace",
                 "c-c": "C-c", "c-d": "C-d", "c-l": "C-l", "c-o": "C-o", "c-b": "C-b",
-                "y": "y", "n": "n", "a": "a", "p": "p", "1": "1", "2": "2", "3": "3", "4": "4", "q": "q",
+                "y": "y", "n": "n", "a": "a", "p": "p", "1": "1", "2": "2", "3": "3", "4": "4", "5": "5", "6": "6", "7": "7", "8": "8", "9": "9", "q": "q",
             }
             if k == "esc2":
                 rc1, _, err1 = run_cmd(["tmux", "send-keys", "-t", target, "Escape"])

@@ -786,6 +786,44 @@ APP_HTML = r"""<!DOCTYPE html>
   .m-sym { font-style: normal; padding: 0 2px; }
   .math-inline sub, .math-inline sup, .math-block sub, .math-block sup { font-size: 0.7em; line-height: 0; }
 
+  .ip-card {
+    display: none; flex: 0 0 auto; background: var(--panel);
+    border-top: 1px solid var(--border-strong); padding: 10px 18px 11px;
+    max-height: 38vh; overflow-y: auto; z-index: 11;
+  }
+  .ip-card.open { display: block; }
+  .ip-inner { max-width: 780px; margin: 0 auto; }
+  .ip-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 6px;
+  }
+  .ip-title {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
+    font-weight: 600; color: var(--wait);
+  }
+  .ip-q { font-size: 13px; color: var(--heading); font-weight: 500; margin-bottom: 8px; line-height: 1.45; }
+  .ip-opts { display: flex; flex-direction: column; gap: 5px; }
+  .ip-opt {
+    display: flex; align-items: flex-start; gap: 8px; width: 100%; text-align: left;
+    padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel2); color: var(--text-soft); font-size: 12.5px; line-height: 1.45;
+    cursor: pointer; transition: background .12s, border-color .12s, color .12s;
+  }
+  .ip-opt:hover { background: var(--card-hover); border-color: var(--border-strong); color: var(--heading); }
+  .ip-opt.focused { border-color: var(--accent); background: var(--accent-soft); color: var(--heading); }
+  .ip-opt.checked { border-color: rgba(74, 222, 128, 0.45); color: var(--heading); }
+  .ip-opt-mark {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+    flex-shrink: 0; color: var(--muted); min-width: 28px; padding-top: 1px;
+  }
+  .ip-opt.checked .ip-opt-mark { color: var(--done); font-weight: 700; }
+  .ip-opt.focused .ip-opt-mark { color: var(--accent); }
+  .ip-opt-text { flex: 1; min-width: 0; word-break: break-word; }
+  .ip-actions {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 8px; flex-wrap: wrap;
+  }
+  .ip-hint { font-size: 11px; color: var(--muted); }
   .keypad-bar {
     display: none; gap: 4px; flex-wrap: wrap; align-items: center;
     padding: 7px 18px; background: var(--panel2); border-top: 1px solid var(--border); flex-shrink: 0;
@@ -1055,6 +1093,8 @@ APP_HTML = r"""<!DOCTYPE html>
     .math-block { font-size: 14.5px; padding: 8px 8px; justify-content: flex-start; }
     .jump-bottom { right: 14px; bottom: 12px; height: 30px; padding: 0 12px; font-size: 11.5px; }
 
+    .ip-card { padding: 9px 12px 10px; max-height: 40dvh; }
+    .ip-opt { padding: 8px 10px; font-size: 12.5px; }
     .keypad-bar {
       padding: 6px 8px; flex: 0 0 auto; flex-wrap: nowrap;
       overflow-x: auto; -webkit-overflow-scrolling: touch;
@@ -1272,6 +1312,9 @@ APP_HTML = r"""<!DOCTYPE html>
         <button class="jump-bottom" id="jumpBottomBtn" onclick="jumpToBottom()">↓ 回到最新</button>
       </div>
 
+      <!-- Interactive option picker card (Ask · Question / numbered menus / trust prompts) -->
+      <div class="ip-card" id="interactivePromptCard"></div>
+
       <!-- Collapsible interactive keypad -->
       <div class="keypad-bar" id="keypadBar">
         <span id="toolShortcuts" class="row" style="gap:4px;flex-wrap:wrap"></span>
@@ -1283,6 +1326,7 @@ APP_HTML = r"""<!DOCTYPE html>
         <button class="kbtn" onclick="sendKey('pgup')">PgUp</button>
         <button class="kbtn" onclick="sendKey('pgdn')">PgDn</button>
         <button class="kbtn" onclick="sendKey('end')">End</button>
+        <button class="kbtn" onclick="sendKey('space')">Space</button>
         <button class="kbtn" onclick="sendKey('enter')">Enter</button>
         <button class="kbtn" onclick="sendKey('tab')">Tab</button>
         <button class="kbtn" onclick="sendKey('esc')">Esc</button>
@@ -1290,6 +1334,7 @@ APP_HTML = r"""<!DOCTYPE html>
         <button class="kbtn" onclick="sendKey('2')">2</button>
         <button class="kbtn" onclick="sendKey('3')">3</button>
         <button class="kbtn" onclick="sendKey('4')">4</button>
+        <button class="kbtn" onclick="sendKey('5')">5</button>
       </div>
 
       <!-- Sleek compact composer -->
@@ -2320,6 +2365,7 @@ function selectPane(key) {
     lastTranscriptKey = ''; lastTranscriptSig = ''; lastEventsSig = ''; activeDiffFile = '';
     histIdx = -1; histDraft = ''; histItems = [];
     lastTranscriptPrompts = []; activePromptIdx = -1; pendingJumpIdx = null; lastPromptsSig = '';
+    currentInteractivePrompt = null; lastInteractiveSig = ''; renderInteractivePrompt(null);
     const mb = document.getElementById('modelPickBtn'); if (mb) mb.textContent = '模型';
     // Smart unified default view: reading-first Markdown chat for Codex, Claude, AND agy on ALL nodes!
     // Auto-open terminal when waiting for approval / trust prompt so user can confirm immediately.
@@ -2414,6 +2460,7 @@ async function fetchTail(isPoll) {
     if (data.ok) {
       lastPlainTail = data.text || ''; lastPaneCols = data.pane_width || 0;
       currentAltScreen = !!data.alternate_on; currentScrolledHint = !!data.scrolled_hint;
+      renderInteractivePrompt(parseInteractivePromptClient(lastPlainTail));
       const nextHtml = data.html ? enhanceTerminalHtml(data.html) : esc(data.text || '(暂无输出)');
       const changed = (key !== lastRenderedTailKey) || (nextHtml !== lastRenderedTailHtml);
       if (changed) { pre.innerHTML = nextHtml; lastRenderedTailKey = key; lastRenderedTailHtml = nextHtml; }
@@ -2512,6 +2559,13 @@ async function fetchTranscript(manual) {
   }
   const act = data.live_activity || null;
   const ls = data.live_status || null;
+  if (ls && ls.interactive_prompt) {
+    renderInteractivePrompt(ls.interactive_prompt);
+  } else if (p.node_id !== 'local') {
+    probeInteractivePromptFromTail(p);
+  } else {
+    renderInteractivePrompt(null);
+  }
   const optActive = !!(optimisticMsg && optimisticMsg.key === key);
   const showAct = !!((act && act.active) || p.status === 'running' || (ls && ls.status_line) || optActive);
   const qItems = panePendingQueue(p);
@@ -3245,6 +3299,185 @@ try { promptHistMap = JSON.parse(localStorage.getItem('aip_prompt_hist') || '{}'
 let lastTranscriptUserMsgs = [], histIdx = -1, histDraft = '', histItems = [];
 let lastTranscriptPrompts = [], activePromptIdx = -1, pendingJumpIdx = null, lastPromptsSig = '';
 let promptsPanelOpen = (function(){ try { return localStorage.getItem('ai_panel_prompts_open') !== '0'; } catch (_) { return true; } })();
+let currentInteractivePrompt = null, lastInteractiveSig = '', ipBusy = false, ipProbeTs = 0;
+
+function dedupeRepeatedTextClient(parts) {
+  const cleaned = parts.map(p => String(p||'').replace(/\s+/g,' ').trim()).filter(Boolean);
+  if (!cleaned.length) return '';
+  const n = cleaned.length;
+  if (n >= 2 && n % 2 === 0 && cleaned.slice(0, n/2).join('\n') === cleaned.slice(n/2).join('\n')) {
+    return cleaned.slice(0, n/2).join(' ');
+  }
+  const joined = cleaned.join(' ');
+  const words = joined.split(' ');
+  if (words.length >= 4 && words.length % 2 === 0) {
+    const h = words.length / 2;
+    if (words.slice(0, h).join(' ') === words.slice(h).join(' ')) return words.slice(0, h).join(' ');
+  }
+  return joined;
+}
+function parseInteractivePromptClient(rawText) {
+  if (!rawText) return null;
+  const lines = String(rawText).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').split(/\r?\n/);
+  const nonEmpty = lines.map(l => l.replace(/\s+$/,'')).filter(l => l.trim());
+  if (!nonEmpty.length) return null;
+  const tailStr = nonEmpty.slice(-36).join('\n');
+  if (/>\s*_?\s*Session status\b|←\/→\s*tabs\b.*esc\s+close|Context window:\s*\[|Weekly limit:\s*\[/i.test(tailStr)) return null;
+  const win = lines.slice(-45);
+  let block = win;
+  for (let i = win.length - 1; i >= 0; i--) {
+    const st = win[i].trim();
+    if (st.length >= 20 && /^[─━═\-]+$/.test(st)) { block = win.slice(i + 1); break; }
+  }
+  const blockText = block.join('\n');
+  const hasHint = /↑\s*\/\s*↓\s+to\s+(?:navigate|select|choose|move)|enter to (?:confirm|submit|select)|esc to cancel|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+/i.test(blockText);
+  if (!hasHint && !/do you trust the contents of this project|do you want to (?:proceed|continue|run|allow)/i.test(blockText)) return null;
+  let title = '', question = '', hint = '', hasSubmit = false, multi = false, cursorIdx = -1;
+  const options = [];
+  const optRe = /^\s*([❯>›])?\s*(\d+)\.\s*(\[[\s✔✓xX]\])?\s*(.+)$/;
+  const submitRe = /^\s*([❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$/i;
+  const trustRe = /^\s*([❯>›])?\s*((?:Yes,.*|No,.*))$/i;
+  const hintRe = /↑\s*\/\s*↓|enter to (?:confirm|submit|select)|esc to cancel|space to (?:select|toggle)|enter confirm/i;
+  const titleRe = /^\s*(Ask\s*[·•]\s*Question\s+\d+.*?)\s*$/i;
+  let curParts = [];
+  const flush = () => {
+    if (options.length && curParts.length) options[options.length - 1].label = dedupeRepeatedTextClient(curParts).slice(0, 240);
+    curParts = [];
+  };
+  for (const ln of block) {
+    const st = ln.trim();
+    if (!st) continue;
+    if (hintRe.test(st)) { flush(); hint = st.slice(0, 160); continue; }
+    const mt = st.match(titleRe);
+    if (mt && !options.length) { title = mt[1].trim(); continue; }
+    const ms = ln.match(submitRe);
+    if (ms && options.length) { flush(); hasSubmit = true; if (ms[1]) cursorIdx = options.length; continue; }
+    const mo = ln.match(optRe);
+    if (mo) {
+      flush();
+      const chk = mo[3] || '';
+      const isChecked = !!(chk && /[✔✓xX]/.test(chk));
+      if (chk) multi = true;
+      const isCur = !!mo[1];
+      if (isCur) cursorIdx = options.length;
+      options.push({ num: Number(mo[2]), label: '', checked: isChecked, selected: isCur });
+      curParts = [mo[4].trim()];
+      continue;
+    }
+    if (options.length && !hasSubmit && /^\s{3,}|\t/.test(ln)) { curParts.push(st); continue; }
+    if (!options.length && !question) question = st.slice(0, 200);
+    else if (!options.length && question && st !== title) question = (question + ' ' + st).slice(0, 240);
+  }
+  flush();
+  if (!options.length) {
+    for (const ln of block) {
+      const m = ln.match(trustRe);
+      if (m) {
+        const isCur = !!m[1];
+        if (isCur) cursorIdx = options.length;
+        options.push({ num: options.length + 1, label: m[2].trim().slice(0, 180), checked: false, selected: isCur });
+      }
+    }
+  }
+  if (!options.length) return null;
+  if (!multi && /多选|multiple/i.test(question)) multi = true;
+  return { kind: (title || hasSubmit || multi) ? 'ask_question' : 'choice', title: title || '等待选择', question, multi, has_submit: hasSubmit, cursor_idx: cursorIdx, options, hint };
+}
+async function probeInteractivePromptFromTail(p) {
+  if (!p || Date.now() - ipProbeTs < 4000) return;
+  ipProbeTs = Date.now();
+  const key = p.remote_key;
+  const data = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=50`);
+  if (!data || !data.ok || selectedKey !== key) return;
+  lastPlainTail = data.text || '';
+  renderInteractivePrompt(parseInteractivePromptClient(lastPlainTail));
+}
+function renderInteractivePrompt(ip) {
+  const card = document.getElementById('interactivePromptCard');
+  if (!card) return;
+  currentInteractivePrompt = ip || null;
+  if (!ip || !ip.options || !ip.options.length) {
+    if (lastInteractiveSig !== '') { card.classList.remove('open'); card.innerHTML = ''; lastInteractiveSig = ''; }
+    return;
+  }
+  const sig = JSON.stringify([ip.title, ip.question, ip.cursor_idx, ip.has_submit, ip.options.map(o => [o.num, o.checked, o.selected, o.label.slice(0, 60)])]);
+  if (sig === lastInteractiveSig) { card.classList.add('open'); return; }
+  lastInteractiveSig = sig;
+  const optsHtml = ip.options.map((o, i) => {
+    const isFocused = ip.cursor_idx === i || o.selected;
+    const mark = ip.multi ? (o.checked ? '[✓]' : '[ ]') : `${o.num}.`;
+    return `<button type="button" class="ip-opt${o.checked?' checked':''}${isFocused?' focused':''}" onclick="chooseInteractiveOption(${i})" title="点击选中/切换第 ${o.num} 项"><span class="ip-opt-mark">${isFocused?'❯ ':'  '}${esc(mark)}</span><span class="ip-opt-text">${esc(o.label)}</span></button>`;
+  }).join('');
+  const subBtn = ip.has_submit
+    ? `<button type="button" class="btn btn-sm btn-primary" onclick="submitInteractivePrompt()">${ip.cursor_idx === ip.options.length ? '❯ ' : ''}提交 Submit</button>`
+    : '';
+  card.innerHTML = `<div class="ip-inner">
+    <div class="ip-head">
+      <span class="ip-title"><span class="dot waiting_input"></span>${esc(ip.title || '等待选择')}${ip.multi?' · 可多选':''}</span>
+      <div class="row" style="gap:4px">
+        <button type="button" class="kbtn" onclick="sendInteractiveKey('up')" title="上移">↑</button>
+        <button type="button" class="kbtn" onclick="sendInteractiveKey('down')" title="下移">↓</button>
+        <button type="button" class="kbtn" onclick="sendInteractiveKey('space')" title="空格切换">Space</button>
+        <button type="button" class="kbtn" onclick="sendInteractiveKey('enter')" title="回车确认">Enter</button>
+        <button type="button" class="kbtn" onclick="sendInteractiveKey('esc')" title="取消">Esc</button>
+      </div>
+    </div>
+    ${ip.question ? `<div class="ip-q">${esc(ip.question)}</div>` : ''}
+    <div class="ip-opts">${optsHtml}</div>
+    <div class="ip-actions">
+      <span class="ip-hint">${esc(ip.hint || '点击选项即可远程操控终端菜单')}</span>
+      <div class="row" style="gap:6px">${subBtn}<button type="button" class="btn btn-sm" onclick="sendInteractiveKey('esc')">取消</button></div>
+    </div>
+  </div>`;
+  card.classList.add('open');
+}
+async function sendKeySeq(keys) {
+  const p = currentPane(); if (!p || ipBusy) return;
+  ipBusy = true;
+  try {
+    for (let i = 0; i < keys.length; i++) {
+      await apiCmd('send_key', { target: p.pane_id, key: keys[i] }, null, true);
+      if (i + 1 < keys.length) await new Promise(r => setTimeout(r, 70));
+    }
+    ipProbeTs = 0;
+    fastPollUntil = Date.now() + 6000;
+    setTimeout(() => { fetchTail(false); if (activeTab === 'transcript') fetchTranscript(true); fetchPanes(); }, 260);
+    setTimeout(() => { ipProbeTs = 0; if (activeTab === 'transcript') fetchTranscript(true); }, 800);
+  } finally {
+    ipBusy = false;
+  }
+}
+async function sendInteractiveKey(k) { await sendKeySeq([k]); }
+async function chooseInteractiveOption(idx) {
+  const ip = currentInteractivePrompt;
+  if (!ip || !ip.options || idx < 0 || idx >= ip.options.length) return;
+  if (ip.cursor_idx >= 0) {
+    const delta = idx - ip.cursor_idx;
+    const keys = [];
+    const dir = delta > 0 ? 'down' : 'up';
+    for (let i = 0; i < Math.abs(delta); i++) keys.push(dir);
+    keys.push('enter');
+    await sendKeySeq(keys);
+  } else {
+    const num = String(ip.options[idx].num);
+    if (/^[1-9]$/.test(num)) await sendKeySeq([num]);
+    else toast('未能识别当前光标位置，请用卡片右上角 ↑/↓/Enter 操作', true);
+  }
+}
+async function submitInteractivePrompt() {
+  const ip = currentInteractivePrompt;
+  if (!ip || !ip.options) return;
+  if (ip.cursor_idx >= 0 && ip.has_submit) {
+    const delta = ip.options.length - ip.cursor_idx;
+    const keys = [];
+    const dir = delta > 0 ? 'down' : 'up';
+    for (let i = 0; i < Math.abs(delta); i++) keys.push(dir);
+    keys.push('enter');
+    await sendKeySeq(keys);
+  } else {
+    await sendKeySeq(['enter']);
+  }
+}
 function pushPromptHistory(key, text) {
   const t = String(text || '').trim();
   if (!key || !t) return;

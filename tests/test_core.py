@@ -47,6 +47,44 @@ class TestSanitizer(unittest.TestCase):
 
 
 class TestDetector(unittest.TestCase):
+    def test_ask_question_prompt_detection_and_parser(self):
+        # Verify Ask · Question multi-select interactive prompt detection & parsing.
+        ask_screen = "\n".join([
+            "Here is the analysis summary.",
+            "─" * 60,
+            "  Ask · Question 1",
+            "",
+            "  Which direction should we verify first? (multi-select)",
+            "    1. [ ] (Recommended) Rerun evaluation with per-row predictions",
+            "           (Recommended) Rerun evaluation with per-row predictions",
+            "    2. [ ] Train single-head ablation model",
+            "           Train single-head ablation model",
+            "    3. [ ] Change decoder architecture",
+            "    4. [ ] Do nothing for now",
+            "    5. [✔] Draft a detailed verification plan first",
+            "  ❯    Submit",
+            "",
+            "  ↑/↓ to navigate · enter to confirm · esc to cancel",
+        ])
+        st_ask, _, _ = detector.infer_status(
+            tool="claude", title="✳ Claude Code", raw_output=ask_screen,
+            now=200.0, idle_done_sec=8.0,
+            prev_record={"status": "done", "last_output_hash": "old", "last_change_at": 100.0},
+        )
+        self.assertEqual(st_ask, "waiting_input")
+        parsed = detector.parse_interactive_prompt(ask_screen)
+        self.assertIsNotNone(parsed)
+        self.assertTrue(parsed["multi"])
+        self.assertTrue(parsed["has_submit"])
+        self.assertEqual(parsed["cursor_idx"], 5)
+        self.assertEqual(len(parsed["options"]), 5)
+        self.assertTrue(parsed["options"][4]["checked"])
+        self.assertEqual(parsed["options"][0]["label"], "(Recommended) Rerun evaluation with per-row predictions")
+
+        # Informational status overlays stay idle and do NOT parse as choice cards.
+        status_overlay = ">_ Session status\nContext window: [====    ] 40%\n←/→ tabs · esc close"
+        self.assertIsNone(detector.parse_interactive_prompt(status_overlay))
+
     def test_detect_wrapped_claude_and_codex_and_agy_and_agent(self):
         self.assertEqual(
             detector.detect_tool("sh", "", [(1, "claude-wrapper", "/bin/sh /opt/claude-code/bin/claude")]),

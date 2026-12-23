@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111113">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<title>MuxDesk · 登录</title>
+<style>
+  :root {
+    --bg: #111113;
+    --panel: #18181b;
+    --border: rgba(255, 255, 255, 0.085);
+    --text: #ececef;
+    --muted: #8b8b93;
+    --accent: #e4e4e7;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: radial-gradient(circle at 50% 0%, #1c1c21 0%, var(--bg) 55%);
+    color: var(--text); min-height: 100vh; display: flex;
+    align-items: center; justify-content: center; padding: 20px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .card {
+    width: 100%; max-width: 372px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 16px; padding: 34px 28px 28px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .48);
+  }
+  .brand { display: flex; align-items: center; gap: 11px; margin-bottom: 8px; }
+  .logo {
+    width: 32px; height: 32px; border-radius: 9px;
+    background: #f4f4f5; color: #111113;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 13px; letter-spacing: -.4px;
+  }
+  h1 { font-size: 19px; font-weight: 600; letter-spacing: -.3px; }
+  .sub { font-size: 13px; color: var(--muted); margin-bottom: 24px; line-height: 1.5; }
+  label { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-bottom: 6px; }
+  input {
+    width: 100%; background: #111113; border: 1px solid var(--border); color: var(--text);
+    border-radius: 9px; padding: 10px 12px; font-size: 14px; margin-bottom: 14px; outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  input:focus { border-color: rgba(255, 255, 255, .28); box-shadow: 0 0 0 3px rgba(255, 255, 255, .06); }
+  button {
+    width: 100%; background: #f4f4f5; color: #111113; font-weight: 600; font-size: 13.5px;
+    border: none; border-radius: 9px; padding: 11px; cursor: pointer; margin-top: 4px;
+    transition: opacity .15s, transform .1s;
+  }
+  button:hover { opacity: .92; }
+  button:active { transform: translateY(1px); }
+  button:disabled { opacity: .55; cursor: wait; }
+  .err { margin-top: 12px; font-size: 12.5px; color: var(--danger); min-height: 18px; text-align: center; }
+</style>
+</head>
+<body>
+  <form class="card" id="loginForm">
+    <div class="brand">
+      <div class="logo">AI</div>
+      <h1>ai-panel</h1>
+    </div>
+    <p class="sub">多机 tmux AI 会话统一控制台</p>
+    <label for="username">账号</label>
+    <input id="username" name="username" autocomplete="username" autofocus required placeholder="username">
+    <label for="password">密码</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="输入访问密码">
+    <button type="submit" id="submitBtn">登 录</button>
+    <div class="err" id="errBox"></div>
+  </form>
+<script>
+document.getElementById('loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById('submitBtn');
+  const err = document.getElementById('errBox');
+  btn.disabled = true; err.textContent = '';
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ username: document.getElementById('username').value.trim(), password: document.getElementById('password').value })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) { err.textContent = data.error || '登录失败'; btn.disabled = false; return; }
+    window.location.href = '/';
+  } catch (ex) { err.textContent = '网络请求失败'; btn.disabled = false; }
+});
+</script>
+</body>
+</html>

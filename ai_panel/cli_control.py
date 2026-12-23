@@ -7,9 +7,44 @@ import glob
 import json
 import os
 import re
+import subprocess
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import transcript
+
+_AGY_MODELS_CACHE: Dict[str, Any] = {"ts": 0.0, "models": []}
+
+
+def _list_agy_official_models(ttl_sec: float = 300.0) -> List[Dict[str, str]]:
+    """Run `agy models` with short in-memory caching (read-only, zero secrets)."""
+    now = time.time()
+    if _AGY_MODELS_CACHE["models"] and (now - float(_AGY_MODELS_CACHE["ts"])) < ttl_sec:
+        return list(_AGY_MODELS_CACHE["models"])
+    parsed: List[Dict[str, str]] = []
+    try:
+        proc = subprocess.run(
+            ["agy", "models"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=10.0,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for ln in proc.stdout.splitlines():
+                st = ln.strip()
+                if not st or st.lower().startswith("fetching ") or "\t" not in st:
+                    continue
+                mid, label = st.split("\t", 1)
+                mid, label = mid.strip(), label.strip()
+                if mid and re.match(r"^[A-Za-z0-9_.\-]+$", mid):
+                    parsed.append({"id": mid, "label": label or mid})
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if parsed:
+        _AGY_MODELS_CACHE["ts"] = now
+        _AGY_MODELS_CACHE["models"] = parsed
+    return list(_AGY_MODELS_CACHE["models"])
 
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9_.\-/: ]{1,80}$")
 _ALLOWED_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
@@ -58,10 +93,139 @@ def _safe_load_json(path: str) -> Any:
         return None
 
 
+def _build_codex_quotas(rate_limits: Any) -> List[Dict[str, Any]]:
+    if not isinstance(rate_limits, dict):
+        return []
+    out: List[Dict[str, Any]] = []
+    plan = str(rate_limits.get("plan_type") or "").strip()
+    for slot in ("primary", "secondary"):
+        b = rate_limits.get(slot)
+        if not isinstance(b, dict) or b.get("used_percent") is None:
+            continue
+        try:
+            used_pct = round(float(b["used_percent"]), 1)
+        except (TypeError, ValueError):
+            continue
+        win_min = int(b.get("window_minutes") or 0)
+        if win_min >= 9000:
+            label = "周额度"
+        elif win_min == 300:
+            label = "5h 额度"
+        elif win_min >= 1440:
+            label = "{}d 额度".format(max(1, win_min // 1440))
+        elif win_min > 0:
+            label = "{}m 额度".format(win_min)
+        else:
+            label = "额度" if slot == "primary" else "备用额度"
+        resets_at = int(b.get("resets_at") or 0)
+        out.append({
+            "label": label,
+            "used_pct": max(0.0, min(100.0, used_pct)),
+            "remain_pct": max(0.0, round(100.0 - used_pct, 1)),
+            "window_minutes": win_min,
+            "resets_at": resets_at,
+            "plan_type": plan,
+            "detail": "",
+        })
+    return out
+
+
+def _find_latest_codex_rate_limits() -> Any:
+    home = os.path.expanduser("~")
+    fps = sorted(
+        glob.glob(os.path.join(home, ".codex", "sessions", "*", "*", "*", "*.jsonl")),
+        key=os.path.getmtime,
+        reverse=True,
+    )[:6]
+    for fp in fps:
+        for ln in reversed(transcript._read_jsonl_tail_lines(fp, max_bytes=512 * 1024)):
+            if '"rate_limits"' not in ln:
+                continue
+            try:
+                o = json.loads(ln)
+            except ValueError:
+                continue
+            rl = (o.get("payload") or {}).get("rate_limits") if isinstance(o.get("payload"), dict) else None
+            if isinstance(rl, dict) and (isinstance(rl.get("primary"), dict) or isinstance(rl.get("secondary"), dict)):
+                return rl
+    return None
+
+
+def parse_live_pane_quota(raw_output: str) -> Dict[str, Any]:
+    """Extract quota & live context bars from CLI footer lines (never extracts usernames/secrets)."""
+    out: Dict[str, Any] = {"quotas": [], "context_used_pct": 0.0, "context_detail": ""}
+    if not raw_output:
+        return out
+    from .sanitizer import strip_ansi
+    text = strip_ansi(raw_output)
+    # Pattern 1: "额度：¥2464.3/4000 ... 61.6%" or "Quota: $12.3/100 12.3%"
+    m_q = re.search(
+        r"(?:额度|quota|budget)\s*[:：]\s*([¥$€]?\s*[\d.,]+)\s*/\s*([¥$€]?\s*[\d.,]+)(?:[^|\n]{0,40}?(\d+(?:\.\d+)?)\s*%)?",
+        text,
+        re.IGNORECASE,
+    )
+    if m_q:
+        used_s, total_s, pct_s = m_q.group(1).replace(" ", ""), m_q.group(2).replace(" ", ""), m_q.group(3)
+        pct = 0.0
+        if pct_s:
+            try:
+                pct = float(pct_s)
+            except ValueError:
+                pct = 0.0
+        else:
+            try:
+                u = float(re.sub(r"[^0-9.]", "", used_s))
+                tot = float(re.sub(r"[^0-9.]", "", total_s))
+                if tot > 0:
+                    pct = round(100.0 * u / tot, 1)
+            except ValueError:
+                pass
+        out["quotas"].append({
+            "label": "当前额度",
+            "used_pct": max(0.0, min(100.0, round(pct, 1))),
+            "remain_pct": max(0.0, round(100.0 - pct, 1)),
+            "window_minutes": 0,
+            "resets_at": 0,
+            "plan_type": "",
+            "detail": "{} / {}".format(used_s, total_s),
+        })
+    # Pattern 2: "Weekly limit: [...] 42%" / "周额度 ... 42%"
+    for m_w in re.finditer(r"(weekly\s+limit|周额度|5h\s+limit|5\s*小时额度)[^|\n]{0,40}?(\d+(?:\.\d+)?)\s*%", text, re.IGNORECASE):
+        raw_lbl = m_w.group(1).lower()
+        lbl = "周额度" if ("week" in raw_lbl or "周" in raw_lbl) else "5h 额度"
+        try:
+            pct = float(m_w.group(2))
+        except ValueError:
+            continue
+        if not any(q["label"] == lbl for q in out["quotas"]):
+            out["quotas"].append({
+                "label": lbl,
+                "used_pct": max(0.0, min(100.0, round(pct, 1))),
+                "remain_pct": max(0.0, round(100.0 - pct, 1)),
+                "window_minutes": 10080 if lbl == "周额度" else 300,
+                "resets_at": 0,
+                "plan_type": "",
+                "detail": "",
+            })
+    # Context bar: "上下文：286.9k/200k↓ 100.0%"
+    m_c = re.search(
+        r"(?:上下文|context)\s*[:：]\s*([\d.]+[kKmM]?)\s*/\s*([\d.]+[kKmM]?)[^|\n]{0,16}?(\d+(?:\.\d+)?)\s*%",
+        text,
+        re.IGNORECASE,
+    )
+    if m_c:
+        try:
+            out["context_used_pct"] = min(100.0, round(float(m_c.group(3)), 1))
+            out["context_detail"] = "{} / {}".format(m_c.group(1), m_c.group(2))
+        except ValueError:
+            pass
+    return out
+
+
 def _read_codex_rollout_stats(cwd: str) -> Dict[str, Any]:
     fp = transcript._find_codex_rollout(cwd)
     if not fp:
-        return {}
+        return {"quotas": _build_codex_quotas(_find_latest_codex_rate_limits())}
     model = ""
     effort = ""
     last_tokens: Dict[str, int] = {}
@@ -69,6 +233,7 @@ def _read_codex_rollout_stats(cwd: str) -> Dict[str, Any]:
     ctx_window = 0
     ctx_used = 0
     last_ts = ""
+    rate_limits: Any = None
     for ln in transcript._read_jsonl_tail_lines(fp, max_bytes=2 * 1024 * 1024):
         if not ln.strip():
             continue
@@ -86,6 +251,8 @@ def _read_codex_rollout_stats(cwd: str) -> Dict[str, Any]:
         elif ot == "event_msg" and p.get("type") == "token_count":
             if o.get("timestamp"):
                 last_ts = str(o["timestamp"])
+            if isinstance(p.get("rate_limits"), dict):
+                rate_limits = p["rate_limits"]
             info = p.get("info") if isinstance(p.get("info"), dict) else {}
             if info.get("model_context_window"):
                 try:
@@ -111,6 +278,8 @@ def _read_codex_rollout_stats(cwd: str) -> Dict[str, Any]:
                     "reasoning": int(tu.get("reasoning_output_tokens") or 0),
                     "total": int(tu.get("total_tokens") or 0),
                 }
+    if not rate_limits:
+        rate_limits = _find_latest_codex_rate_limits()
     pct = round(100.0 * ctx_used / ctx_window, 1) if (ctx_window > 0 and ctx_used > 0) else 0.0
     return {
         "source_file": os.path.basename(fp),
@@ -122,7 +291,27 @@ def _read_codex_rollout_stats(cwd: str) -> Dict[str, Any]:
         "context_used": ctx_used,
         "context_used_pct": min(100.0, pct),
         "last_update_at": last_ts,
+        "quotas": _build_codex_quotas(rate_limits),
     }
+
+
+def _is_real_model_name(m: Any) -> bool:
+    s = str(m or "").strip()
+    return bool(s and not s.startswith("<") and s.lower() not in ("unknown", "none", "null"))
+
+
+def parse_live_pane_model(raw_output: str) -> str:
+    """Extract live model name from CLI footer line (e.g. '模型：Opus 5.5 (5.0x)')."""
+    if not raw_output:
+        return ""
+    from .sanitizer import strip_ansi
+    text = strip_ansi(raw_output)
+    m = re.search(r"(?:模型|model)\s*[:：]\s*([^|\n(（]{1,64})", text, re.IGNORECASE)
+    if m:
+        cand = m.group(1).strip()
+        if _is_real_model_name(cand):
+            return cand
+    return ""
 
 
 def _read_claude_stats(cwd: str) -> Dict[str, Any]:
@@ -143,8 +332,8 @@ def _read_claude_stats(cwd: str) -> Dict[str, Any]:
         if o.get("type") != "assistant":
             continue
         msg = o.get("message") if isinstance(o.get("message"), dict) else {}
-        if msg.get("model"):
-            model = str(msg["model"])
+        if _is_real_model_name(msg.get("model")):
+            model = str(msg["model"]).strip()
         if o.get("timestamp"):
             last_ts = str(o["timestamp"])
         usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
@@ -167,6 +356,77 @@ def _read_claude_stats(cwd: str) -> Dict[str, Any]:
         "context_used_pct": 0.0,
         "last_update_at": last_ts,
     }
+
+
+_AGY_WEEKLY_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def _read_agy_weekly_tokens(ttl_sec: float = 60.0) -> Optional[Dict[str, Any]]:
+    """Aggregate rolling 7-day local Token usage across agy transcripts (zero secrets/OAuth)."""
+    now = time.time()
+    if _AGY_WEEKLY_CACHE["data"] is not None and (now - float(_AGY_WEEKLY_CACHE["ts"])) < ttl_sec:
+        return _AGY_WEEKLY_CACHE["data"]
+    import calendar
+    cutoff = now - 7 * 86400
+    brain_root = os.path.expanduser("~/.gemini/antigravity-cli/brain")
+    if not os.path.isdir(brain_root):
+        return None
+    tot_in = tot_out = tot_cache = turns = sessions = 0
+    by_model: Dict[str, int] = {}
+    fps = glob.glob(os.path.join(brain_root, "*", ".system_generated", "logs", "transcript.jsonl"))
+    for fp in fps:
+        try:
+            if os.path.getmtime(fp) < cutoff:
+                continue
+        except OSError:
+            continue
+        sess_hit = False
+        for ln in transcript._read_jsonl_tail_lines(fp, max_bytes=4 * 1024 * 1024):
+            if '"PLANNER_RESPONSE"' not in ln:
+                continue
+            try:
+                o = json.loads(ln)
+            except ValueError:
+                continue
+            raw_ts = str(o.get("created_at") or "").strip()
+            if raw_ts:
+                mts = re.match(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})", raw_ts)
+                if mts:
+                    ts = float(calendar.timegm(tuple(int(x) for x in mts.groups()) + (0, 0, 0)))
+                    if ts < cutoff:
+                        continue
+            ui = int(o.get("input_tokens") or 0)
+            uo = int(o.get("output_tokens") or 0)
+            uc = int(o.get("cache_read_tokens") or 0)
+            if not (ui or uo or uc):
+                continue
+            sess_hit = True
+            turns += 1
+            tot_in += ui
+            tot_out += uo
+            tot_cache += uc
+            m_name = str(o.get("model") or "unknown").strip()
+            if _is_real_model_name(m_name):
+                by_model[m_name] = by_model.get(m_name, 0) + ui + uo
+        if sess_hit:
+            sessions += 1
+    top_models = [
+        {"model": k, "tokens": v}
+        for k, v in sorted(by_model.items(), key=lambda x: x[1], reverse=True)[:5]
+    ]
+    data: Dict[str, Any] = {
+        "days": 7,
+        "input": tot_in,
+        "output": tot_out,
+        "cache": tot_cache,
+        "total": tot_in + tot_out,
+        "turns": turns,
+        "sessions": sessions,
+        "by_model": top_models,
+    }
+    _AGY_WEEKLY_CACHE["ts"] = now
+    _AGY_WEEKLY_CACHE["data"] = data
+    return data
 
 
 def _read_agy_stats(cwd: str, pane_pid: int = 0) -> Dict[str, Any]:
@@ -210,7 +470,7 @@ def _read_agy_stats(cwd: str, pane_pid: int = 0) -> Dict[str, Any]:
     }
 
 
-def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0) -> Dict[str, Any]:
+def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0, pane_tail: str = "") -> Dict[str, Any]:
     home = os.path.expanduser("~")
     t = (tool or "").strip().lower()
     models: List[Dict[str, Any]] = []
@@ -220,7 +480,7 @@ def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0) -> Dict[str,
 
     def add_model(mid: str, label: str = "", desc: str = "", efforts: Optional[List[str]] = None) -> None:
         m_id = (mid or "").strip()
-        if not m_id or m_id.lower() in seen:
+        if not _is_real_model_name(m_id) or m_id.lower() in seen:
             return
         seen.add(m_id.lower())
         models.append({
@@ -276,33 +536,52 @@ def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0) -> Dict[str,
                         add_model(v.strip(), v.strip(), "环境变量 " + str(k))
         for alias, desc in (("sonnet", "Claude 别名"), ("opus", "Claude 别名"), ("haiku", "Claude 别名")):
             add_model(alias, alias, desc)
+        if not current_model and pane_tail:
+            current_model = parse_live_pane_model(pane_tail)
         if current_model:
             add_model(current_model, current_model, "当前会话模型")
+        # Scan recent project JSONL files for any previously used real models.
+        for fp in sorted(glob.glob(os.path.join(home, ".claude", "projects", "*", "*.jsonl")), key=os.path.getmtime, reverse=True)[:8]:
+            for ln in transcript._read_jsonl_tail_lines(fp, max_bytes=128 * 1024):
+                if '"model"' not in ln:
+                    continue
+                try:
+                    o = json.loads(ln)
+                except ValueError:
+                    continue
+                m_val = (o.get("message") or {}).get("model") if isinstance(o.get("message"), dict) else ""
+                if _is_real_model_name(m_val):
+                    add_model(str(m_val), str(m_val), "近期使用模型")
     elif t == "agy":
         stats = _read_agy_stats(cwd, pane_pid=pane_pid)
         current_model = stats.get("model", "")
+        # Load official full catalog from `agy models` (exposes all low/medium/high/xhigh variants!).
+        official = _list_agy_official_models()
+        for om in official:
+            add_model(om["id"], om["label"], "agy 官方模型")
         if current_model:
             add_model(current_model, current_model, "当前会话模型")
-        brain_root = os.path.join(home, ".gemini", "antigravity-cli", "brain")
-        if os.path.isdir(brain_root):
-            fps = sorted(
-                glob.glob(os.path.join(brain_root, "*", ".system_generated", "logs", "transcript.jsonl")),
-                key=os.path.getmtime,
-                reverse=True,
-            )[:15]
-            for fp in fps:
-                try:
-                    for ln in transcript._read_jsonl_tail_lines(fp, max_bytes=256 * 1024):
-                        if '"model"' not in ln:
-                            continue
-                        try:
-                            o = json.loads(ln)
-                        except ValueError:
-                            continue
-                        if o.get("model"):
-                            add_model(str(o["model"]), str(o["model"]), "近期使用模型")
-                except OSError:
-                    continue
+        if not official:
+            brain_root = os.path.join(home, ".gemini", "antigravity-cli", "brain")
+            if os.path.isdir(brain_root):
+                fps = sorted(
+                    glob.glob(os.path.join(brain_root, "*", ".system_generated", "logs", "transcript.jsonl")),
+                    key=os.path.getmtime,
+                    reverse=True,
+                )[:15]
+                for fp in fps:
+                    try:
+                        for ln in transcript._read_jsonl_tail_lines(fp, max_bytes=256 * 1024):
+                            if '"model"' not in ln:
+                                continue
+                            try:
+                                o = json.loads(ln)
+                            except ValueError:
+                                continue
+                            if o.get("model"):
+                                add_model(str(o["model"]), str(o["model"]), "近期使用模型")
+                    except OSError:
+                        continue
 
     # Compute available reasoning effort levels for the active tool / model.
     available_efforts: List[str] = []
@@ -333,7 +612,9 @@ def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0) -> Dict[str,
             ms = re.search(r"-(low|medium|high|xhigh|max)$", current_model, re.IGNORECASE)
             if ms:
                 current_effort = ms.group(1).lower()
-        available_efforts = found_eff if found_eff else ["low", "medium", "high"]
+        eff_order = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
+        found_eff.sort(key=lambda x: eff_order.get(x, 9))
+        available_efforts = found_eff if found_eff else ["low", "medium", "high", "xhigh"]
         effort_mode = "model_suffix"
 
     return {
@@ -355,6 +636,7 @@ def get_cli_status(
     pane_status: str = "",
     session: str = "",
     status_since: float = 0.0,
+    pane_tail: str = "",
 ) -> Dict[str, Any]:
     t = (tool or "").strip().lower()
     if t == "codex":
@@ -363,8 +645,22 @@ def get_cli_status(
         stats = _read_claude_stats(cwd)
     elif t == "agy":
         stats = _read_agy_stats(cwd, pane_pid=pane_pid)
+        weekly_stats = _read_agy_weekly_tokens()
     else:
         stats = {}
+        weekly_stats = None
+    if t != "agy":
+        weekly_stats = None
+    quotas: List[Dict[str, Any]] = list(stats.get("quotas") or [])
+    ctx_pct = float(stats.get("context_used_pct") or 0.0)
+    ctx_detail = ""
+    live_q = parse_live_pane_quota(pane_tail)
+    for lq in live_q.get("quotas") or []:
+        if not any(q["label"] == lq["label"] for q in quotas):
+            quotas.append(lq)
+    if ctx_pct <= 0 and live_q.get("context_used_pct"):
+        ctx_pct = float(live_q["context_used_pct"])
+        ctx_detail = str(live_q.get("context_detail") or "")
     return {
         "ok": True,
         "tool": t,
@@ -378,7 +674,10 @@ def get_cli_status(
         "total_tokens": stats.get("total_tokens") or {},
         "context_window": int(stats.get("context_window") or 0),
         "context_used": int(stats.get("context_used") or 0),
-        "context_used_pct": float(stats.get("context_used_pct") or 0.0),
+        "context_used_pct": ctx_pct,
+        "context_detail": ctx_detail,
+        "quotas": quotas,
+        "weekly_stats": weekly_stats,
         "source_file": stats.get("source_file", ""),
         "last_update_at": stats.get("last_update_at", ""),
         "quick_commands": list(QUICK_NATIVE_COMMANDS.get(t, QUICK_NATIVE_COMMANDS["agent"])),

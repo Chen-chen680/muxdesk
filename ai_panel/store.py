@@ -91,6 +91,29 @@ CREATE TABLE IF NOT EXISTS nodes (
     last_seen REAL NOT NULL DEFAULT 0,
     counts_json TEXT NOT NULL DEFAULT '{}'
 );
+
+CREATE TABLE IF NOT EXISTS user_prefs (
+    username TEXT PRIMARY KEY,
+    prefs_json TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL DEFAULT '',
+    sig TEXT NOT NULL DEFAULT '',
+    remote_key TEXT NOT NULL DEFAULT '',
+    node_id TEXT NOT NULL DEFAULT '',
+    session TEXT NOT NULL DEFAULT '',
+    tool TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'assistant',
+    snippet INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL DEFAULT '',
+    ts TEXT NOT NULL DEFAULT '',
+    saved_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_bookmarks_user ON bookmarks(username, saved_at DESC);
 """
 
 
@@ -422,3 +445,93 @@ class StateStore:
                     d["counts"] = {}
                 out.append(d)
             return out
+
+    # --- Persistent user UI preferences (synced across desktop & mobile) ---
+    def get_user_prefs(self, username: str) -> Dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT prefs_json FROM user_prefs WHERE username = ?", (username,)
+            ).fetchone()
+            if not row:
+                return {}
+            try:
+                data = json.loads(row["prefs_json"] or "{}")
+                return data if isinstance(data, dict) else {}
+            except ValueError:
+                return {}
+
+    def set_user_prefs(self, username: str, prefs: Dict[str, Any]) -> Dict[str, Any]:
+        merged = self.get_user_prefs(username)
+        for k, v in (prefs or {}).items():
+            if isinstance(k, str) and len(k) <= 40:
+                merged[k] = v
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO user_prefs (username, prefs_json, updated_at) VALUES (?, ?, ?)",
+                (username, json.dumps(merged, ensure_ascii=False), time.time()),
+            )
+            self._conn.commit()
+        return merged
+
+    # --- Persistent reply bookmarks / favorites ---
+    def list_bookmarks(self, username: str, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM bookmarks WHERE username = ? ORDER BY saved_at DESC LIMIT ?",
+                (username, max(1, min(int(limit), 500))),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["snippet"] = bool(d.get("snippet", 0))
+                out.append(d)
+            return out
+
+    def upsert_bookmark(self, username: str, item: Dict[str, Any]) -> Dict[str, Any]:
+        bid = str(item.get("id") or "")[:64]
+        sig = str(item.get("sig") or "")[:300]
+        if not bid:
+            bid = "{}_{}".format(int(time.time() * 1000), abs(hash(sig)) % 100000)
+        rec = {
+            "id": bid,
+            "username": username,
+            "sig": sig,
+            "remote_key": str(item.get("remote_key") or "")[:120],
+            "node_id": str(item.get("node_id") or "")[:80],
+            "session": str(item.get("session") or "")[:80],
+            "tool": str(item.get("tool") or "")[:32],
+            "role": str(item.get("role") or "assistant")[:24],
+            "snippet": 1 if item.get("snippet") else 0,
+            "text": str(item.get("text") or "")[:16000],
+            "ts": str(item.get("ts") or "")[:40],
+            "saved_at": float(item.get("saved_at") or time.time() * 1000.0),
+        }
+        with self._lock:
+            if sig:
+                self._conn.execute("DELETE FROM bookmarks WHERE username = ? AND sig = ? AND id != ?", (username, sig, bid))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO bookmarks "
+                "(id, username, sig, remote_key, node_id, session, tool, role, snippet, text, ts, saved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    rec["id"], rec["username"], rec["sig"], rec["remote_key"],
+                    rec["node_id"], rec["session"], rec["tool"], rec["role"],
+                    rec["snippet"], rec["text"], rec["ts"], rec["saved_at"],
+                ),
+            )
+            self._conn.commit()
+        rec["snippet"] = bool(rec["snippet"])
+        return rec
+
+    def delete_bookmark(self, username: str, bid: str = "", sig: str = "") -> None:
+        with self._lock:
+            if bid:
+                self._conn.execute("DELETE FROM bookmarks WHERE username = ? AND id = ?", (username, bid))
+            elif sig:
+                self._conn.execute("DELETE FROM bookmarks WHERE username = ? AND sig = ?", (username, sig))
+            self._conn.commit()
+
+    def clear_bookmarks(self, username: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM bookmarks WHERE username = ?", (username,))
+            self._conn.commit()

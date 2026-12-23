@@ -314,8 +314,9 @@ def _parse_claude_transcript(cwd: str, limit: int = 80) -> Dict[str, Any]:
         if o.get("timestamp"):
             last_ts = str(o.get("timestamp"))
         if typ == "assistant":
-            if msg.get("model"):
-                last_model = str(msg.get("model"))
+            m_raw = str(msg.get("model") or "").strip()
+            if m_raw and not m_raw.startswith("<"):
+                last_model = m_raw
             usage = msg.get("usage")
             if isinstance(usage, dict):
                 last_tokens = {
@@ -460,22 +461,29 @@ def _find_agy_transcript(cwd: str, pane_pid: int = 0) -> Optional[str]:
                     if os.path.isfile(cand):
                         return cand
 
-    # Priority 2: strict workspace match inside USER_INPUT only — and NEVER match
-    # a transcript created before a fresh unbound agy process started!
+    # Priority 2: strict workspace match inside the ACTUAL start of the transcript
+    # (never tail-read, because transcripts >2MB drop the opening lines!), and NEVER
+    # match a transcript created before a fresh unbound agy process started!
     norm_cwd = os.path.normpath(os.path.expanduser(cwd or ""))
     if not norm_cwd:
         return None
-    cwd_pat = re.compile(re.escape(norm_cwd) + r'(?=[\\"\s,\n\r]|$)')
+    cwd_pat = re.compile(re.escape(norm_cwd) + r'(?=[/\\"\s,\n\r]|$)')
     candidates = glob.glob(os.path.join(brain_root, "*", ".system_generated", "logs", "transcript.jsonl"))
     candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    for fp in candidates[:20]:
+    for fp in candidates[:30]:
         if proc_start > 0:
             t_start = _first_transcript_ts(fp)
             if t_start > 0 and t_start < (proc_start - 10.0):
                 continue
         try:
-            head = _read_jsonl_tail_lines(fp, max_bytes=2 * 1024 * 1024)
-            joined = "\n".join(head[:120])
+            head_lines: List[str] = []
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                for _ in range(150):
+                    ln = f.readline()
+                    if not ln:
+                        break
+                    head_lines.append(ln)
+            joined = "\n".join(head_lines)
             if cwd_pat.search(joined):
                 return fp
         except OSError:

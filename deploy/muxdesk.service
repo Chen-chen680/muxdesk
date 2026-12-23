@@ -1,0 +1,14 @@
+[Unit]
+Description=MuxDesk - tmux AI Coding CLI Mission Control
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/muxdesk
+ExecStart=/usr/bin/env python3 -m ai_panel _daemon
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

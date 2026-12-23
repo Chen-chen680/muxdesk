@@ -203,6 +203,7 @@ class WebConsoleServer:
         self.agent_token = str(web_cfg.get("agent_token", "")).strip() or secrets.token_urlsafe(24)
         self.sessions = _SessionManager(int(web_cfg.get("session_ttl_sec", 604800)), store=router.store)
         self.router = router
+        self.store = router.store
         self.hub = NodeHub(store=router.store)
         self.local_hostname = socket.gethostname()
         try:
@@ -361,6 +362,39 @@ class WebConsoleServer:
                         self._send_json(200 if res.get("ok") else 400, res)
                         return
                     self._send_json(404, {"ok": False, "error": "unknown a2a endpoint"})
+                    return
+
+                if path == "/manifest.json":
+                    manifest = {
+                        "name": "MuxDesk",
+                        "short_name": "MuxDesk",
+                        "description": "Zero-dependency tmux mission control for AI coding CLIs",
+                        "start_url": "/",
+                        "display": "standalone",
+                        "background_color": "#111113",
+                        "theme_color": "#161619",
+                        "icons": [
+                            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
+                        ],
+                    }
+                    self._send_json(200, manifest)
+                    return
+
+                if path == "/icon.svg":
+                    svg = (
+                        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">'
+                        '<rect width="192" height="192" rx="40" fill="#161619"/>'
+                        '<rect x="20" y="20" width="152" height="152" rx="28" fill="#f4f4f5"/>'
+                        '<text x="96" y="114" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Inter,sans-serif" '
+                        'font-size="68" font-weight="800" letter-spacing="-3" fill="#111113">MX</text>'
+                        '</svg>'
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                    self.send_header("Content-Length", str(len(svg)))
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    self.wfile.write(svg)
                     return
 
                 if path == "/login":
@@ -582,6 +616,62 @@ class WebConsoleServer:
                     self._send_json(200 if res.get("ok") else 400, res)
                     return
 
+                if path == "/api/prefs":
+                    prefs = app.store.get_user_prefs(user) if app.store is not None else {}
+                    self._send_json(200, {"ok": True, "prefs": prefs})
+                    return
+
+                if path == "/api/bookmarks":
+                    items = app.store.list_bookmarks(user) if app.store is not None else []
+                    self._send_json(200, {"ok": True, "bookmarks": items})
+                    return
+
+                if path == "/api/events_stream":
+                    # Lightweight Server-Sent Events (SSE) push channel (pure stdlib).
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache, no-store")
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.end_headers()
+                    last_sig = ""
+                    last_ping = time.time()
+                    deadline = time.time() + 1800.0  # recycle cleanly every 30 min
+                    try:
+                        while time.time() < deadline and app._server is not None:
+                            local_res = app.router.execute("list", {}, source="sse")
+                            local_panes = local_res.get("panes") or []
+                            remote_panes = app.hub.get_remote_panes(include_all=False)
+                            counts = app.hub.aggregate_counts(local_res.get("counts") or {})
+                            parts = []
+                            for lp in local_panes:
+                                parts.append("l:{}:{}:{}:{}".format(
+                                    lp.get("pane_id", ""), lp.get("status", ""),
+                                    lp.get("last_output_hash", ""), int(lp.get("muted", 0)),
+                                ))
+                            for rp in remote_panes:
+                                parts.append("r:{}:{}:{}:{}".format(
+                                    rp.get("remote_key", ""), rp.get("status", ""),
+                                    str(rp.get("last_summary", ""))[-24:], 0,
+                                ))
+                            parts.sort()
+                            sig = hashlib.sha1("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
+                            now = time.time()
+                            if sig != last_sig:
+                                last_sig = sig
+                                payload = json.dumps({"sig": sig, "counts": counts, "ts": now}, ensure_ascii=False)
+                                self.wfile.write("event: state\ndata: {}\n\n".format(payload).encode("utf-8"))
+                                self.wfile.flush()
+                                last_ping = now
+                            elif now - last_ping >= 15.0:
+                                self.wfile.write(b": ping\n\n")
+                                self.wfile.flush()
+                                last_ping = now
+                            time.sleep(0.85)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+
                 if path == "/api/cli_status":
                     node_id = (qs.get("node", ["local"])[0] or "local").strip()
                     tool = (qs.get("tool", [""])[0] or "").strip()
@@ -721,6 +811,46 @@ class WebConsoleServer:
 
                 if self.headers.get("X-Requested-With") != "ai-panel":
                     self._send_json(403, {"ok": False, "error": "missing X-Requested-With header"})
+                    return
+
+                if path == "/api/prefs":
+                    data = self._read_json()
+                    if not isinstance(data, dict):
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+                    allowed_keys = ("theme", "font_fam", "font_size", "md_bar", "prompts_open")
+                    clean = {k: data[k] for k in allowed_keys if k in data}
+                    prefs = app.store.set_user_prefs(user, clean) if app.store is not None else clean
+                    self._send_json(200, {"ok": True, "prefs": prefs})
+                    return
+
+                if path == "/api/bookmarks":
+                    data = self._read_json()
+                    if not isinstance(data, dict):
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+                    action = str(data.get("action") or "add").strip().lower()
+                    if app.store is None:
+                        self._send_json(500, {"ok": False, "error": "store unavailable"})
+                        return
+                    if action == "clear":
+                        app.store.clear_bookmarks(user)
+                    elif action == "delete":
+                        app.store.delete_bookmark(user, bid=str(data.get("id") or ""), sig=str(data.get("sig") or ""))
+                    elif action == "sync":
+                        items = data.get("bookmarks") if isinstance(data.get("bookmarks"), list) else []
+                        for it in items[:200]:
+                            if isinstance(it, dict) and str(it.get("text") or "").strip():
+                                app.store.upsert_bookmark(user, it)
+                    else:
+                        item = data.get("bookmark") if isinstance(data.get("bookmark"), dict) else data
+                        if not str(item.get("text") or "").strip():
+                            self._send_json(400, {"ok": False, "error": "text is required"})
+                            return
+                        rec = app.store.upsert_bookmark(user, item)
+                        self._send_json(200, {"ok": True, "bookmark": rec, "bookmarks": app.store.list_bookmarks(user)})
+                        return
+                    self._send_json(200, {"ok": True, "bookmarks": app.store.list_bookmarks(user)})
                     return
 
                 if path == "/api/command":

@@ -982,13 +982,17 @@ class CommandRouter:
         target = str(args.get("target", "")).strip()
         cwd = str(args.get("cwd", "")).strip()
         pane_pid = 0
+        pane_tail = ""
         if target:
             pane = self._resolve_pane(target)
             if pane:
                 tool = tool or str(pane.get("tool", ""))
                 cwd = cwd or str(pane.get("cwd", ""))
                 pane_pid = int(pane.get("pane_pid") or 0)
-        return cli_control.get_models_catalog(tool=tool, cwd=cwd, pane_pid=pane_pid)
+                ok_t, raw_t = tmux_ctl.capture_pane(str(pane["pane_id"]), lines=10)
+                if ok_t and raw_t:
+                    pane_tail = raw_t
+        return cli_control.get_models_catalog(tool=tool, cwd=cwd, pane_pid=pane_pid, pane_tail=pane_tail)
 
     def _cmd_cli_status(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
         tool = str(args.get("tool", "")).strip().lower()
@@ -998,6 +1002,7 @@ class CommandRouter:
         pane_status = ""
         session = ""
         status_since = 0.0
+        pane_tail = ""
         if target:
             pane = self._resolve_pane(target)
             if pane:
@@ -1007,9 +1012,13 @@ class CommandRouter:
                 pane_status = str(pane.get("status") or "")
                 session = str(pane.get("session") or "")
                 status_since = float(pane.get("status_since") or 0.0)
+                ok_t, raw_t = tmux_ctl.capture_pane(str(pane["pane_id"]), lines=16)
+                if ok_t and raw_t:
+                    pane_tail = raw_t
         return cli_control.get_cli_status(
             tool=tool, cwd=cwd, pane_pid=pane_pid,
             pane_status=pane_status, session=session, status_since=status_since,
+            pane_tail=pane_tail,
         )
 
     def _cmd_switch_model(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:

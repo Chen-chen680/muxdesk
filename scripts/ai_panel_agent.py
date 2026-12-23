@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-AGENT_VERSION = "0.2.5"
+AGENT_VERSION = "0.2.9"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -41,16 +41,20 @@ WAITING_PATTERNS = [
     re.compile(r"\(\s*[Yy]\s*/\s*[Nn]\s*\)"),
     re.compile(r"\byes\s*/\s*no\b", re.IGNORECASE),
     re.compile(r"do you want to (?:proceed|continue|run|allow|apply|create|edit|delete)", re.IGNORECASE),
-    re.compile(r"allow once|allow always|approve\s*\?|press enter to continue", re.IGNORECASE),
+    re.compile(r"\ballow once\b|\ballow always\b|\ballow\s*\?\s*", re.IGNORECASE),
+    re.compile(r"approve this|approve\s*\?|waiting for (?:approval|confirmation|input|response)", re.IGNORECASE),
+    re.compile(r"press enter to continue|press any key", re.IGNORECASE),
     re.compile(r"select an option|enter your choice|choose an option", re.IGNORECASE),
-    re.compile(r"esc to cancel.*enter to (?:confirm|submit|select)|use arrow keys to (?:select|choose)", re.IGNORECASE),
+    re.compile(r"select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model", re.IGNORECASE),
+    re.compile(r"esc to (?:cancel|exit|go back).*enter to (?:confirm|submit|select)|use arrow keys to (?:select|choose)", re.IGNORECASE),
     re.compile(r"enter to (?:confirm|submit|select).*esc to (?:cancel|exit|go back)", re.IGNORECASE),
     re.compile(r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)", re.IGNORECASE),
+    re.compile(r"←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)", re.IGNORECASE),
     re.compile(r"space to (?:select|toggle)|tab to switch", re.IGNORECASE),
     re.compile(r"\bask\s*[·•]\s*question\s+\d+", re.IGNORECASE),
     re.compile(r"[❯>]\s+submit\b", re.IGNORECASE),
     re.compile(r"do you trust the contents of this project|yes,\s*i trust this folder|enter confirm\b", re.IGNORECASE),
-    re.compile(r"(?:是否继续|确认执行|请确认|等待审批|等待确认)"),
+    re.compile(r"(?:是否继续|确认执行|请确认|请输入你的选择|等待审批|等待确认|按回车继续)"),
 ]
 ALLOWED_TOOLS = {"": None, "bash": None, "claude": "claude", "codex": "codex", "agy": "agy", "agent": "agent"}
 BUILTIN_CMDS = {
@@ -572,7 +576,7 @@ def _find_agy_transcript(cwd, pane_pid=0):
     norm_cwd = os.path.normpath(os.path.expanduser(cwd or ""))
     if not norm_cwd:
         return None
-    cwd_pat = re.compile(re.escape(norm_cwd) + r'(?=[\\"\s,\n\r]|$)')
+    cwd_pat = re.compile(re.escape(norm_cwd) + r'(?=[/\\"\s,\n\r]|$)')
     cands = []
     for d in os.listdir(brain_root):
         fp = os.path.join(brain_root, d, ".system_generated", "logs", "transcript.jsonl")
@@ -592,8 +596,14 @@ def _find_agy_transcript(cwd, pane_pid=0):
             if t_start > 0 and t_start < (proc_start - 10.0):
                 continue
         try:
-            head = _read_jsonl_tail_lines(fp, max_bytes=2 * 1024 * 1024)
-            if cwd_pat.search("\n".join(head[:120])):
+            head_lines = []
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                for _ in range(150):
+                    ln = f.readline()
+                    if not ln:
+                        break
+                    head_lines.append(ln)
+            if cwd_pat.search("\n".join(head_lines)):
                 return fp
         except OSError:
             continue
@@ -719,18 +729,19 @@ def parse_interactive_prompt(raw_output):
         return None
     block_text = "\n".join(block)
     has_hint = bool(re.search(
-        r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|enter to (?:confirm|submit|select)|esc to cancel|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+",
+        r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)|enter to (?:confirm|submit|select)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model",
         block_text, re.IGNORECASE,
     ))
     if not has_hint and not re.search(r"do you trust the contents of this project|do you want to (?:proceed|continue|run|allow)", block_text, re.IGNORECASE):
         return None
     title, question, hint = "", "", ""
     options, has_submit, multi, cursor_idx = [], False, False, -1
+    has_lr = bool(re.search(r"←\s*/\s*→|left/right", block_text, re.IGNORECASE))
     opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<num>\d+)\.\s*(?:(?P<chk>\[[\s✔✓xX]\])\s*)?(?P<text>.+)$")
     submit_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$", re.IGNORECASE)
     trust_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Yes,.*|No,.*))$", re.IGNORECASE)
-    hint_re = re.compile(r"↑\s*/\s*↓|enter to (?:confirm|submit|select)|esc to cancel|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
-    title_re = re.compile(r"^\s*(Ask\s*[·•]\s*Question\s+\d+.*?)\s*$", re.IGNORECASE)
+    hint_re = re.compile(r"↑\s*/\s*↓|←\s*/\s*→|enter to (?:confirm|submit|select)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
+    title_re = re.compile(r"^\s*((?:Ask\s*[·•]\s*Question\s+\d+|Select\s+model|Choose\s+(?:the\s+)?(?:default\s+)?model).*?)\s*$", re.IGNORECASE)
     cur_opt_parts = []
 
     def _flush():
@@ -791,11 +802,12 @@ def parse_interactive_prompt(raw_output):
     if not multi and ("多选" in question or "multiple" in question.lower()):
         multi = True
     return {
-        "kind": "ask_question" if (title or has_submit or multi) else "choice",
+        "kind": "model_picker" if ("model" in title.lower()) else ("ask_question" if (title or has_submit or multi) else "choice"),
         "title": title or "等待选择",
         "question": question,
         "multi": multi,
         "has_submit": has_submit,
+        "has_lr": has_lr,
         "cursor_idx": cursor_idx,
         "options": options,
         "hint": hint,
@@ -1253,14 +1265,28 @@ class RemoteAgent:
             models, seen, cur_model = [], set(), ""
             def add_m(mid, label="", desc="", efforts=None):
                 m_id = str(mid or "").strip()
-                if not m_id or m_id.lower() in seen:
+                if not m_id or m_id.startswith("<") or m_id.lower() in ("unknown", "none", "null") or m_id.lower() in seen:
                     return
                 seen.add(m_id.lower())
                 models.append({"id": m_id, "label": str(label or m_id), "desc": str(desc or "")[:100], "efforts": list(efforts or [])})
+            resolved_pid_m = target_q
+            if target_q:
+                for p in list_tmux_panes():
+                    if p["pane_id"] == target_q or p["session"] == target_q:
+                        resolved_pid_m = p["pane_id"]
+                        break
             tr = read_remote_transcript(t, cwd_q, limit=10, pane_pid=pane_pid_q)
             raw_meta_model = str((tr.get("meta") or {}).get("model") or "")
-            cur_model = raw_meta_model.split(" · ")[0]
+            cur_model = raw_meta_model.split(" · ")[0].strip()
+            if cur_model.startswith("<") or cur_model.lower() in ("unknown", "none", "null"):
+                cur_model = ""
             cur_effort = raw_meta_model.split(" · ")[1] if " · " in raw_meta_model else ""
+            if not cur_model and resolved_pid_m:
+                rc_m0, raw_m0, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", resolved_pid_m, "-S", "-10"])
+                if rc_m0 == 0 and raw_m0:
+                    mm0 = re.search(r"(?:模型|model)\s*[:：]\s*([^|\n(（]{1,64})", ANSI_RE.sub("", raw_m0), re.IGNORECASE)
+                    if mm0 and not mm0.group(1).strip().startswith("<"):
+                        cur_model = mm0.group(1).strip()
             if t == "codex":
                 try:
                     mc = json.load(open(os.path.join(home, ".codex", "models_cache.json"), "r", encoding="utf-8", errors="replace"))
@@ -1283,6 +1309,16 @@ class RemoteAgent:
                     pass
                 for al in ("sonnet", "opus", "haiku"):
                     add_m(al, al, "Claude 别名")
+                for fp in sorted(glob.glob(os.path.join(home, ".claude", "projects", "*", "*.jsonl")), key=os.path.getmtime, reverse=True)[:8]:
+                    for ln in _read_jsonl_tail_lines(fp, max_bytes=128 * 1024):
+                        if '"model"' not in ln:
+                            continue
+                        try:
+                            mv = (json.loads(ln).get("message") or {}).get("model")
+                        except Exception:
+                            continue
+                        if mv and not str(mv).strip().startswith("<"):
+                            add_m(mv, mv, "近期使用模型")
             if cur_model:
                 add_m(cur_model, cur_model, "当前会话模型")
             avail_eff, eff_mode = [], "interactive"
@@ -1295,7 +1331,26 @@ class RemoteAgent:
                         break
                 avail_eff = avail_eff or ["low", "medium", "high", "xhigh", "max", "ultra"]
             elif t == "agy":
-                avail_eff, eff_mode = ["low", "medium", "high"], "model_suffix"
+                rc_m, out_m, _ = run_cmd(["agy", "models"], timeout=10.0)
+                if rc_m == 0 and out_m:
+                    for ln in out_m.splitlines():
+                        st = ln.strip()
+                        if st and not st.lower().startswith("fetching ") and "\t" in st:
+                            mid, lbl = st.split("\t", 1)
+                            if mid.strip():
+                                add_m(mid.strip(), lbl.strip(), "agy 官方模型")
+                if cur_model:
+                    add_m(cur_model, cur_model, "当前会话模型")
+                base_p = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", cur_model, flags=re.IGNORECASE)
+                found_e = []
+                if base_p:
+                    for mm in models:
+                        me = re.match(r"^" + re.escape(base_p) + r"-(low|medium|high|xhigh|max)$", mm["id"], re.IGNORECASE)
+                        if me and me.group(1).lower() not in found_e:
+                            found_e.append(me.group(1).lower())
+                e_ord = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
+                found_e.sort(key=lambda x: e_ord.get(x, 9))
+                avail_eff, eff_mode = (found_e or ["low", "medium", "high", "xhigh"]), "model_suffix"
                 if not cur_effort and cur_model:
                     ms = re.search(r"-(low|medium|high|xhigh|max)$", cur_model, re.IGNORECASE)
                     if ms:
@@ -1306,10 +1361,11 @@ class RemoteAgent:
             t = str(args.get("tool", "")).strip().lower()
             target_q = str(args.get("target", "")).strip()
             cwd_q = str(args.get("cwd", "")).strip()
-            pane_pid_q, pane_st, sess = 0, "idle", ""
+            pane_pid_q, pane_st, sess, resolved_pid = 0, "idle", "", target_q
             if target_q:
                 for p in list_tmux_panes():
                     if p["pane_id"] == target_q or p["session"] == target_q:
+                        resolved_pid = p["pane_id"]
                         cwd_q = cwd_q or p["cwd"]
                         pane_pid_q = int(p.get("pane_pid") or 0)
                         sess = p["session"]
@@ -1320,6 +1376,45 @@ class RemoteAgent:
                         break
             tr = read_remote_transcript(t, cwd_q, limit=10, pane_pid=pane_pid_q)
             meta = tr.get("meta") or {}
+            quotas, ctx_pct, ctx_detail = [], 0.0, ""
+            if resolved_pid:
+                rc_t, raw_t, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", resolved_pid, "-S", "-16"])
+                if rc_t == 0 and raw_t:
+                    txt_t = ANSI_RE.sub("", raw_t)
+                    mq = re.search(r"(?:额度|quota|budget)\s*[:：]\s*([¥$€]?\s*[\d.,]+)\s*/\s*([¥$€]?\s*[\d.,]+)(?:[^|\n]{0,40}?(\d+(?:\.\d+)?)\s*%)?", txt_t, re.IGNORECASE)
+                    if mq:
+                        us, ts = mq.group(1).replace(" ", ""), mq.group(2).replace(" ", "")
+                        pct = float(mq.group(3)) if mq.group(3) else 0.0
+                        quotas.append({"label": "当前额度", "used_pct": max(0.0, min(100.0, round(pct, 1))), "remain_pct": max(0.0, round(100.0 - pct, 1)), "window_minutes": 0, "resets_at": 0, "plan_type": "", "detail": "{} / {}".format(us, ts)})
+                    mc = re.search(r"(?:上下文|context)\s*[:：]\s*([\d.]+[kKmM]?)\s*/\s*([\d.]+[kKmM]?)[^|\n]{0,16}?(\d+(?:\.\d+)?)\s*%", txt_t, re.IGNORECASE)
+                    if mc:
+                        ctx_pct = min(100.0, round(float(mc.group(3)), 1))
+                        ctx_detail = "{} / {}".format(mc.group(1), mc.group(2))
+            if t == "codex":
+                home = os.path.expanduser("~")
+                for fp in sorted(glob.glob(os.path.join(home, ".codex", "sessions", "*", "*", "*", "*.jsonl")), key=os.path.getmtime, reverse=True)[:5]:
+                    hit = False
+                    for ln in reversed(_read_jsonl_tail_lines(fp, max_bytes=512 * 1024)):
+                        if '"rate_limits"' not in ln:
+                            continue
+                        try:
+                            rl = (json.loads(ln).get("payload") or {}).get("rate_limits")
+                        except Exception:
+                            continue
+                        if isinstance(rl, dict):
+                            plan = str(rl.get("plan_type") or "")
+                            for sl in ("primary", "secondary"):
+                                b = rl.get(sl)
+                                if isinstance(b, dict) and b.get("used_percent") is not None:
+                                    up = round(float(b["used_percent"]), 1)
+                                    wm = int(b.get("window_minutes") or 0)
+                                    lbl = "周额度" if wm >= 9000 else ("5h 额度" if wm == 300 else "额度")
+                                    if not any(q["label"] == lbl for q in quotas):
+                                        quotas.append({"label": lbl, "used_pct": max(0.0, min(100.0, up)), "remain_pct": max(0.0, round(100.0 - up, 1)), "window_minutes": wm, "resets_at": int(b.get("resets_at") or 0), "plan_type": plan, "detail": ""})
+                            hit = True
+                            break
+                    if hit:
+                        break
             qcmds = {
                 "claude": [{"cmd": "/status", "desc": "查看状态"}, {"cmd": "/usage", "desc": "查看用量"}, {"cmd": "/cost", "desc": "查看费用"}, {"cmd": "/context", "desc": "上下文占用"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/mcp", "desc": "MCP 服务"}, {"cmd": "/diff", "desc": "查看改动"}],
                 "codex": [{"cmd": "/status", "desc": "查看状态"}, {"cmd": "/usage", "desc": "查看用量"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/approvals", "desc": "审批模式"}, {"cmd": "/skills", "desc": "查看 Skills"}, {"cmd": "/diff", "desc": "查看 diff"}],
@@ -1330,7 +1425,8 @@ class RemoteAgent:
                 "model": str(meta.get("model") or "").split(" · ")[0],
                 "effort": (str(meta.get("model") or "").split(" · ")[1] if " · " in str(meta.get("model") or "") else ""),
                 "last_tokens": meta.get("tokens") or {}, "total_tokens": {},
-                "context_window": 0, "context_used": 0, "context_used_pct": 0.0,
+                "context_window": 0, "context_used": 0, "context_used_pct": ctx_pct, "context_detail": ctx_detail,
+                "quotas": quotas,
                 "source_file": tr.get("source_file", ""), "last_update_at": meta.get("last_update_at", ""),
                 "quick_commands": qcmds.get(t, [{"cmd": "/help", "desc": "帮助"}]),
             }
@@ -1365,6 +1461,30 @@ class RemoteAgent:
             if tool_q == "claude":
                 cmd_txt = "/effort " + eff
                 msg_ok = "已发送: " + cmd_txt
+            elif tool_q == "agy":
+                cwd_q = ""
+                pane_pid_q = 0
+                for p in list_tmux_panes():
+                    if p["pane_id"] == target_q:
+                        cwd_q, pane_pid_q = p["cwd"], int(p.get("pane_pid") or 0)
+                        break
+                tr_q = read_remote_transcript("agy", cwd_q, limit=5, pane_pid=pane_pid_q)
+                cur_m = str((tr_q.get("meta") or {}).get("model") or "").split(" · ")[0]
+                base_m = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", cur_m, flags=re.IGNORECASE)
+                cand_m = "{}-{}".format(base_m, eff) if base_m else ""
+                known = set()
+                rc_m, out_m, _ = run_cmd(["agy", "models"], timeout=10.0)
+                if rc_m == 0 and out_m:
+                    for ln in out_m.splitlines():
+                        if "\t" in ln:
+                            known.add(ln.split("\t", 1)[0].strip().lower())
+                if cand_m and (cand_m.lower() in known or not known):
+                    cmd_txt = "/model " + cand_m
+                    msg_ok = "已切换 agy 思考强度: " + cmd_txt
+                else:
+                    cmd_txt = "/model"
+                    open_term = True
+                    msg_ok = "已打开 agy /model 菜单，请选择 " + eff
             else:
                 cmd_txt = "/model"
                 open_term = True

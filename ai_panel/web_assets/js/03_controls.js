@@ -1,0 +1,860 @@
+async function openStatusModal() {
+  const p = currentPane(); if (!p) return;
+  document.getElementById('statusModalTitle').textContent = `用量 · ${p.session} (${p.tool.toUpperCase()})`;
+  const body = document.getElementById('statusModalBody');
+  body.innerHTML = '<div style="color:var(--muted);padding:12px">读取中...</div>';
+  document.getElementById('statusModal').classList.add('open');
+  const d = await apiGet(`/api/cli_status?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}`);
+  if (!d || !d.ok) { body.innerHTML = `<div class="empty">${esc((d&&d.error)||'读取失败')}</div>`; return; }
+  const lt = d.last_tokens || {}, tt = d.total_tokens || {};
+  const modelLabel = d.model ? (d.model + (d.effort ? ` · ${d.effort}` : '')) : '未知';
+  const quotas = Array.isArray(d.quotas) ? d.quotas : [];
+  const ws = d.weekly_stats || null;
+  let quotaHtml = '';
+  if (quotas.length) {
+    quotaHtml = `<div class="quota-list">${quotas.map(q => {
+        const up = Number(q.used_pct || 0);
+        const rem = q.remain_pct != null ? Number(q.remain_pct) : Math.max(0, Math.round((100 - up) * 10) / 10);
+        const cls = up >= 90 ? 'err' : (up >= 70 ? 'warn' : 'ok');
+        const resetStr = fmtResetCountdown(q.resets_at);
+        const planTag = q.plan_type ? `<span class="tool-tag" style="text-transform:none">${esc(q.plan_type)}</span>` : '';
+        return `<div class="quota-card">
+          <div class="quota-top"><span>${esc(q.label || '额度')} ${planTag}</span><span class="quota-pct">${up}%</span></div>
+          <div class="ctx-bar ${cls}"><div style="width:${Math.min(100, Math.max(0, up))}%"></div></div>
+          <div class="quota-sub"><span>${q.detail ? esc(q.detail) : `剩余 ${rem}%`}</span><span>${esc(resetStr || (q.detail ? `剩余 ${rem}%` : ''))}</span></div>
+        </div>`;
+      }).join('')}</div>`;
+  }
+  if (ws && (ws.total || ws.turns)) {
+    const maxTok = Math.max(1, ...((ws.by_model || []).map(x => x.tokens || 0)));
+    const modelBars = (ws.by_model || []).map(bm => `<div style="margin-top:5px">
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:2px"><span style="font-family:ui-monospace,monospace">${esc(bm.model)}</span><span>${fmtTok(bm.tokens)}</span></div>
+      <div class="ctx-bar" style="height:4px;margin-top:0"><div style="width:${Math.max(4, Math.round(100*(bm.tokens||0)/maxTok))}%"></div></div>
+    </div>`).join('');
+    quotaHtml += `<div class="quota-card" style="margin-bottom:10px">
+      <div class="quota-top"><span>近 ${ws.days||7} 天本机用量（${ws.sessions||0} 会话 · ${ws.turns||0} 轮）</span><span class="quota-pct">${fmtTok(ws.total)}</span></div>
+      <div class="quota-sub" style="margin-top:2px;margin-bottom:4px"><span>入 ${fmtTok(ws.input)} · 出 ${fmtTok(ws.output)}</span><span>缓存 ${fmtTok(ws.cache)}</span></div>
+      ${modelBars}
+      <div style="font-size:11px;color:var(--muted);margin-top:7px">agy 官方周额度百分比仅在服务端刷新（不落盘且无 CLI 查询接口），以上为近 7 天本地真实 Token 汇总。</div>
+    </div>`;
+  } else if (!quotas.length) {
+    quotaHtml = `<div style="font-size:12px;color:var(--muted);margin-bottom:10px">当前工具未在本地暴露周额度数据，可点击下方 <code>/usage</code> 或 <code>/status</code> 查看实时限额。</div>`;
+  }
+  const hasCtx = d.context_window > 0 || d.context_used_pct > 0;
+  const ctxSub = d.context_window > 0 ? `${fmtTok(d.context_used)} / ${fmtTok(d.context_window)}` : (d.context_detail || '');
+  const ctxCls = d.context_used_pct >= 90 ? 'err' : (d.context_used_pct >= 75 ? 'warn' : '');
+  const ctxHtml = hasCtx
+    ? `<div class="stat-box"><div class="k">上下文</div><div class="v">${d.context_used_pct}%</div>${ctxSub?`<div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(ctxSub)}</div>`:''}<div class="ctx-bar ${ctxCls}"><div style="width:${Math.min(100, d.context_used_pct||0)}%"></div></div></div>`
+    : '';
+  const totHtml = (tt.total || tt.input || tt.output)
+    ? `<div class="stat-box"><div class="k">累计 Token</div><div class="v">${fmtTok(tt.total || ((tt.input||0)+(tt.output||0)))}</div><div style="font-size:11px;color:var(--muted);margin-top:2px">入 ${fmtTok(tt.input)} · 出 ${fmtTok(tt.output)}${tt.cache?` · 缓 ${fmtTok(tt.cache)}`:''}</div></div>`
+    : '';
+  const qBtns = (d.quick_commands || []).map(c => `<button class="btn btn-sm" title="${esc(c.desc)}" onclick="${c.cmd==='/diff'?"closeModals();switchTab('git_diff')":`openNativeSlashInTerm('${esc(c.cmd)}')`}">${esc(c.cmd)}</button>`).join('');
+  body.innerHTML = `${quotaHtml}<div class="stat-grid">
+      <div class="stat-box"><div class="k">状态</div><div class="v">${esc(STATE_LABEL[d.pane_status||p.status]||p.status)}</div><div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(p.node_id)} · ${esc(p.tool)}</div></div>
+      <div class="stat-box"><div class="k">模型</div><div class="v" style="font-size:12.5px">${esc(modelLabel)}</div><div style="margin-top:6px"><button class="btn btn-sm" onclick="openModelModal()">切换</button></div></div>
+      <div class="stat-box"><div class="k">最近 Token</div><div class="v">${fmtTok(lt.input)} / ${fmtTok(lt.output)}</div><div style="font-size:11px;color:var(--muted);margin-top:2px">入 / 出${lt.cache?` · 缓 ${fmtTok(lt.cache)}`:''}</div></div>
+      ${totHtml}${ctxHtml}
+    </div>
+    <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;word-break:break-all">${esc(d.cwd||p.cwd||'-')}${d.source_file?` · ${esc(d.source_file)}`:''}</div>
+    <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px">终端快捷命令</div>
+    <div class="row" style="flex-wrap:wrap;gap:6px">${qBtns}</div>`;
+}
+function handleSmartSlash(rawTxt) {
+  const t = (rawTxt || '').trim();
+  const tl = t.toLowerCase();
+  if (tl === '/model' || tl === '/effort') { openModelModal(); return true; }
+  if (tl === '/status' || tl === '/usage' || tl === '/cost') { openStatusModal(); return true; }
+  if (tl === '/diff') { closeModals(); switchTab('git_diff'); return true; }
+  if (TERM_OVERLAY_CMDS.has(tl)) { openNativeSlashInTerm(t); return true; }
+  return false;
+}
+
+function insertCommand(txt){ const ta=document.getElementById('sendText'); ta.value=txt; autoSizeComposer(); ta.focus(); closeAc(); }
+async function sendDirectCommand(txt){
+  if (handleSmartSlash(txt)) return;
+  const p=currentPane(); if(!p)return; closeModals(); closeAc();
+  const d=await apiCmd('send',{target:p.pane_id,text:txt,queue:document.getElementById('queueSend').checked});
+  if(d&&d.ok) setTimeout(()=>{fetchPanes();refreshActiveTab();},350);
+}
+function openSkillsModal(){ const p=currentPane(); if(!p)return; document.getElementById('skillsTitle').textContent=`${p.tool.toUpperCase()} 命令与 Skills (${p.node_id})`; document.getElementById('skillSearch').value=''; document.getElementById('skillsModal').classList.add('open'); renderSkillsModal(); }
+function switchSkillTab(tab){ activeSkillTab=tab; document.getElementById('skTabCmd').classList.toggle('btn-active',tab==='commands'); document.getElementById('skTabSk').classList.toggle('btn-active',tab==='skills'); renderSkillsModal(); }
+function renderSkillsModal(){
+  const q=document.getElementById('skillSearch').value.trim().toLowerCase(), box=document.getElementById('skillsBody');
+  const list=activeSkillTab==='commands'?skillCache.commands:skillCache.skills;
+  const f=q?list.filter(it=>((it.cmd||it.invoke||'')+' '+(it.desc||'')).toLowerCase().includes(q)):list;
+  box.innerHTML=f.length?f.map(it=>{const inv=it.cmd||it.invoke;return `<div class="skill-row"><div class="skill-main"><div><span class="skill-name">${esc(inv)}</span>${it.source?`<span class="tool-tag" style="margin-left:5px">${esc(it.source)}</span>`:''}</div><div class="skill-desc" title="${esc(it.desc)}">${esc(it.desc)}</div></div><div class="row"><button class="btn" onclick="closeModals();insertCommand('${esc(inv)} ')">填入</button><button class="btn btn-primary" onclick="sendDirectCommand('${esc(inv)}')">发送</button></div></div>`;}).join(''):'<div class="empty" style="padding:24px">无匹配结果</div>';
+}
+function updateAutocomplete(){
+  const val=document.getElementById('sendText').value, pop=document.getElementById('acPop');
+  if((!val.startsWith('/')&&!val.startsWith('$'))||val.includes('\n')||val.includes(' ')){pop.classList.remove('open');return;}
+  const q=val.slice(1).toLowerCase();
+  const all=[...skillCache.commands.map(c=>({inv:c.cmd,desc:c.desc})),...skillCache.skills.map(s=>({inv:s.invoke,desc:s.desc}))].filter(it=>!q||it.inv.toLowerCase().includes(q)||it.desc.toLowerCase().includes(q)).slice(0,12);
+  if(!all.length){pop.classList.remove('open');return;}
+  pop.innerHTML=all.map(it=>`<div class="ac-item" onclick="insertCommand('${esc(it.inv)} ')"><span class="ac-cmd">${esc(it.inv)}</span><span class="ac-desc">${esc(it.desc)}</span></div>`).join('');
+  pop.classList.add('open');
+}
+function closeAc(){ document.getElementById('acPop').classList.remove('open'); }
+function refreshActiveTab(){
+  if(activeTab==='transcript') fetchTranscript(true);
+  else if(activeTab==='tail') fetchTail(false);
+  else if(activeTab==='git_diff') fetchGitDiff('');
+  else if(activeTab==='tool_info') fetchToolInfo();
+  else if(activeTab==='events') fetchEvents();
+  else if(activeTab==='queue') fetchQueue();
+}
+async function sendPrompt(){
+  const p=currentPane(); if(!p)return;
+  const ta=document.getElementById('sendText'), txt=ta.value;
+  if(!txt.trim()){toast('请输入指令',true);return;}
+  closeAc();
+  const wantQueue = document.getElementById('queueSend').checked;
+  if (!wantQueue && handleSmartSlash(txt)) { pushPromptHistory(p.remote_key, txt); ta.value=''; setMdPreview(false); autoSizeComposer(); histIdx=-1; return; }
+  if (!wantQueue && activeTab === 'transcript') {
+    optimisticMsg = { key: p.remote_key, text: txt, ts: Date.now(), state: '发送中…' };
+    lastTranscriptSig = '';
+    fetchTranscript(true);
+  }
+  const d=await apiCmd('send',{target:p.pane_id,text:txt,queue:wantQueue});
+  if(d&&d.ok){
+    pushPromptHistory(p.remote_key, txt);
+    histIdx = -1; histDraft = ''; histItems = [];
+    ta.value=''; setMdPreview(false); autoSizeComposer(); forceTailBottom=true;
+    if(d.queued) {
+      optimisticMsg = null;
+      toast(`已暂存为 #${d.queue_id}，可编辑、取消或立即发送`);
+    } else {
+      if (optimisticMsg && optimisticMsg.key === p.remote_key) optimisticMsg.state = '已送达，等待响应…';
+      fastPollUntil = Date.now() + 10000;
+    }
+    await fetchQueue();
+    fetchPanes();
+    if(activeTab==='transcript') fetchTranscript(true);
+    else if(activeTab==='tail') setTimeout(()=>fetchTail(false),180);
+    else if(activeTab==='queue') renderQueueBox();
+  } else {
+    optimisticMsg = null;
+    if(activeTab==='transcript') fetchTranscript(true);
+  }
+}
+async function sendApprove(dec){ const p=currentPane(); if(!p)return; await apiCmd('approve',{target:p.pane_id,decision:dec}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
+async function sendCancel(){ const p=currentPane(); if(!p)return; await apiCmd('cancel',{target:p.pane_id}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
+async function sendKey(k, silent){ const p=currentPane(); if(!p)return; await apiCmd('send_key',{target:p.pane_id,key:k},null,!!silent); setTimeout(()=>fetchTail(false),180); }
+async function toggleMute(){ const p=currentPane(); if(!p)return; await apiCmd(p.muted?'unmute':'mute',{target:p.session}); fetchPanes(); }
+let editingQueueId = 0;
+function openEditQueueModal(id) {
+  const it = queueItemsAll.find(x => Number(x.id) === Number(id));
+  if (!it) { toast('未找到待编辑消息', true); return; }
+  editingQueueId = Number(it.id);
+  document.getElementById('editQueueIdTag').textContent = '#' + editingQueueId;
+  const ta = document.getElementById('editQueueText');
+  ta.value = it.text || '';
+  document.getElementById('editQueueModal').classList.add('open');
+  setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 20);
+}
+async function submitEditQueue(sendNow) {
+  if (!editingQueueId) return;
+  const txt = (document.getElementById('editQueueText').value || '').trim();
+  if (!txt) { toast('消息内容不能为空', true); return; }
+  const qid = editingQueueId;
+  const d = await apiCmd('edit_queue', { id: qid, text: txt }, 'local');
+  if (!d || !d.ok) return;
+  if (sendNow) {
+    const s = await apiCmd('send_queue_now', { id: qid }, 'local');
+    if (s && s.ok) toast(`已保存并发送 #${qid}`);
+  }
+  editingQueueId = 0;
+  closeModals();
+  await fetchQueue();
+  fetchPanes();
+  if (activeTab === 'transcript') fetchTranscript(true);
+}
+document.getElementById('editQueueText').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    submitEditQueue(false);
+  }
+});
+async function dropQueue(id){ await apiCmd('drop_queue',{id},'local'); await fetchQueue(); if(activeTab==='transcript') fetchTranscript(true); }
+async function sendQueueNow(id){ const d=await apiCmd('send_queue_now',{id},'local'); if(d&&d.ok) toast(`已立即发送 #${id}`); await fetchQueue(); fetchPanes(); if(activeTab==='transcript') fetchTranscript(true); }
+async function clearQueueHistory(){ await apiCmd('clear_queue_history',{},'local'); await fetchQueue(); }
+
+const FOLDER_ICO = '<svg class="ico" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+const FILE_ICO = '<svg class="ico" style="width:12px;height:12px" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+let dirState = { targetInputId: 'newCwd', node: 'local', path: '', parent: '', home: '', dirs: [], crumbs: [] };
+function fmtBytes(n) {
+  const v = Number(n || 0);
+  if (v < 1024) return v + 'B';
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + 'K';
+  if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + 'M';
+  return (v / (1024 * 1024 * 1024)).toFixed(1) + 'G';
+}
+function openDirPicker(inputId, nodeSelectId) {
+  const p = currentPane();
+  const node = nodeSelectId ? ((document.getElementById(nodeSelectId)||{}).value || 'local') : ((p && p.node_id) || 'local');
+  dirState.targetInputId = inputId || 'newCwd';
+  dirState.node = node;
+  const tag = document.getElementById('dirNodeTag');
+  if (tag) { tag.textContent = node; tag.className = node !== 'local' ? 'node-tag remote' : 'node-tag'; }
+  toggleDirMkdir(false);
+  const seed = ((document.getElementById(dirState.targetInputId)||{}).value || '').trim();
+  document.getElementById('dirModal').classList.add('open');
+  loadDirPicker(seed);
+}
+function closeDirPicker() {
+  document.getElementById('dirModal').classList.remove('open');
+  toggleDirMkdir(false);
+}
+async function loadDirPicker(path) {
+  const grid = document.getElementById('dirGrid');
+  const filesBox = document.getElementById('dirFiles');
+  grid.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:8px">读取目录中...</div>';
+  const showHidden = document.getElementById('dirShowHidden').checked ? '1' : '0';
+  const qs = `node=${encodeURIComponent(dirState.node)}&path=${encodeURIComponent(path||'')}&show_hidden=${showHidden}`;
+  const data = await apiGet('/api/list_dir?' + qs);
+  if (!data || !data.ok) {
+    const errMsg = (data && data.error) || '读取目录失败';
+    grid.innerHTML = `<div style="color:var(--err);font-size:12px;padding:8px">${esc(errMsg)}</div>`;
+    if (path) toast(errMsg, true);
+    return;
+  }
+  dirState.path = data.path || '';
+  dirState.parent = data.parent || '';
+  dirState.home = data.home || '';
+  dirState.dirs = data.dirs || [];
+  dirState.crumbs = data.breadcrumbs || [];
+  document.getElementById('dirPathInput').value = dirState.path;
+  document.getElementById('dirFootPath').textContent = dirState.path;
+  document.getElementById('dirFootPath').title = dirState.path;
+  document.getElementById('dirUpBtn').disabled = !dirState.parent;
+  const crumbsEl = document.getElementById('dirCrumbs');
+  crumbsEl.innerHTML = dirState.crumbs.map((c, i) => {
+    const isLast = i === dirState.crumbs.length - 1;
+    const sep = i > 0 ? '<span class="dir-crumb-sep">/</span>' : '';
+    const lbl = c.label === '/' ? '/' : esc(c.label);
+    return `${sep}<button type="button" class="dir-crumb${isLast?' active':''}" onclick="openCrumbAt(${i})">${lbl}</button>`;
+  }).join('');
+  const dirs = dirState.dirs;
+  document.getElementById('dirDirCount').textContent = data.truncated ? `${dirs.length}/${data.dir_count||dirs.length}` : String(dirs.length);
+  grid.innerHTML = dirs.length
+    ? dirs.map((d, i) => `<button type="button" class="dir-btn" title="${esc(d.path)}" onclick="openDirAt(${i})">${FOLDER_ICO}<span class="dir-name">${esc(d.name)}</span>${d.is_git?'<span class="dir-git">git</span>':''}</button>`).join('')
+    : '<div style="color:var(--muted);font-size:12px;padding:10px 4px">（当前目录无子目录）</div>';
+  const files = data.files || [];
+  document.getElementById('dirFileCount').textContent = String(data.file_count != null ? data.file_count : files.length);
+  filesBox.innerHTML = files.length
+    ? files.map(f => `<span class="dir-file-chip" title="${esc(f.name)} (${fmtBytes(f.size)})">${FILE_ICO}<span class="fn">${esc(f.name)}</span><span class="fs">${fmtBytes(f.size)}</span></span>`).join('')
+    : '<span style="color:var(--muted);font-size:12px">（无文件或已隐藏）</span>';
+}
+function openDirAt(idx) { const d = dirState.dirs[idx]; if (d) loadDirPicker(d.path); }
+function openCrumbAt(idx) { const c = dirState.crumbs[idx]; if (c) loadDirPicker(c.path); }
+function dirJumpUp() { if (dirState.parent) loadDirPicker(dirState.parent); }
+function dirJumpHome() { loadDirPicker(''); }
+function dirJumpInput() { loadDirPicker(document.getElementById('dirPathInput').value.trim()); }
+function selectDirPickerCurrent() {
+  if (!dirState.path) { toast('请先选择一个有效目录', true); return; }
+  const inp = document.getElementById(dirState.targetInputId);
+  if (inp) inp.value = dirState.path;
+  closeDirPicker();
+  toast('已选择目录: ' + dirState.path);
+}
+function toggleDirMkdir(force) {
+  const row = document.getElementById('dirMkdirRow');
+  if (!row) return;
+  const open = typeof force === 'boolean' ? force : !row.classList.contains('open');
+  row.classList.toggle('open', open);
+  if (open) {
+    const inp = document.getElementById('dirNewName');
+    inp.value = '';
+    setTimeout(() => inp.focus(), 20);
+  }
+}
+async function submitDirMkdir() {
+  const name = (document.getElementById('dirNewName').value || '').trim();
+  if (!name) { toast('请输入新目录名称', true); return; }
+  const res = await apiCmd('mkdir', { parent: dirState.path, name }, dirState.node);
+  if (res && res.ok) {
+    toggleDirMkdir(false);
+    loadDirPicker(res.path || dirState.path);
+  }
+}
+
+function closeModals(){ document.querySelectorAll('.modal-bg').forEach(m=>m.classList.remove('open')); }
+function openNewModal(){ fetchNodes().then(()=>{document.getElementById('newModal').classList.add('open');document.getElementById('newName').focus();}); }
+function openSubwinModal(mode){ const p=currentPane(); if(!p)return; subwinMode=mode; document.getElementById('subwinTitle').textContent=mode==='split_h'?'左右分屏':mode==='split_v'?'上下分屏':'新建子窗口'; document.getElementById('swNameWrap').style.display=mode==='new_window'?'block':'none'; document.getElementById('swName').value=''; document.getElementById('swCwd').value=p.cwd||''; document.getElementById('subwinModal').classList.add('open'); }
+function openRenameModal(){ const p=currentPane(); if(!p)return; document.getElementById('renameInput').value=p.session; document.getElementById('renameModal').classList.add('open'); document.getElementById('renameInput').focus(); }
+function openKillModal(){ const p=currentPane(); if(!p)return; document.getElementById('killNode').textContent=p.node_id; document.getElementById('killName').textContent=p.session; document.getElementById('killModal').classList.add('open'); }
+async function submitNewSession(){ const node=document.getElementById('newNode').value||'local'; const d=await apiCmd('new_session',{name:document.getElementById('newName').value.trim(),tool:document.getElementById('newTool').value,cwd:document.getElementById('newCwd').value.trim()},node); if(d&&d.ok){closeModals();document.getElementById('newName').value='';setTimeout(fetchPanes,700);} }
+async function submitSubwin(){ const p=currentPane(); if(!p)return; const tool=document.getElementById('swTool').value, cwd=document.getElementById('swCwd').value.trim(); const d=subwinMode==='new_window'?await apiCmd('new_window',{session:p.session,window_name:document.getElementById('swName').value.trim(),tool,cwd}):await apiCmd('split_pane',{target:p.pane_id,direction:subwinMode==='split_v'?'v':'h',tool,cwd}); if(d&&d.ok){closeModals();setTimeout(async()=>{await fetchPanes();if(d.pane_id)selectPane(`${p.node_id}::${d.pane_id}`);},600);} }
+async function zoomCurrentPane(){ const p=currentPane(); if(!p)return; await apiCmd('zoom_pane',{target:p.pane_id}); setTimeout(()=>fetchTail(false),300); }
+async function killCurrentPane(){ const p=currentPane(); if(!p)return; const sibs=allSessionPanes.filter(x=>x.node_id===p.node_id&&x.session===p.session); if(!confirm(`确认关闭 ${sibs.length<=1?'整个会话 '+p.session:'子窗格 '+p.pane_id}？`))return; const d=await apiCmd('kill_pane',{target:p.pane_id}); if(d&&d.ok){selectedKey=null;setTimeout(async()=>{await fetchPanes();const r=allSessionPanes.find(x=>x.node_id===p.node_id&&x.session===p.session);if(r)selectPane(r.remote_key);},500);} }
+async function submitRename(){ const p=currentPane(); if(!p)return; const d=await apiCmd('rename_session',{old_name:p.session,new_name:document.getElementById('renameInput').value.trim()}); if(d&&d.ok){closeModals();setTimeout(fetchPanes,500);} }
+async function submitKill(){ const p=currentPane(); if(!p)return; const d=await apiCmd('kill_session',{session:p.session}); if(d&&d.ok){closeModals();selectedKey=null;mobileBackToList();setTimeout(fetchPanes,500);} }
+async function logout(){ await fetch('/api/auth/logout',{method:'POST'}); window.location.href='/login'; }
+
+let promptHistMap = {};
+try { promptHistMap = JSON.parse(localStorage.getItem('aip_prompt_hist') || '{}') || {}; } catch (e) { promptHistMap = {}; }
+let lastTranscriptUserMsgs = [], histIdx = -1, histDraft = '', histItems = [];
+let lastTranscriptPrompts = [], activePromptIdx = -1, pendingJumpIdx = null, lastPromptsSig = '';
+let promptsPanelOpen = (function(){ try { return localStorage.getItem('ai_panel_prompts_open') !== '0'; } catch (_) { return true; } })();
+let currentInteractivePrompt = null, currentInteractiveKey = '', lastInteractiveSig = '', ipBusy = false, ipProbeTs = 0, ipProbeSeq = 0;
+
+function dedupeRepeatedTextClient(parts) {
+  const cleaned = parts.map(p => String(p||'').replace(/\s+/g,' ').trim()).filter(Boolean);
+  if (!cleaned.length) return '';
+  const n = cleaned.length;
+  if (n >= 2 && n % 2 === 0 && cleaned.slice(0, n/2).join('\n') === cleaned.slice(n/2).join('\n')) {
+    return cleaned.slice(0, n/2).join(' ');
+  }
+  const joined = cleaned.join(' ');
+  const words = joined.split(' ');
+  if (words.length >= 4 && words.length % 2 === 0) {
+    const h = words.length / 2;
+    if (words.slice(0, h).join(' ') === words.slice(h).join(' ')) return words.slice(0, h).join(' ');
+  }
+  return joined;
+}
+function parseInteractivePromptClient(rawText) {
+  if (!rawText) return null;
+  const lines = String(rawText).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').split(/\r?\n/);
+  const nonEmpty = lines.map(l => l.replace(/\s+$/,'')).filter(l => l.trim());
+  if (!nonEmpty.length) return null;
+  const tailStr = nonEmpty.slice(-36).join('\n');
+  if (/>\s*_?\s*Session status\b|←\/→\s*tabs\b.*esc\s+close|Context window:\s*\[|Weekly limit:\s*\[/i.test(tailStr)) return null;
+  const win = lines.slice(-45);
+  let block = win;
+  for (let i = win.length - 1; i >= 0; i--) {
+    const st = win[i].trim();
+    if (st.length >= 20 && /^[─━═\-]+$/.test(st)) { block = win.slice(i + 1); break; }
+  }
+  const blockText = block.join('\n');
+  const hasHint = /↑\s*\/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*\/\s*→\s+to\s+(?:adjust|change|select|cycle)|enter to (?:confirm|submit|select)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model/i.test(blockText);
+  if (!hasHint && !/do you trust the contents of this project|do you want to (?:proceed|continue|run|allow)/i.test(blockText)) return null;
+  let title = '', question = '', hint = '', hasSubmit = false, hasLr = /←\s*\/\s*→|left\/right/i.test(blockText), multi = false, cursorIdx = -1;
+  const options = [];
+  const optRe = /^\s*([❯>›])?\s*(\d+)\.\s*(\[[\s✔✓xX]\])?\s*(.+)$/;
+  const submitRe = /^\s*([❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$/i;
+  const trustRe = /^\s*([❯>›])?\s*((?:Yes,.*|No,.*))$/i;
+  const hintRe = /↑\s*\/\s*↓|←\s*\/\s*→|enter to (?:confirm|submit|select)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm/i;
+  const titleRe = /^\s*((?:Ask\s*[·•]\s*Question\s+\d+|Select\s+model|Choose\s+(?:the\s+)?(?:default\s+)?model).*?)\s*$/i;
+  let curParts = [];
+  const flush = () => {
+    if (options.length && curParts.length) options[options.length - 1].label = dedupeRepeatedTextClient(curParts).slice(0, 240);
+    curParts = [];
+  };
+  for (const ln of block) {
+    const st = ln.trim();
+    if (!st) continue;
+    if (hintRe.test(st)) { flush(); hint = st.slice(0, 160); continue; }
+    const mt = st.match(titleRe);
+    if (mt && !options.length) { title = mt[1].trim(); continue; }
+    const ms = ln.match(submitRe);
+    if (ms && options.length) { flush(); hasSubmit = true; if (ms[1]) cursorIdx = options.length; continue; }
+    const mo = ln.match(optRe);
+    if (mo) {
+      flush();
+      const chk = mo[3] || '';
+      const isChecked = !!(chk && /[✔✓xX]/.test(chk));
+      if (chk) multi = true;
+      const isCur = !!mo[1];
+      if (isCur) cursorIdx = options.length;
+      options.push({ num: Number(mo[2]), label: '', checked: isChecked, selected: isCur });
+      curParts = [mo[4].trim()];
+      continue;
+    }
+    if (options.length && !hasSubmit && /^\s{3,}|\t/.test(ln)) { curParts.push(st); continue; }
+    if (!options.length && !question) question = st.slice(0, 200);
+    else if (!options.length && question && st !== title) question = (question + ' ' + st).slice(0, 240);
+  }
+  flush();
+  if (!options.length) {
+    for (const ln of block) {
+      const m = ln.match(trustRe);
+      if (m) {
+        const isCur = !!m[1];
+        if (isCur) cursorIdx = options.length;
+        options.push({ num: options.length + 1, label: m[2].trim().slice(0, 180), checked: false, selected: isCur });
+      }
+    }
+  }
+  if (!options.length) return null;
+  if (!multi && /多选|multiple/i.test(question)) multi = true;
+  return { kind: /model/i.test(title) ? 'model_picker' : ((title || hasSubmit || multi) ? 'ask_question' : 'choice'), title: title || '等待选择', question, multi, has_submit: hasSubmit, has_lr: hasLr, cursor_idx: cursorIdx, options, hint };
+}
+async function probeInteractivePromptFromTail(p) {
+  if (!p) return;
+  const key = p.remote_key;
+  if (key !== selectedKey) return;
+  if (Date.now() - ipProbeTs < 4000) return;
+  ipProbeTs = Date.now();
+  const pSeq = ++ipProbeSeq;
+  const data = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=50`);
+  if (!data || !data.ok || pSeq !== ipProbeSeq || selectedKey !== key) return;
+  lastPlainTail = data.text || '';
+  renderInteractivePrompt(parseInteractivePromptClient(lastPlainTail), key);
+}
+function renderInteractivePrompt(ip, ownerKey) {
+  const card = document.getElementById('interactivePromptCard');
+  if (!card) return;
+  const boundKey = (ownerKey !== undefined && ownerKey !== null) ? String(ownerKey) : String(selectedKey || '');
+  // Strictly refuse to render stale prompts belonging to a different session.
+  if (boundKey && selectedKey && boundKey !== selectedKey) return;
+  if (!ip || !ip.options || !ip.options.length || !boundKey) {
+    currentInteractivePrompt = null;
+    currentInteractiveKey = '';
+    if (lastInteractiveSig !== '') { card.classList.remove('open'); card.innerHTML = ''; card.removeAttribute('data-owner-key'); lastInteractiveSig = ''; }
+    return;
+  }
+  currentInteractivePrompt = ip;
+  currentInteractiveKey = boundKey;
+  card.setAttribute('data-owner-key', boundKey);
+  const canShow = activeTab === 'transcript' || activeTab === 'tail';
+  const sig = JSON.stringify([boundKey, ip.title, ip.question, ip.cursor_idx, ip.has_submit, ip.options.map(o => [o.num, o.checked, o.selected, o.label.slice(0, 60)])]);
+  if (sig === lastInteractiveSig) { card.classList.toggle('open', canShow); return; }
+  lastInteractiveSig = sig;
+  const escKey = esc(boundKey);
+  const optsHtml = ip.options.map((o, i) => {
+    const isFocused = ip.cursor_idx === i || o.selected;
+    const mark = ip.multi ? (o.checked ? '[✓]' : '[ ]') : `${o.num}.`;
+    return `<button type="button" class="ip-opt${o.checked?' checked':''}${isFocused?' focused':''}" onclick="chooseInteractiveOption(${i},'${escKey}')" title="点击选中/切换第 ${o.num} 项"><span class="ip-opt-mark">${isFocused?'❯ ':'  '}${esc(mark)}</span><span class="ip-opt-text">${esc(o.label)}</span></button>`;
+  }).join('');
+  const subBtn = ip.has_submit
+    ? `<button type="button" class="btn btn-sm btn-primary" onclick="submitInteractivePrompt('${escKey}')">${ip.cursor_idx === ip.options.length ? '❯ ' : ''}提交 Submit</button>`
+    : '';
+  card.innerHTML = `<div class="ip-inner">
+    <div class="ip-head">
+      <span class="ip-title"><span class="dot waiting_input"></span>${esc(ip.title || '等待选择')}${ip.multi?' · 可多选':''}</span>
+      <div class="row" style="gap:4px">
+        <button type="button" class="kbtn" onclick="sendInteractiveKey('up','${escKey}')" title="上移">↑</button>
+        <button type="button" class="kbtn" onclick="sendInteractiveKey('down','${escKey}')" title="下移">↓</button>
+        ${ip.has_lr ? `<button type="button" class="kbtn" onclick="sendInteractiveKey('left','${escKey}')" title="左/降低强度">←</button><button type="button" class="kbtn" onclick="sendInteractiveKey('right','${escKey}')" title="右/提高强度">→</button>` : ''}
+        <button type="button" class="kbtn" onclick="sendInteractiveKey('space','${escKey}')" title="空格切换">Space</button>
+        <button type="button" class="kbtn" onclick="sendInteractiveKey('enter','${escKey}')" title="回车确认">Enter</button>
+        <button type="button" class="kbtn" onclick="sendInteractiveKey('esc','${escKey}')" title="取消">Esc</button>
+      </div>
+    </div>
+    ${ip.question ? `<div class="ip-q">${esc(ip.question)}</div>` : ''}
+    <div class="ip-opts">${optsHtml}</div>
+    <div class="ip-actions">
+      <span class="ip-hint">${esc(ip.hint || '点击选项即可远程操控终端菜单')}</span>
+      <div class="row" style="gap:6px">${subBtn}<button type="button" class="btn btn-sm" onclick="sendInteractiveKey('esc','${escKey}')">取消</button></div>
+    </div>
+  </div>`;
+  card.classList.toggle('open', canShow);
+}
+async function sendKeySeq(keys, ownerKey) {
+  const p = currentPane();
+  if (!p || ipBusy) return;
+  const targetKey = p.remote_key;
+  if (ownerKey && ownerKey !== targetKey) { toast('会话已切换，已取消过期选项操作', true); return; }
+  if (currentInteractiveKey && currentInteractiveKey !== targetKey) { toast('选项与当前会话不匹配，已刷新', true); renderInteractivePrompt(null, ''); return; }
+  const targetNode = p.node_id, targetPane = p.pane_id;
+  ipBusy = true;
+  try {
+    for (let i = 0; i < keys.length; i++) {
+      if (selectedKey !== targetKey) break;
+      await apiCmd('send_key', { target: targetPane, key: keys[i] }, targetNode, true);
+      if (i + 1 < keys.length) await new Promise(r => setTimeout(r, 70));
+    }
+    if (selectedKey !== targetKey) return;
+    ipProbeTs = 0;
+    fastPollUntil = Date.now() + 6000;
+    setTimeout(() => {
+      if (selectedKey !== targetKey) return;
+      if (activeTab === 'tail') fetchTail(false);
+      else if (activeTab === 'transcript') fetchTranscript(true);
+      fetchPanes();
+    }, 260);
+    setTimeout(() => {
+      if (selectedKey !== targetKey) return;
+      ipProbeTs = 0;
+      if (activeTab === 'transcript') fetchTranscript(true);
+      else if (activeTab === 'tail') fetchTail(false);
+    }, 800);
+  } finally {
+    ipBusy = false;
+  }
+}
+async function sendInteractiveKey(k, ownerKey) { await sendKeySeq([k], ownerKey); }
+async function chooseInteractiveOption(idx, ownerKey) {
+  const p = currentPane();
+  if (!p || !currentInteractivePrompt || currentInteractiveKey !== p.remote_key) return;
+  if (ownerKey && ownerKey !== p.remote_key) return;
+  const ip = currentInteractivePrompt;
+  if (!ip.options || idx < 0 || idx >= ip.options.length) return;
+  if (ip.cursor_idx >= 0) {
+    const delta = idx - ip.cursor_idx;
+    const keys = [];
+    const dir = delta > 0 ? 'down' : 'up';
+    for (let i = 0; i < Math.abs(delta); i++) keys.push(dir);
+    keys.push('enter');
+    await sendKeySeq(keys, p.remote_key);
+  } else {
+    const num = String(ip.options[idx].num);
+    if (/^[1-9]$/.test(num)) await sendKeySeq([num], p.remote_key);
+    else toast('未能识别当前光标位置，请用卡片右上角 ↑/↓/Enter 操作', true);
+  }
+}
+async function submitInteractivePrompt(ownerKey) {
+  const p = currentPane();
+  if (!p || !currentInteractivePrompt || currentInteractiveKey !== p.remote_key) return;
+  if (ownerKey && ownerKey !== p.remote_key) return;
+  const ip = currentInteractivePrompt;
+  if (!ip.options) return;
+  if (ip.cursor_idx >= 0 && ip.has_submit) {
+    const delta = ip.options.length - ip.cursor_idx;
+    const keys = [];
+    const dir = delta > 0 ? 'down' : 'up';
+    for (let i = 0; i < Math.abs(delta); i++) keys.push(dir);
+    keys.push('enter');
+    await sendKeySeq(keys, p.remote_key);
+  } else {
+    await sendKeySeq(['enter'], p.remote_key);
+  }
+}
+function pushPromptHistory(key, text) {
+  const t = String(text || '').trim();
+  if (!key || !t) return;
+  const arr = Array.isArray(promptHistMap[key]) ? promptHistMap[key] : [];
+  const filtered = arr.filter(x => x !== t);
+  filtered.unshift(t);
+  promptHistMap[key] = filtered.slice(0, 40);
+  try { localStorage.setItem('aip_prompt_hist', JSON.stringify(promptHistMap)); } catch (e) {}
+}
+function buildRecallItems(p) {
+  if (!p) return [];
+  const out = [], seen = new Set();
+  const push = (text, meta) => {
+    const t = String(text || '').trim();
+    if (!t || seen.has(t)) return;
+    seen.add(t);
+    out.push({ text: t, meta: meta || '' });
+  };
+  // 1. Unsent/pending queued messages first (newest first).
+  panePendingQueue(p).slice().reverse().forEach(it => push(it.text, `未发送 #${it.id}`));
+  // 2. Sent commands recorded in browser history for this session.
+  (Array.isArray(promptHistMap[p.remote_key]) ? promptHistMap[p.remote_key] : []).forEach(t => push(t, ''));
+  // 3. Fallback: recent user messages from live transcript.
+  lastTranscriptUserMsgs.forEach(t => push(t, ''));
+  return out;
+}
+
+const sendTa = document.getElementById('sendText');
+function autoSizeComposer() {
+  if (!sendTa) return;
+  const isMob = window.matchMedia && window.matchMedia('(max-width: 860px)').matches;
+  const minH = isMob ? 46 : 44, maxH = isMob ? 120 : 160;
+  sendTa.style.height = minH + 'px';
+  if (sendTa.value && sendTa.scrollHeight > minH) {
+    sendTa.style.height = Math.min(sendTa.scrollHeight, maxH) + 'px';
+  }
+}
+let mdPreviewOn = false;
+let mdBarOpen = (function(){ try { return localStorage.getItem('aip_md_bar') === '1'; } catch (_) { return false; } })();
+function applyMdBarState() {
+  const bar = document.getElementById('mdToolbar');
+  const btn = document.getElementById('mdToggleBarBtn');
+  if (bar) bar.classList.toggle('open', mdBarOpen);
+  if (btn) btn.classList.toggle('btn-active', mdBarOpen || mdPreviewOn);
+}
+function toggleMdToolbar() {
+  mdBarOpen = !mdBarOpen;
+  try { localStorage.setItem('aip_md_bar', mdBarOpen ? '1' : '0'); } catch (_) {}
+  if (typeof syncPrefsPatch === 'function') syncPrefsPatch({ md_bar: mdBarOpen ? 1 : 0 });
+  if (!mdBarOpen && mdPreviewOn) setMdPreview(false);
+  applyMdBarState();
+}
+function setMdPreview(on) {
+  mdPreviewOn = !!on;
+  const pv = document.getElementById('sendPreview');
+  const pb = document.getElementById('mdPreviewBtn');
+  if (!sendTa || !pv) return;
+  if (mdPreviewOn) {
+    const raw = sendTa.value || '';
+    pv.innerHTML = raw.trim() ? renderMarkdownRich(raw, true) : '<span class="composer-preview-empty">暂无内容，点击此处继续输入 Markdown…</span>';
+    sendTa.style.display = 'none';
+    pv.style.display = 'block';
+    if (pb) { pb.classList.add('active'); pb.textContent = '编辑'; }
+  } else {
+    pv.style.display = 'none';
+    sendTa.style.display = 'block';
+    if (pb) { pb.classList.remove('active'); pb.textContent = '预览'; }
+    autoSizeComposer();
+    try { sendTa.focus(); } catch (_) {}
+  }
+  applyMdBarState();
+}
+function toggleMdPreview() { setMdPreview(!mdPreviewOn); }
+function mdReplaceRange(start, end, text, selStart, selEnd) {
+  if (!sendTa) return;
+  if (mdPreviewOn) setMdPreview(false);
+  const val = sendTa.value;
+  sendTa.value = val.slice(0, start) + text + val.slice(end);
+  sendTa.setSelectionRange(selStart, selEnd);
+  histIdx = -1; autoSizeComposer(); updateAutocomplete();
+  sendTa.focus();
+}
+function mdWrap(pre, suf) {
+  if (!sendTa) return;
+  const s = sendTa.selectionStart || 0, e = sendTa.selectionEnd || 0;
+  const val = sendTa.value, sel = val.slice(s, e);
+  // Toggle off if already wrapped
+  if (s >= pre.length && val.slice(s - pre.length, s) === pre && val.slice(e, e + suf.length) === suf) {
+    mdReplaceRange(s - pre.length, e + suf.length, sel, s - pre.length, e - pre.length);
+    return;
+  }
+  const rep = pre + sel + suf;
+  if (sel) mdReplaceRange(s, e, rep, s + pre.length, s + pre.length + sel.length);
+  else mdReplaceRange(s, e, rep, s + pre.length, s + pre.length);
+}
+function mdCodeBlock() {
+  if (!sendTa) return;
+  const s = sendTa.selectionStart || 0, e = sendTa.selectionEnd || 0;
+  const val = sendTa.value, sel = val.slice(s, e);
+  const needNl = s > 0 && val[s - 1] !== '\n' ? '\n' : '';
+  const body = sel || '';
+  const rep = needNl + '```\n' + body + '\n```';
+  const cur = s + needNl.length + 4;
+  mdReplaceRange(s, e, rep, cur, cur + body.length);
+}
+function mdPrefix(prefix) {
+  if (!sendTa) return;
+  const s = sendTa.selectionStart || 0, e = sendTa.selectionEnd || 0;
+  const val = sendTa.value;
+  const lineStart = val.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
+  let lineEnd = val.indexOf('\n', e);
+  if (lineEnd === -1) lineEnd = val.length;
+  const chunk = val.slice(lineStart, lineEnd);
+  const lines = chunk.split('\n');
+  const next = lines.map((ln, idx) => {
+    if (prefix === '1. ') return `${idx + 1}. ` + ln.replace(/^\d+\.\s+/, '');
+    if (ln.startsWith(prefix)) return ln.slice(prefix.length);
+    return prefix + ln;
+  }).join('\n');
+  mdReplaceRange(lineStart, lineEnd, next, lineStart, lineStart + next.length);
+}
+function mdInsertLink() {
+  if (!sendTa) return;
+  const s = sendTa.selectionStart || 0, e = sendTa.selectionEnd || 0;
+  const sel = sendTa.value.slice(s, e);
+  if (/^https?:\/\/\S+$/i.test(sel.trim())) {
+    const rep = `[链接](${sel.trim()})`;
+    mdReplaceRange(s, e, rep, s + 1, s + 3);
+  } else {
+    const label = sel || '文字';
+    const rep = `[${label}](https://)`;
+    const urlStart = s + label.length + 3;
+    mdReplaceRange(s, e, rep, urlStart, urlStart + 8);
+  }
+}
+applyMdBarState();
+
+sendTa.addEventListener('input', () => { histIdx = -1; autoSizeComposer(); updateAutocomplete(); });
+sendTa.addEventListener('paste', (e) => {
+  const s = sendTa.selectionStart || 0, end = sendTa.selectionEnd || 0;
+  if (s === end) return;
+  const cd = e.clipboardData || window.clipboardData;
+  if (!cd) return;
+  const pasted = (cd.getData('text') || '').trim();
+  if (/^https?:\/\/\S+$/i.test(pasted)) {
+    const sel = sendTa.value.slice(s, end);
+    if (!/[\r\n]/.test(sel)) {
+      e.preventDefault();
+      mdReplaceRange(s, end, `[${sel}](${pasted})`, s, s + sel.length + pasted.length + 4);
+    }
+  }
+});
+sendTa.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { closeAc(); if (mdPreviewOn) setMdPreview(false); return; }
+  if (e.isComposing || e.keyCode === 229) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (k === 'b' && !e.shiftKey) { e.preventDefault(); mdWrap('**', '**'); return; }
+    if (k === 'i' && !e.shiftKey) { e.preventDefault(); mdWrap('*', '*'); return; }
+    if (k === 'e' && !e.shiftKey) { e.preventDefault(); mdWrap('`', '`'); return; }
+    if (k === 'k' && !e.shiftKey) {
+      e.preventDefault();
+      if ((sendTa.selectionEnd || 0) > (sendTa.selectionStart || 0)) mdInsertLink();
+      else openCmdPalette();
+      return;
+    }
+    if (k === 'p' && e.shiftKey) { e.preventDefault(); toggleMdPreview(); return; }
+  }
+  // Tab / Shift+Tab 2-space indent inside Markdown input
+  if (e.key === 'Tab' && !mod && !e.altKey) {
+    e.preventDefault();
+    const s = sendTa.selectionStart || 0, end = sendTa.selectionEnd || 0;
+    const val = sendTa.value;
+    if (e.shiftKey) {
+      const lineStart = val.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
+      const lineEnd = val.indexOf('\n', end);
+      const endPos = lineEnd === -1 ? val.length : lineEnd;
+      const lines = val.slice(lineStart, endPos).split('\n');
+      const next = lines.map(ln => ln.replace(/^ {1,2}/, '')).join('\n');
+      mdReplaceRange(lineStart, endPos, next, lineStart, lineStart + next.length);
+    } else if (s === end) {
+      mdReplaceRange(s, end, '  ', s + 2, s + 2);
+    } else {
+      const lineStart = val.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
+      const lineEnd = val.indexOf('\n', end);
+      const endPos = lineEnd === -1 ? val.length : lineEnd;
+      const lines = val.slice(lineStart, endPos).split('\n');
+      const next = lines.map(ln => '  ' + ln).join('\n');
+      mdReplaceRange(lineStart, endPos, next, lineStart, lineStart + next.length);
+    }
+    return;
+  }
+  // Smart wrap when typing Markdown delimiters over a selection
+  if (!mod && !e.altKey && (sendTa.selectionEnd || 0) > (sendTa.selectionStart || 0)) {
+    const pairMap = { '`': '`', '*': '*', '~': '~', '(': ')', '[': ']', '"': '"' };
+    if (pairMap[e.key]) {
+      e.preventDefault();
+      mdWrap(e.key, pairMap[e.key]);
+      return;
+    }
+  }
+  // Shift+Enter smart Markdown list / blockquote continuation
+  if (e.key === 'Enter' && e.shiftKey) {
+    const s = sendTa.selectionStart || 0, end = sendTa.selectionEnd || 0;
+    if (s === end) {
+      const val = sendTa.value;
+      const lineStart = val.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
+      const before = val.slice(lineStart, s);
+      const mt = before.match(/^(\s*)(- \[[ xX]\] |[-*+] |\d+\. |>\s?)(.*)$/);
+      if (mt) {
+        e.preventDefault();
+        const indent = mt[1], marker = mt[2], rest = mt[3];
+        if (!rest.trim()) {
+          // Empty list item: exit list cleanly
+          mdReplaceRange(lineStart, s, indent, lineStart + indent.length, lineStart + indent.length);
+        } else {
+          let nextMarker = marker;
+          if (/^- \[[ xX]\] $/.test(marker)) nextMarker = '- [ ] ';
+          else if (/^\d+\. $/.test(marker)) nextMarker = (parseInt(marker, 10) + 1) + '. ';
+          const ins = '\n' + indent + nextMarker;
+          mdReplaceRange(s, end, ins, s + ins.length, s + ins.length);
+        }
+        return;
+      }
+    }
+  }
+  if (e.key === 'ArrowUp' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+    const beforeCaret = sendTa.value.slice(0, sendTa.selectionStart || 0);
+    if (histIdx >= 0 || !sendTa.value || beforeCaret.indexOf('\n') === -1) {
+      const p = currentPane();
+      if (histIdx < 0) {
+        histDraft = sendTa.value;
+        histItems = buildRecallItems(p);
+      }
+      if (histItems.length && histIdx + 1 < histItems.length) {
+        e.preventDefault();
+        histIdx++;
+        const item = histItems[histIdx];
+        sendTa.value = item.text;
+        autoSizeComposer();
+        sendTa.setSelectionRange(item.text.length, item.text.length);
+        closeAc();
+        if (item.meta) toast(`已召回 ${item.meta}`);
+      }
+      return;
+    }
+  }
+  if (e.key === 'ArrowDown' && histIdx >= 0 && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+    const afterCaret = sendTa.value.slice(sendTa.selectionEnd || 0);
+    if (afterCaret.indexOf('\n') === -1) {
+      e.preventDefault();
+      histIdx--;
+      const nextVal = histIdx >= 0 ? histItems[histIdx].text : histDraft;
+      sendTa.value = nextVal;
+      autoSizeComposer();
+      sendTa.setSelectionRange(nextVal.length, nextVal.length);
+      closeAc();
+      return;
+    }
+  }
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendPrompt();
+  }
+});
+
+function quickFilterStatus(st) {
+  const el = document.getElementById('statusFilter');
+  if (!el) return;
+  el.value = (el.value === st) ? 'all' : st;
+  renderList();
+}
+document.querySelectorAll('.modal-bg').forEach(bg => {
+  bg.addEventListener('click', (e) => {
+    if (e.target !== bg) return;
+    if (bg.id === 'dirModal') closeDirPicker();
+    else closeModals();
+  });
+});
+document.getElementById('dirPathInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); dirJumpInput(); }
+});
+document.getElementById('dirNewName').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); submitDirMkdir(); }
+});
+document.getElementById('modelCustomInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); switchCustomModel(); }
+  else if (e.key === 'Escape') { e.preventDefault(); closeModelPop(); }
+});
+document.getElementById('modelSearchInput').addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (!modelFlatItems.length) return;
+    modelKbIdx = Math.min(modelFlatItems.length - 1, modelKbIdx + 1);
+    hoverModelFlat(modelKbIdx);
+    const el = document.querySelector(`.mp-item[data-mp-idx="${modelKbIdx}"]`);
+    if (el) el.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!modelFlatItems.length) return;
+    modelKbIdx = Math.max(0, modelKbIdx - 1);
+    hoverModelFlat(modelKbIdx);
+    const el = document.querySelector(`.mp-item[data-mp-idx="${modelKbIdx}"]`);
+    if (el) el.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (modelKbIdx >= 0 && modelKbIdx < modelFlatItems.length) selectModelFlat(modelKbIdx);
+    else if (modelFlatItems.length) selectModelFlat(0);
+    else {
+      const q = (e.target.value || '').trim();
+      if (q) applySwitchModel(q);
+    }
+  } else if (e.key === 'Escape') {
+    e.preventDefault(); closeModelPop();
+  }
+});
+window.addEventListener('resize', () => {
+  const pop = document.getElementById('modelPop');
+  if (pop && pop.classList.contains('open')) positionModelPop();
+});
+document.addEventListener('click', (e) => {
+  const tm = document.getElementById('themeMenu');
+  if (tm && tm.classList.contains('open') && !e.target.closest('.theme-wrap')) closeThemeMenu();
+  const fm = document.getElementById('fontMenu');
+  if (fm && fm.classList.contains('open') && !e.target.closest('.font-wrap')) closeFontMenu();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.altKey && !e.shiftKey && !e.isComposing) {
+    const k = String(e.key || '').toLowerCase();
+    if (k === 'k') { e.preventDefault(); openCmdPalette(); return; }
+    if (k === 'f' && activeTab === 'tail' && selectedKey) { e.preventDefault(); openTermSearch(); return; }
+  }
+  if (e.key === 'Escape') {
+    const cp = document.getElementById('cmdPalette');
+    if (cp && cp.classList.contains('open')) { closeCmdPalette(); return; }
+    if (document.getElementById('fontMenu') && document.getElementById('fontMenu').classList.contains('open')) { closeFontMenu(); return; }
+    if (document.getElementById('themeMenu') && document.getElementById('themeMenu').classList.contains('open')) { closeThemeMenu(); return; }
+    if (document.getElementById('modelPop').classList.contains('open')) { closeModelPop(); return; }
+    if (document.getElementById('dirModal').classList.contains('open')) { closeDirPicker(); return; }
+    if (termSearchOpen && activeTab === 'tail') { closeTermSearch(); return; }
+    closeModals(); closeMoreMenu(); closeAc();
+  }
+});
+

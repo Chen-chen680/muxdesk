@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=42"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muxdesk"
+version = "0.2.9"
+description = "Zero-dependency tmux mission control for AI coding CLIs (Claude Code, Codex, agy, Cursor Agent)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.7"
+dependencies = []
+keywords = ["tmux", "ai-agents", "claude-code", "codex", "devtools", "self-hosted"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX",
+  "Topic :: Software Development :: User Interfaces",
+]
+
+[project.scripts]
+muxdesk = "ai_panel.__main__:main"
+ai-panel = "ai_panel.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["ai_panel*"]
+
+[tool.setuptools.package-data]
+ai_panel = ["web_assets/*", "web_assets/js/*"]

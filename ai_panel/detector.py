@@ -17,9 +17,11 @@ WAITING_PATTERNS = [
     re.compile(r"approve this|approve\s*\?|waiting for (?:approval|confirmation|input|response)", re.IGNORECASE),
     re.compile(r"press enter to continue|press any key", re.IGNORECASE),
     re.compile(r"select an option|enter your choice|choose an option", re.IGNORECASE),
-    re.compile(r"esc to cancel.*enter to (?:confirm|submit|select)|use arrow keys to (?:select|choose)", re.IGNORECASE),
+    re.compile(r"select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model", re.IGNORECASE),
+    re.compile(r"esc to (?:cancel|exit|go back).*enter to (?:confirm|submit|select)|use arrow keys to (?:select|choose)", re.IGNORECASE),
     re.compile(r"enter to (?:confirm|submit|select).*esc to (?:cancel|exit|go back)", re.IGNORECASE),
     re.compile(r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)", re.IGNORECASE),
+    re.compile(r"←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)", re.IGNORECASE),
     re.compile(r"space to (?:select|toggle)|tab to switch", re.IGNORECASE),
     re.compile(r"\bask\s*[·•]\s*question\s+\d+", re.IGNORECASE),
     re.compile(r"[❯>]\s+submit\b", re.IGNORECASE),
@@ -147,7 +149,7 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
     block_text = "\n".join(block)
     has_hint = bool(
         re.search(
-            r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|enter to (?:confirm|submit|select)|esc to cancel|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+",
+            r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)|enter to (?:confirm|submit|select)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model",
             block_text,
             re.IGNORECASE,
         )
@@ -160,14 +162,15 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
     hint = ""
     options: List[Dict[str, object]] = []
     has_submit = False
+    has_lr = bool(re.search(r"←\s*/\s*→|left/right", block_text, re.IGNORECASE))
     multi = False
     cursor_idx = -1
 
     opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<num>\d+)\.\s*(?:(?P<chk>\[[\s✔✓xX]\])\s*)?(?P<text>.+)$")
     submit_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$", re.IGNORECASE)
     trust_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Yes,.*|No,.*))$", re.IGNORECASE)
-    hint_re = re.compile(r"↑\s*/\s*↓|enter to (?:confirm|submit|select)|esc to cancel|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
-    title_re = re.compile(r"^\s*(Ask\s*[·•]\s*Question\s+\d+.*?)\s*$", re.IGNORECASE)
+    hint_re = re.compile(r"↑\s*/\s*↓|←\s*/\s*→|enter to (?:confirm|submit|select)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
+    title_re = re.compile(r"^\s*((?:Ask\s*[·•]\s*Question\s+\d+|Select\s+model|Choose\s+(?:the\s+)?(?:default\s+)?model).*?)\s*$", re.IGNORECASE)
 
     cur_opt_parts: List[str] = []
 
@@ -246,11 +249,12 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
         multi = True
 
     return {
-        "kind": "ask_question" if (title or has_submit or multi) else "choice",
+        "kind": "model_picker" if ("model" in title.lower()) else ("ask_question" if (title or has_submit or multi) else "choice"),
         "title": title or "等待选择",
         "question": question,
         "multi": multi,
         "has_submit": has_submit,
+        "has_lr": has_lr,
         "cursor_idx": cursor_idx,
         "options": options,
         "hint": hint,

@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111113">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<title>MuxDesk · 多机 AI 会话控制台</title>
+<style>
+/*__MUXDESK_CSS__*/
+</style>
+</head>
+<body>
+<header>
+  <div class="h-left">
+    <div class="logo">MX</div>
+    <span class="brand-title">MuxDesk</span>
+    <span class="sse-dot" id="sseDot" title="正在建立实时推送..."></span>
+    <span class="stat-strip">
+      <span class="stat-item" onclick="quickFilterStatus('waiting_input')" title="筛选等待审批"><span class="dot waiting_input"></span><span class="stat-label">待处理</span> <b id="cWait">0</b></span>
+      <span class="stat-item" onclick="quickFilterStatus('running')" title="筛选运行中"><span class="dot running"></span><span class="stat-label">运行</span> <b id="cRun">0</b></span>
+      <span class="stat-item hide-sm" onclick="quickFilterStatus('done')" title="筛选已完成"><span class="dot done"></span>完成 <b id="cDone">0</b></span>
+      <span class="stat-item hide-sm" onclick="quickFilterStatus('error')" title="筛选异常"><span class="dot error"></span>异常 <b id="cErr">0</b></span>
+    </span>
+  </div>
+  <div class="h-right">
+    <button type="button" class="btn" id="cmdKBtn" onclick="openCmdPalette()" title="命令面板 (Ctrl/Cmd+K)">
+      <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <span class="lbl-md cmd-k-tag">⌘K</span>
+    </button>
+    <button class="btn" onclick="openInboxModal()" title="待审批">
+      <svg class="ico" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+      <span class="lbl-md">待审批</span> <span class="unread-badge" id="inboxBadge" style="display:none">0</span>
+    </button>
+    <button class="btn" onclick="openNotifModal()" title="通知">
+      <svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+      <span class="lbl-md">通知</span> <span class="unread-badge" id="notifBadge" style="display:none">0</span>
+    </button>
+    <button class="btn" onclick="openNodesModal()" title="节点">
+      <svg class="ico" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
+      <span class="lbl-md">节点</span> <span id="nodeCount" style="color:var(--muted)">1</span>
+    </button>
+    <button type="button" class="btn" onclick="openFavModal()" title="收藏">
+      <span style="color:var(--wait);font-size:13px;line-height:1">★</span>
+      <span class="lbl-md">收藏</span> <span id="favCount" style="color:var(--muted);font-variant-numeric:tabular-nums">0</span>
+    </button>
+    <div class="font-wrap">
+      <button type="button" class="btn" id="fontBtn" onclick="toggleFontMenu(event)" title="字体与字号">Aa</button>
+      <div class="font-pop" id="fontMenu" role="dialog" aria-label="字体与字号">
+        <div>
+          <div class="font-sec-lbl">字体</div>
+          <div class="font-fam-grid" id="fontFamGrid"></div>
+        </div>
+        <div>
+          <div class="font-sec-lbl">字号</div>
+          <div class="font-sz-row">
+            <button type="button" class="btn btn-sm" onclick="stepFontSize(-1)">A-</button>
+            <span class="font-sz-val" id="fontSizeVal">14.5px</span>
+            <button type="button" class="btn btn-sm" onclick="stepFontSize(1)">A+</button>
+          </div>
+          <div class="font-sz-pills" id="fontSzPills"></div>
+        </div>
+      </div>
+    </div>
+    <div class="theme-wrap">
+      <button type="button" class="btn" id="themeBtn" onclick="toggleThemeMenu(event)" title="选择主题">
+        <span class="theme-swatch" id="themeSwatch"></span>
+        <span class="lbl-md" id="themeLabel">石墨</span>
+        <span style="font-size:9px;opacity:.65">▾</span>
+      </button>
+      <div class="theme-pop" id="themeMenu" role="menu"></div>
+    </div>
+    <span class="h-sep hide-sm"></span>
+    <button class="btn btn-primary" onclick="openNewModal()">
+      <svg class="ico" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      新建
+    </button>
+    <button class="btn btn-ghost hide-sm" onclick="logout()" title="退出登录" id="userLabel">退出</button>
+  </div>
+</header>
+
+<main>
+  <aside>
+    <div class="aside-tools">
+      <input class="input" id="searchInput" placeholder="搜索会话 / 标题 / 目录..." oninput="renderList()">
+      <div class="row">
+        <select class="input" id="nodeFilter" onchange="fetchPanes()" style="padding:4px 5px;font-size:11.5px"><option value="all">全部节点</option></select>
+        <select class="input" id="statusFilter" onchange="renderList()" style="padding:4px 5px;font-size:11.5px">
+          <option value="all">全部状态</option><option value="attention">需要关注</option><option value="running">运行中</option>
+          <option value="waiting_input">等待审批</option><option value="done">已完成</option><option value="error">异常</option><option value="idle">空闲</option>
+        </select>
+        <select class="input" id="toolFilter" onchange="renderList()" style="padding:4px 5px;font-size:11.5px">
+          <option value="all">工具</option><option value="claude">claude</option><option value="codex">codex</option>
+          <option value="agy">agy</option><option value="agent">agent</option>
+        </select>
+      </div>
+      <label class="chk"><input type="checkbox" id="includeAll" onchange="fetchPanes()"> 显示普通 tmux shell</label>
+    </div>
+    <div class="list" id="sessionList"></div>
+    <div class="aside-prompts" id="asidePrompts" style="display:none">
+      <div class="aside-prompts-hdr" onclick="togglePromptsPanel()" title="展开/收起当前会话提问记录">
+        <span class="p-title"><span>提问记录</span><span class="aside-prompts-cnt" id="promptCount">0</span></span>
+        <span class="aside-prompts-chev" id="promptChev">▾</span>
+      </div>
+      <div class="aside-prompts-list" id="promptList"></div>
+    </div>
+  </aside>
+
+  <section class="detail">
+    <div id="noSelect" class="empty" style="flex-direction:column;gap:12px">
+      <div style="font-size:14px;color:var(--text-soft)">选择一个会话开始查看</div>
+      <div style="font-size:12.5px;color:var(--muted)">或直接新建会话启动 Claude Code、Codex、agy</div>
+      <button class="btn btn-primary" onclick="openNewModal()">新建会话</button>
+    </div>
+    <div id="detailWrap" style="display:none;flex-direction:column;height:100%;min-height:0;overflow:hidden">
+
+      <!-- Single compact header bar -->
+      <div class="ws-bar">
+        <div class="ws-left">
+          <button class="btn btn-sm mobile-back-btn" onclick="mobileBackToList()">← 会话</button>
+          <span class="ws-title" id="dSession">-</span>
+          <span class="badge" id="dBadge">-</span>
+          <span class="tool-tag" id="dTool">-</span>
+          <span class="node-tag" id="dNode">local</span>
+          <span class="ws-meta hide-sm" id="dMeta">-</span>
+        </div>
+        <div class="ws-right">
+          <button class="btn btn-sm btn-ok" onclick="sendApprove('y')" title="批准 (y)">批准</button>
+          <button class="btn btn-sm btn-warn" onclick="sendApprove('n')" title="拒绝 (n)">拒绝</button>
+          <button class="btn btn-sm" onclick="sendCancel()" title="中断 (Ctrl-C)">中断</button>
+          <button class="btn btn-sm" id="keypadToggleBtn" onclick="toggleKeypad()" title="交互按键">按键</button>
+          <div class="menu-wrap">
+            <button class="btn btn-sm" onclick="toggleMoreMenu(event)">更多</button>
+            <div class="menu-pop" id="moreMenu">
+              <button onclick="closeMoreMenu();openSubwinModal('split_h')">左右分屏</button>
+              <button onclick="closeMoreMenu();openSubwinModal('split_v')">上下分屏</button>
+              <button onclick="closeMoreMenu();openSubwinModal('new_window')">新子窗口</button>
+              <button onclick="closeMoreMenu();zoomCurrentPane()">放大/还原</button>
+              <button id="muteBtn" onclick="closeMoreMenu();toggleMute()">静音</button>
+              <button onclick="closeMoreMenu();openHandoffModal()">交接摘要</button>
+              <button onclick="closeMoreMenu();openRenameModal()">重命名</button>
+              <button class="danger" onclick="closeMoreMenu();killCurrentPane()">关闭窗格</button>
+              <button class="danger" onclick="closeMoreMenu();openKillModal()">关闭会话</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Merged tabs + sub-window bar -->
+      <div class="tabs">
+        <div class="tab-group">
+          <div class="tab active" data-tab="transcript" onclick="switchTab('transcript')">对话</div>
+          <div class="tab" data-tab="tail" onclick="switchTab('tail')">终端</div>
+          <div class="tab" data-tab="git_diff" onclick="switchTab('git_diff')">改动</div>
+          <div class="tab" data-tab="tool_info" onclick="switchTab('tool_info')">详情</div>
+          <div class="tab" data-tab="events" onclick="switchTab('events')">日志</div>
+          <div class="tab" data-tab="queue" onclick="switchTab('queue')">队列 <span id="qCount" style="color:var(--muted)">0</span></div>
+        </div>
+        <div class="row" style="gap:6px">
+          <div class="subwin-tabs" id="subwinTabs"></div>
+          <div id="termControls" class="row" style="display:none;gap:5px;padding:4px 0">
+            <span id="dimBadge" style="font-size:11px;color:var(--muted)"></span>
+            <button class="btn btn-active" id="fitBtn" style="padding:2px 7px;font-size:11px" onclick="cycleDisplayMode()">自适应</button>
+            <select class="input" id="tailLines" onchange="fetchTail(false)" style="width:auto;padding:2px 5px;font-size:11px">
+              <option value="80">80行</option><option value="160" selected>160行</option>
+              <option value="300">300行</option><option value="500">500行</option>
+            </select>
+            <button class="btn" id="termFindBtn" style="padding:2px 7px;font-size:11px" onclick="toggleTermSearch()" title="在终端输出中查找 (Ctrl/Cmd+F)">查找</button>
+            <button class="btn" style="padding:2px 7px;font-size:11px" onclick="copyPlainTail()">复制</button>
+          </div>
+          <button class="btn" style="padding:2px 7px;font-size:11px" onclick="refreshActiveTab()">刷新</button>
+        </div>
+      </div>
+
+      <!-- Reading-first viewport with floating jump button -->
+      <div class="viewer-wrap">
+        <div class="term-search-bar" id="termSearchBar">
+          <input class="input" id="termSearchInput" placeholder="查找终端文本..." oninput="applyTermSearch(true)">
+          <span class="term-search-cnt" id="termSearchCnt">0/0</span>
+          <button type="button" class="btn btn-sm" onclick="stepTermSearch(-1)" title="上一个 (Shift+Enter)">↑</button>
+          <button type="button" class="btn btn-sm" onclick="stepTermSearch(1)" title="下一个 (Enter)">↓</button>
+          <button type="button" class="btn btn-sm" onclick="closeTermSearch()" title="关闭 (Esc)">✕</button>
+        </div>
+        <div class="viewer" id="viewerArea">
+          <div id="transcriptBox" class="chat-stream"></div>
+          <pre class="term" id="tailPre" style="display:none"></pre>
+          <div id="gitDiffBox" style="display:none"></div>
+          <div id="toolInfoBox" style="display:none"></div>
+          <div id="eventsBox" style="display:none"></div>
+          <div id="queueBox" style="display:none"></div>
+        </div>
+        <button class="jump-bottom" id="jumpBottomBtn" onclick="jumpToBottom()">↓ 回到最新</button>
+      </div>
+
+      <!-- Interactive option picker card (Ask · Question / numbered menus / trust prompts) -->
+      <div class="ip-card" id="interactivePromptCard"></div>
+
+      <!-- Collapsible interactive keypad -->
+      <div class="keypad-bar" id="keypadBar">
+        <span id="toolShortcuts" class="row" style="gap:4px;flex-wrap:wrap"></span>
+        <span style="color:#2a3952">|</span>
+        <button class="kbtn" onclick="sendKey('up')">↑</button>
+        <button class="kbtn" onclick="sendKey('down')">↓</button>
+        <button class="kbtn" onclick="sendKey('left')">←</button>
+        <button class="kbtn" onclick="sendKey('right')">→</button>
+        <button class="kbtn" onclick="sendKey('pgup')">PgUp</button>
+        <button class="kbtn" onclick="sendKey('pgdn')">PgDn</button>
+        <button class="kbtn" onclick="sendKey('end')">End</button>
+        <button class="kbtn" onclick="sendKey('space')">Space</button>
+        <button class="kbtn" onclick="sendKey('enter')">Enter</button>
+        <button class="kbtn" onclick="sendKey('tab')">Tab</button>
+        <button class="kbtn" onclick="sendKey('esc')">Esc</button>
+        <button class="kbtn" onclick="sendKey('1')">1</button>
+        <button class="kbtn" onclick="sendKey('2')">2</button>
+        <button class="kbtn" onclick="sendKey('3')">3</button>
+        <button class="kbtn" onclick="sendKey('4')">4</button>
+        <button class="kbtn" onclick="sendKey('5')">5</button>
+      </div>
+
+      <!-- Sleek compact composer -->
+      <div class="composer">
+        <div class="ac-pop" id="acPop"></div>
+        <div class="composer-box">
+          <div class="md-toolbar" id="mdToolbar">
+            <button type="button" class="md-tbtn" onclick="mdWrap('**','**')" title="加粗 (Ctrl/Cmd+B)"><b>B</b></button>
+            <button type="button" class="md-tbtn" onclick="mdWrap('*','*')" title="斜体 (Ctrl/Cmd+I)"><i>I</i></button>
+            <button type="button" class="md-tbtn" onclick="mdWrap('`','`')" title="行内代码 (Ctrl/Cmd+E)">&lt;/&gt;</button>
+            <button type="button" class="md-tbtn" onclick="mdCodeBlock()" title="代码块">```</button>
+            <button type="button" class="md-tbtn" onclick="mdPrefix('- ')" title="无序列表">- 列表</button>
+            <button type="button" class="md-tbtn" onclick="mdPrefix('1. ')" title="有序列表">1.</button>
+            <button type="button" class="md-tbtn" onclick="mdPrefix('- [ ] ')" title="任务列表">☐</button>
+            <button type="button" class="md-tbtn" onclick="mdPrefix('> ')" title="引用">&gt;</button>
+            <button type="button" class="md-tbtn" onclick="mdWrap('$','$')" title="数学公式">$x$</button>
+            <button type="button" class="md-tbtn" onclick="mdInsertLink()" title="链接 (Ctrl/Cmd+K)">链接</button>
+            <span class="md-tsep"></span>
+            <button type="button" class="md-tbtn" id="mdPreviewBtn" onclick="toggleMdPreview()" title="实时 Markdown 预览 (Ctrl/Cmd+Shift+P)">预览</button>
+          </div>
+          <div class="composer-row">
+            <textarea id="sendText" placeholder="支持 Markdown（/、$ 调用命令）" title="Enter 发送，Shift+Enter 换行（自动续写列表），Tab 缩进，Ctrl/Cmd+B/I/E/K 快捷排版，↑/↓ 召回历史"></textarea>
+            <div class="composer-preview md-view" id="sendPreview" style="display:none" onclick="setMdPreview(false)" title="点击返回编辑"></div>
+            <button class="btn btn-primary" onclick="sendPrompt()">发送</button>
+          </div>
+          <div class="composer-bar">
+            <div class="composer-bar-left">
+              <button class="btn btn-sm" id="modelPickBtn" onclick="toggleModelPop(event)" title="切换模型与思考强度"><span class="mp-dot"></span><span class="mp-txt" id="modelPickTxt">模型</span><span class="mp-chev">▾</span></button>
+              <button class="btn btn-sm" id="mdToggleBarBtn" onclick="toggleMdToolbar()" title="Markdown 工具栏与预览">MD</button>
+              <button class="btn btn-sm" onclick="openStatusModal()" title="状态、周额度与 Token 用量">用量</button>
+              <button class="btn btn-sm" onclick="openSkillsModal()" title="命令与 Skills">Skills <span id="skillBadgeCount" style="color:var(--muted)">0</span></button>
+              <div id="quickCmds"></div>
+            </div>
+            <div class="composer-bar-right">
+              <button class="composer-q-pill" id="composerQueuePill" style="display:none" onclick="switchTab('queue')" title="待发送草稿">暂存 0</button>
+              <label class="chk" title="勾选后暂存在本地，不直接发送给 Agent"><input type="checkbox" id="queueSend"> 暂存</label>
+              <label class="chk" title="新输出自动滚动到底部"><input type="checkbox" id="autoScroll" checked> 贴底</label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Modals -->
+<div class="modal-bg" id="inboxModal"><div class="modal wide" style="max-width:780px">
+  <h3><span>待审批与异常</span><div class="row"><button class="btn" onclick="openInboxModal()">刷新</button><button class="btn" onclick="closeModals()">关闭</button></div></h3>
+  <div id="inboxBody" style="max-height:66vh;overflow-y:auto"></div>
+</div></div>
+
+<div class="modal-bg" id="mdModal"><div class="modal wide" style="max-width:840px">
+  <h3><span id="mdTitle">文档预览</span><div class="row"><button class="btn" id="mdToggleBtn" onclick="toggleMdRaw()">源码</button><button class="btn" onclick="copyMdRaw()">复制</button><button class="btn" onclick="closeModals()">关闭</button></div></h3>
+  <div id="mdRendered" class="md-view" style="max-height:70vh;overflow-y:auto;padding:4px"></div>
+  <pre id="mdRaw" class="term wrap" style="display:none;max-height:70vh;overflow-y:auto"></pre>
+</div></div>
+
+<div class="modal-bg" id="notifModal"><div class="modal wide">
+  <h3><span>网页通知中心</span><div class="row"><button class="btn" id="soundNotifBtn" onclick="toggleSoundNotif()">提示音</button><button class="btn" onclick="playChime('done')">试听</button><button class="btn" id="browserNotifBtn" onclick="toggleBrowserNotif()">桌面提醒</button><button class="btn" onclick="clearNotifs()">清空</button><button class="btn" onclick="closeModals()">关闭</button></div></h3>
+  <div id="notifHintBox" style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.6"></div>
+  <div id="notifList" style="max-height:55vh;overflow-y:auto"></div>
+</div></div>
+
+<div class="modal-bg" id="nodesModal"><div class="modal wide">
+  <h3><span>多机开发机统一管理</span><button class="btn" onclick="closeModals()">关闭</button></h3>
+  <div id="nodesList"></div>
+  <label style="margin-top:14px">远端接入命令</label>
+  <div class="code-box" id="agentCmdBox">加载中...</div>
+  <div class="row" style="justify-content:flex-end"><button class="btn btn-primary" onclick="copyAgentCmd()">复制</button></div>
+  <label style="margin-top:14px">A2A 调用示例</label>
+  <div class="code-box" id="a2aCmdBox">加载中...</div>
+  <div class="row" style="justify-content:flex-end"><button class="btn" onclick="copyA2aCmd()">复制</button></div>
+</div></div>
+
+<div class="model-backdrop" id="modelBackdrop" onclick="closeModelPop()"></div>
+<div class="model-pop" id="modelPop" role="dialog" aria-label="切换模型与推理强度">
+  <div class="mp-handle"></div>
+  <div class="mp-hdr">
+    <div class="mp-hdr-l">
+      <span class="tool-tag" id="modelPopTool">CLI</span>
+      <span class="mp-cur" id="modelPopCur">-</span>
+    </div>
+    <div class="row" style="gap:5px;flex-shrink:0">
+      <button type="button" class="btn btn-sm" onclick="openNativeSlashInTerm('/model')" title="在终端打开 /model">原生</button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick="closeModelPop()" title="关闭 (Esc)">✕</button>
+    </div>
+  </div>
+  <div class="mp-search-wrap">
+    <input class="input mp-search" id="modelSearchInput" placeholder="搜索模型名或别名..." oninput="onModelSearchInput()" autocomplete="off" spellcheck="false">
+  </div>
+  <div class="mp-effort" id="modelPopEffort" style="display:none"></div>
+  <div class="mp-list" id="modelPopBody"></div>
+  <div class="mp-foot">
+    <div class="mp-custom-row">
+      <input class="input" id="modelCustomInput" placeholder="自定义模型名，回车直接切换..." autocomplete="off" spellcheck="false">
+      <button type="button" class="btn btn-sm btn-primary" onclick="switchCustomModel()">切换</button>
+    </div>
+    <div class="mp-kb-hint"><span id="modelPopModeHint">↑/↓ 移动 · Enter 切换 · Esc 关闭</span><span id="modelPopCount"></span></div>
+  </div>
+</div>
+
+<div class="modal-bg" id="favModal"><div class="modal wide" style="max-width:740px">
+  <h3><span>收藏 <span id="favModalCnt" style="color:var(--muted);font-size:12px;font-weight:400"></span></span><div class="row"><button class="btn btn-sm" onclick="exportBookmarksMd()">导出 .md</button><button class="btn btn-sm btn-danger" onclick="clearBookmarks()">清空</button><button class="btn btn-sm" onclick="closeModals()">关闭</button></div></h3>
+  <div class="row" style="margin-bottom:10px;gap:6px">
+    <button class="btn btn-sm btn-active" id="favScopeAll" onclick="setFavScope('all')">全部</button>
+    <button class="btn btn-sm" id="favScopeCur" onclick="setFavScope('current')">当前</button>
+    <input class="input" id="favSearch" placeholder="搜索收藏..." oninput="renderFavModal()">
+  </div>
+  <div id="favBody" style="max-height:60vh;overflow-y:auto"></div>
+</div></div>
+
+<button type="button" class="sel-fav-pill" id="selFavPill" onmousedown="event.preventDefault();saveSelectionBookmark()">☆ 收藏选中</button>
+
+<div class="modal-bg" id="statusModal"><div class="modal wide" style="max-width:640px">
+  <h3><span id="statusModalTitle">用量</span><div class="row"><button class="btn btn-sm" onclick="openStatusModal()">刷新</button><button class="btn btn-sm" onclick="closeModals()">关闭</button></div></h3>
+  <div id="statusModalBody"></div>
+</div></div>
+
+<div class="modal-bg" id="skillsModal"><div class="modal wide">
+  <h3><span id="skillsTitle">命令与 Skills</span><button class="btn" onclick="closeModals()">关闭</button></h3>
+  <div class="row" style="margin-bottom:10px">
+    <button class="btn btn-active" id="skTabCmd" onclick="switchSkillTab('commands')">命令</button>
+    <button class="btn" id="skTabSk" onclick="switchSkillTab('skills')">Skills</button>
+    <input class="input" id="skillSearch" placeholder="搜索..." oninput="renderSkillsModal()">
+  </div>
+  <div id="skillsBody" style="max-height:52vh;overflow-y:auto"></div>
+</div></div>
+
+<div class="modal-bg" id="newModal"><div class="modal">
+  <h3>新建会话</h3>
+  <label>节点</label><select class="input" id="newNode"></select>
+  <label>会话名</label><input class="input" id="newName" placeholder="my_feature">
+  <label>工具</label>
+  <select class="input" id="newTool"><option value="claude">claude</option><option value="codex">codex</option><option value="agy">agy</option><option value="agent">agent</option><option value="bash">bash</option></select>
+  <label>工作目录</label>
+  <div class="cwd-row">
+    <input class="input" id="newCwd" placeholder="/path/to/your/project">
+    <button class="btn" type="button" onclick="openDirPicker('newCwd','newNode')">浏览</button>
+  </div>
+  <div class="modal-foot"><button class="btn" onclick="closeModals()">取消</button><button class="btn btn-primary" onclick="submitNewSession()">创建</button></div>
+</div></div>
+
+<div class="modal-bg" id="subwinModal"><div class="modal">
+  <h3 id="subwinTitle">创建子窗口</h3>
+  <label>工具</label>
+  <select class="input" id="swTool"><option value="bash">bash</option><option value="claude">claude</option><option value="codex">codex</option><option value="agy">agy</option><option value="agent">agent</option></select>
+  <div id="swNameWrap" style="display:none"><label>窗口名</label><input class="input" id="swName" placeholder="logs"></div>
+  <label>工作目录</label>
+  <div class="cwd-row">
+    <input class="input" id="swCwd" placeholder="留空继承当前">
+    <button class="btn" type="button" onclick="openDirPicker('swCwd',null)">浏览</button>
+  </div>
+  <div class="modal-foot"><button class="btn" onclick="closeModals()">取消</button><button class="btn btn-primary" onclick="submitSubwin()">创建</button></div>
+</div></div>
+
+<div class="modal-bg stacked" id="dirModal"><div class="modal wide" style="max-width:680px">
+  <h3>
+    <span class="row" style="gap:8px">工作目录 <span class="node-tag" id="dirNodeTag">local</span></span>
+    <button class="btn btn-sm" onclick="closeDirPicker()">关闭</button>
+  </h3>
+  <div class="dir-bar">
+    <button class="btn btn-sm" id="dirUpBtn" onclick="dirJumpUp()">上级</button>
+    <button class="btn btn-sm" onclick="dirJumpHome()">主目录</button>
+    <button class="btn btn-sm" onclick="loadDirPicker(dirState.path)">刷新</button>
+    <button class="btn btn-sm" onclick="toggleDirMkdir()">新建</button>
+    <label class="chk" style="margin-left:auto"><input type="checkbox" id="dirShowHidden" onchange="loadDirPicker(dirState.path)"> 隐藏项</label>
+  </div>
+  <div class="cwd-row" style="margin-bottom:8px">
+    <input class="input" id="dirPathInput" placeholder="绝对路径...">
+    <button class="btn btn-sm" onclick="dirJumpInput()">跳转</button>
+  </div>
+  <div class="dir-crumbs" id="dirCrumbs"></div>
+  <div class="dir-mkdir-row" id="dirMkdirRow">
+    <input class="input" id="dirNewName" placeholder="新目录名" style="flex:1">
+    <button class="btn btn-sm btn-primary" onclick="submitDirMkdir()">创建</button>
+    <button class="btn btn-sm" onclick="toggleDirMkdir(false)">取消</button>
+  </div>
+  <div class="dir-section-title"><span>目录</span><span id="dirDirCount">0</span></div>
+  <div id="dirGrid" class="dir-grid"></div>
+  <div class="dir-section-title"><span>文件</span><span id="dirFileCount">0</span></div>
+  <div id="dirFiles" class="dir-files"></div>
+  <div class="dir-foot">
+    <span class="dir-foot-path" id="dirFootPath">-</span>
+    <div class="row" style="gap:6px">
+      <button class="btn" onclick="closeDirPicker()">取消</button>
+      <button class="btn btn-primary" onclick="selectDirPickerCurrent()">选择</button>
+    </div>
+  </div>
+</div></div>
+
+<div class="modal-bg" id="editQueueModal"><div class="modal">
+  <h3>编辑暂存消息 <span id="editQueueIdTag" style="color:var(--muted);font-size:12px;font-weight:400"></span></h3>
+  <textarea class="input" id="editQueueText" style="min-height:110px;height:120px;padding:10px;resize:vertical;line-height:1.5" placeholder="修改消息内容..."></textarea>
+  <div class="modal-foot">
+    <button class="btn" onclick="closeModals()">取消</button>
+    <button class="btn" onclick="submitEditQueue(false)">保存</button>
+    <button class="btn btn-primary" onclick="submitEditQueue(true)">保存并发送</button>
+  </div>
+</div></div>
+
+<div class="modal-bg" id="renameModal"><div class="modal">
+  <h3>重命名会话</h3><label>新名称</label><input class="input" id="renameInput">
+  <div class="modal-foot"><button class="btn" onclick="closeModals()">取消</button><button class="btn btn-primary" onclick="submitRename()">保存</button></div>
+</div></div>
+
+<div class="modal-bg" id="killModal"><div class="modal">
+  <h3>关闭会话</h3>
+  <p style="font-size:13px;color:var(--muted);line-height:1.5">终止 <b style="color:var(--accent)" id="killNode"></b> 上的 <b style="color:var(--err)" id="killName"></b>？</p>
+  <div class="modal-foot"><button class="btn" onclick="closeModals()">取消</button><button class="btn btn-danger" onclick="submitKill()">关闭</button></div>
+</div></div>
+
+<div class="modal-bg cmd-bg" id="cmdPalette" onclick="onCmdBackdropClick(event)">
+  <div class="cmd-pop" role="dialog" aria-label="命令面板">
+    <div class="cmd-head">
+      <svg class="ico" viewBox="0 0 24 24" style="color:var(--muted);flex:0 0 auto"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input class="cmd-input" id="cmdInput" placeholder="搜索会话、提问、收藏、主题、字体或快捷操作..." oninput="renderCmdPalette(true)">
+      <span class="cmd-kbd">ESC</span>
+    </div>
+    <div class="cmd-list" id="cmdList"></div>
+    <div class="cmd-foot">
+      <span><kbd>↑</kbd> <kbd>↓</kbd> 选择</span>
+      <span><kbd>Enter</kbd> 执行</span>
+      <span><kbd>Esc</kbd> 关闭</span>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="handoffModal"><div class="modal wide" style="max-width:720px">
+  <h3>
+    <span class="row" style="gap:8px">交接摘要 <span class="node-tag" id="handoffSrcTag">-</span></span>
+    <button class="btn btn-sm" onclick="closeModals()">关闭</button>
+  </h3>
+  <p style="font-size:12px;color:var(--muted);margin-bottom:8px;line-height:1.5">自动打包当前会话元信息、近期提问、最新回复与本会话收藏，可复制或直接发送到其他节点/会话继续接力。</p>
+  <textarea class="input handoff-ta" id="handoffText" spellcheck="false"></textarea>
+  <div class="handoff-send-row">
+    <select class="input" id="handoffTarget" style="flex:1;min-width:0"></select>
+    <button class="btn" onclick="copyHandoffMd()">复制 Markdown</button>
+    <button class="btn btn-primary" onclick="sendHandoffToPane()">发送到会话</button>
+  </div>
+</div></div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+/*__MUXDESK_JS__*/
+</script>
+</body>
+</html>

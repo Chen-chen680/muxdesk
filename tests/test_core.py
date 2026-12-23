@@ -1107,6 +1107,243 @@ class TestAnsiSkillsHub(unittest.TestCase):
                  mock.patch("ai_panel.tmux_ctl.get_descendants", return_value=[]):
                 self.assertIsNone(transcript._find_agy_transcript("/tmp/research", pane_pid=999))
 
+    def test_agy_large_transcript_head_and_slash_boundary(self):
+        from ai_panel import transcript
+
+        with tempfile.TemporaryDirectory() as td:
+            conv_id = "22222222-2222-2222-2222-222222222222"
+            logs_dir = os.path.join(td, conv_id, ".system_generated", "logs")
+            os.makedirs(logs_dir)
+            fp = os.path.join(logs_dir, "transcript.jsonl")
+            target_cwd = "/tmp/my_proj/sub"
+            # Put target_cwd/CLAUDE.md in the HEAD of a >2.2MB transcript so tail-only reading fails.
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "USER_INPUT",
+                    "content": "Active Workspaces:\n- " + target_cwd + "/CLAUDE.md\n",
+                    "created_at": "2026-12-20T00:00:00Z",
+                }) + "\n")
+                pad = "x" * 2048
+                for _ in range(1150):
+                    f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": pad, "created_at": "2026-12-20T00:01:00Z"}) + "\n")
+            self.assertGreater(os.path.getsize(fp), 2 * 1024 * 1024)
+
+            real_eu = os.path.expanduser
+            with mock.patch("ai_panel.transcript.os.path.expanduser", side_effect=lambda p: td if "brain" in p else real_eu(p)), \
+                 mock.patch("ai_panel.transcript._get_proc_start_ts", return_value=1797000000.0), \
+                 mock.patch("ai_panel.tmux_ctl.list_process_tree", return_value=({999: ("agy", "agy")}, {})), \
+                 mock.patch("ai_panel.tmux_ctl.get_descendants", return_value=[]):
+                # Older proc_start (before transcript created_at) matches cleanly; newer proc_start must NOT steal it.
+                matched = transcript._find_agy_transcript(target_cwd, pane_pid=999)
+                self.assertEqual(matched, fp)
+            with mock.patch("ai_panel.transcript.os.path.expanduser", side_effect=lambda p: td if "brain" in p else real_eu(p)), \
+                 mock.patch("ai_panel.transcript._get_proc_start_ts", return_value=time.time() + 3600), \
+                 mock.patch("ai_panel.tmux_ctl.list_process_tree", return_value=({999: ("agy", "agy")}, {})), \
+                 mock.patch("ai_panel.tmux_ctl.get_descendants", return_value=[]):
+                self.assertIsNone(transcript._find_agy_transcript(target_cwd, pane_pid=999))
+
+    def test_synthetic_model_filter_and_footer_model(self):
+        from ai_panel import cli_control
+
+        self.assertFalse(cli_control._is_real_model_name("<synthetic>"))
+        self.assertFalse(cli_control._is_real_model_name("unknown"))
+        self.assertTrue(cli_control._is_real_model_name("Opus 5.5"))
+        live = cli_control.parse_live_pane_model("状态: 就绪 | 模型：Opus 5.5 (5.0x) | 额度：¥100/1000")
+        self.assertEqual(live, "Opus 5.5")
+        self.assertEqual(cli_control.parse_live_pane_model("模型：<synthetic>"), "")
+
+    def test_codex_weekly_quota_live_footer_and_agy_weekly_stats(self):
+        from ai_panel import cli_control
+
+        quotas = cli_control._build_codex_quotas({
+            "plan_type": "prolite",
+            "primary": {"used_percent": 22.5, "window_minutes": 300, "resets_at": 1798000000},
+            "secondary": {"used_percent": 66.0, "window_minutes": 10080, "resets_at": 1798323963},
+        })
+        self.assertTrue(any("周" in q.get("label", "") and abs(q.get("used_pct", 0.0) - 66.0) < 0.1 for q in quotas))
+
+        footer = cli_control.parse_live_pane_quota("额度：¥2464.3/4000 (61.6%) | 上下文: 120k/200k 60%")
+        self.assertEqual(len(footer["quotas"]), 1)
+        self.assertAlmostEqual(footer["quotas"][0]["used_pct"], 61.6, places=1)
+        self.assertAlmostEqual(footer["context_used_pct"], 60.0, places=1)
+
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = os.path.join(td, "33333333-3333-3333-3333-333333333333", ".system_generated", "logs")
+            os.makedirs(logs_dir)
+            fp = os.path.join(logs_dir, "transcript.jsonl")
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": now_iso,
+                    "model": "gemini-test",
+                    "input_tokens": 1000,
+                    "output_tokens": 250,
+                    "cache_read_tokens": 500,
+                }) + "\n")
+                f.write(json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": now_iso,
+                    "model": "<synthetic>",
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "cache_read_tokens": 0,
+                }) + "\n")
+            cli_control._AGY_WEEKLY_CACHE["ts"] = 0.0
+            cli_control._AGY_WEEKLY_CACHE["data"] = None
+            real_eu = os.path.expanduser
+            with mock.patch("ai_panel.cli_control.os.path.expanduser", side_effect=lambda p: td if "brain" in p else real_eu(p)):
+                ws = cli_control._read_agy_weekly_tokens(ttl_sec=0.0)
+            self.assertIsNotNone(ws)
+            self.assertEqual(ws["turns"], 2)
+            self.assertEqual(ws["sessions"], 1)
+            self.assertEqual(ws["total"], 1400)
+            self.assertEqual([x["model"] for x in ws["by_model"]], ["gemini-test"])
+
+    def test_native_model_picker_menu_parser(self):
+        from ai_panel import detector
+
+        raw = "\n".join([
+            "Select model",
+            "Switch between models for this session.",
+            "❯ 1. Default (recommended)  Standard balanced model",
+            "  2. Opus 5.5               Deep reasoning",
+            "  3. Sonnet 5.5             Fast coding",
+            "←/→ to adjust effort · Enter to confirm · Esc to exit",
+        ])
+        parsed = detector.parse_interactive_prompt(raw)
+        self.assertIsNotNone(parsed)
+        self.assertTrue(parsed.get("has_lr"))
+        self.assertGreaterEqual(len(parsed.get("options") or []), 3)
+
+    def test_store_prefs_and_bookmarks_persistence(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = os.path.join(td, "state.db")
+            s1 = StateStore(db)
+            try:
+                s1.set_user_prefs("alice", {"theme": "nord", "font_fam": "serif", "font_size": 15.5, "md_bar": 1, "prompts_open": 0})
+                s1.upsert_bookmark("alice", {
+                    "id": "bm1", "sig": "local::%1::hello", "remote_key": "local::%1",
+                    "node_id": "local", "session": "demo", "tool": "codex",
+                    "role": "assistant", "snippet": True, "text": "hello world", "ts": "2026-12-24T00:00:00Z",
+                })
+            finally:
+                s1.close()
+
+            s2 = StateStore(db)
+            try:
+                prefs = s2.get_user_prefs("alice")
+                self.assertEqual(prefs["theme"], "nord")
+                self.assertEqual(prefs["font_fam"], "serif")
+                self.assertEqual(prefs["font_size"], 15.5)
+                bms = s2.list_bookmarks("alice")
+                self.assertEqual(len(bms), 1)
+                self.assertEqual(bms[0]["text"], "hello world")
+                self.assertTrue(bms[0]["snippet"])
+                s2.delete_bookmark("alice", bid="bm1")
+                self.assertEqual(s2.list_bookmarks("alice"), [])
+            finally:
+                s2.close()
+
+    def test_web_pwa_prefs_bookmarks_endpoints(self):
+        import urllib.request
+        import urllib.error
+        from http.cookiejar import CookieJar
+        from ai_panel.web import WebConsoleServer, hash_password
+
+        tmpdir = tempfile.TemporaryDirectory()
+        store = StateStore(os.path.join(tmpdir.name, "state.db"))
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg["notifiers"]["tmux_message"]["enabled"] = False
+        cfg["notifiers"]["log_file"]["enabled"] = False
+        router = CommandRouter(cfg, store, Notifier(cfg, store))
+        srv = WebConsoleServer(
+            {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("secret123")},
+            router,
+        )
+        srv.start()
+        base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+        cj = CookieJar()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(cj),
+        )
+        try:
+            # Public PWA assets
+            with opener.open(base + "/manifest.json", timeout=5) as r:
+                mf = json.loads(r.read().decode("utf-8"))
+                self.assertIn("name", mf)
+            with opener.open(base + "/icon.svg", timeout=5) as r:
+                svg = r.read().decode("utf-8")
+                self.assertIn("<svg", svg)
+
+            # Login
+            req = urllib.request.Request(
+                base + "/api/auth/login",
+                data=json.dumps({"username": "admin", "password": "secret123"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+
+            # CSRF protection check on /api/prefs
+            bad_req = urllib.request.Request(
+                base + "/api/prefs",
+                data=json.dumps({"theme": "tokyo"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(bad_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # Prefs round-trip
+            p_req = urllib.request.Request(
+                base + "/api/prefs",
+                data=json.dumps({"theme": "tokyo", "font_size": 16}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                method="POST",
+            )
+            with opener.open(p_req, timeout=5) as r:
+                pd = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(pd["ok"])
+                self.assertEqual(pd["prefs"]["theme"], "tokyo")
+
+            # Bookmarks round-trip
+            b_req = urllib.request.Request(
+                base + "/api/bookmarks",
+                data=json.dumps({"action": "add", "bookmark": {"id": "b1", "sig": "k::hi", "text": "hi"}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                method="POST",
+            )
+            with opener.open(b_req, timeout=5) as r:
+                bd = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(bd["ok"])
+                self.assertEqual(len(bd["bookmarks"]), 1)
+
+            with opener.open(base + "/api/bookmarks", timeout=5) as r:
+                bl = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(bl["bookmarks"]), 1)
+
+            # SSE stream emits initial event: state
+            with opener.open(base + "/api/events_stream", timeout=5) as r:
+                self.assertIn("text/event-stream", r.headers.get("Content-Type", ""))
+                first_line = r.readline().decode("utf-8")
+                self.assertIn("event: state", first_line)
+        finally:
+            srv.stop()
+            store.close()
+            tmpdir.cleanup()
+
+    def test_hub_agent_parity_script(self):
+        import subprocess
+        out = subprocess.check_output(
+            ["python3", os.path.join(os.path.dirname(os.path.dirname(__file__)), "scripts", "check_agent_parity.py")],
+            stderr=subprocess.STDOUT,
+        ).decode("utf-8")
+        self.assertIn("PARITY OK", out)
+
 
 if __name__ == "__main__":
     unittest.main()

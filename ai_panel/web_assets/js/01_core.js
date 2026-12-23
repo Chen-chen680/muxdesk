@@ -1,0 +1,666 @@
+const STATE_LABEL = {
+  waiting_input: '等待审批', running: '运行中', done: '已完成',
+  error: '异常', idle: '空闲', exited: '已退出', shell: 'Shell'
+};
+const PRIO = { waiting_input: 0, error: 1, running: 2, done: 3, idle: 4, shell: 5, exited: 6 };
+
+let panes = [], allSessionPanes = [], nodes = [];
+let hubUrl = window.location.origin, agentToken = '', latestAgentVer = '';
+let selectedKey = null, activeTab = 'transcript';
+let displayMode = 'wrap', lastPaneCols = 0, lastPlainTail = '';
+let currentAltScreen = false, currentScrolledHint = false;
+let wheelLock = false, keypadOpen = false;
+let tailReqSeq = 0, tailBusy = false, lastRenderedTailKey = '', lastRenderedTailHtml = '', forceTailBottom = false;
+let transcriptReqSeq = 0, transcriptBusy = false, lastTranscriptKey = '', lastTranscriptSig = '', lastEventsSig = '';
+let optimisticMsg = null, fastPollUntil = 0, pollTimer = null, actDetailsOpen = false;
+let queueItemsAll = [], pendingQueueItems = [], queueScope = 'all', lastQueueSig = '';
+let prevStates = new Map(), notifHistory = [], unreadNotifs = 0;
+let browserNotifEnabled = (typeof Notification !== 'undefined' && Notification.permission === 'granted' && localStorage.getItem('aip_bnotif') === '1');
+let soundNotifEnabled = localStorage.getItem('aip_sound') !== '0'; // enabled by default (works over HTTP!)
+const BASE_TITLE = 'ai-panel · 多机 AI 会话控制台';
+
+function playChime(kind) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const notes = kind === 'error' ? [440, 330] : (kind === 'waiting_input' ? [660, 880] : [523.25, 659.25]);
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator(), gain = ctx.createGain();
+      osc.type = 'sine'; osc.frequency.value = freq;
+      const t0 = ctx.currentTime + i * 0.13;
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.exponentialRampToValueAtTime(0.08, t0 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.28);
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(t0); osc.stop(t0 + 0.3);
+    });
+  } catch (e) {}
+}
+function toggleSoundNotif() {
+  soundNotifEnabled = !soundNotifEnabled;
+  localStorage.setItem('aip_sound', soundNotifEnabled ? '1' : '0');
+  updateNotifButtons();
+  if (soundNotifEnabled) { playChime('done'); toast('已开启提示音提醒'); }
+  else toast('已关闭提示音提醒');
+}
+function updateNotifButtons() {
+  const sb = document.getElementById('soundNotifBtn');
+  if (sb) { sb.textContent = soundNotifEnabled ? '提示音: 开' : '提示音: 关'; sb.classList.toggle('btn-active', soundNotifEnabled); }
+  const bb = document.getElementById('browserNotifBtn');
+  if (bb) bb.textContent = browserNotifEnabled ? '桌面提醒: 开' : '开启桌面提醒';
+}
+function updateTabTitle() {
+  document.title = unreadNotifs > 0 ? `(${unreadNotifs}) ${BASE_TITLE}` : BASE_TITLE;
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && unreadNotifs > 0) {
+    // Keep unread count until user opens Notification modal, just stop blinking urgency.
+    updateTabTitle();
+  }
+});
+let skillCache = { commands: [], skills: [], tool: '' }, activeSkillTab = 'commands';
+let toolInfoCache = null, subwinMode = 'split_h', activeDiffFile = '';
+let msgCopyStore = [], codeCopyStore = [];
+let lastMdRaw = '', mdShowRaw = false;
+
+function toast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (isErr ? ' err' : '');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { el.className = 'toast'; }, 2600);
+}
+function fmtAge(ts) {
+  if (!ts) return '-';
+  const s = Math.max(0, Math.floor(Date.now()/1000 - ts));
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s/60) + 'm';
+  return Math.floor(s/3600) + 'h' + Math.floor((s%3600)/60) + 'm';
+}
+function esc(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function copyText(txt, okMsg) {
+  const s = String(txt == null ? '' : txt);
+  const done = () => toast(okMsg || '已复制');
+  const fallback = () => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = s;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, s.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) done(); else toast('复制失败，请手动选中复制', true);
+    } catch (e) {
+      toast('复制失败，请手动选中复制', true);
+    }
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(s).then(done).catch(fallback);
+  } else {
+    fallback();
+  }
+}
+function setHtmlIfChanged(el, html) {
+  if (!el || el._lastHtml === html) return false;
+  el._lastHtml = html; el.innerHTML = html; return true;
+}
+function isViewerNearBottom() {
+  const v = document.getElementById('viewerArea');
+  return !v || (v.scrollHeight - v.scrollTop - v.clientHeight) < 80;
+}
+function updateJumpPill() {
+  const btn = document.getElementById('jumpBottomBtn');
+  if (!btn) return;
+  if (activeTab === 'tail' && currentScrolledHint) {
+    btn.textContent = '↓ Back to bottom (Esc)';
+    btn.classList.add('show');
+  } else if ((activeTab === 'transcript' || activeTab === 'tail') && !isViewerNearBottom()) {
+    btn.textContent = '↓ 回到最新';
+    btn.classList.add('show');
+  } else {
+    btn.classList.remove('show');
+  }
+}
+function jumpToBottom() {
+  if (activeTab === 'tail' && currentScrolledHint) {
+    sendKey('esc', true);
+    return;
+  }
+  const v = document.getElementById('viewerArea');
+  v.scrollTop = v.scrollHeight;
+  updateJumpPill();
+}
+document.getElementById('viewerArea').addEventListener('scroll', () => {
+  updateJumpPill();
+  syncActivePromptOnScroll();
+}, { passive: true });
+
+/* Offline recursive-descent LaTeX -> HTML renderer (no CDN needed) */
+const _TEX_SYMS = {
+  alpha:'α', beta:'β', gamma:'γ', delta:'δ', epsilon:'ε', varepsilon:'ε', zeta:'ζ',
+  eta:'η', theta:'θ', vartheta:'ϑ', iota:'ι', kappa:'κ', lambda:'λ', mu:'μ', nu:'ν',
+  xi:'ξ', pi:'π', rho:'ρ', sigma:'σ', tau:'τ', upsilon:'υ', phi:'φ', varphi:'φ',
+  chi:'χ', psi:'ψ', omega:'ω',
+  Alpha:'Α', Beta:'Β', Gamma:'Γ', Delta:'Δ', Theta:'Θ', Lambda:'Λ', Xi:'Ξ',
+  Pi:'Π', Sigma:'Σ', Phi:'Φ', Psi:'Ψ', Omega:'Ω',
+  cdot:'·', times:'×', div:'÷', pm:'±', mp:'∓', ast:'∗', star:'⋆',
+  cap:'∩', cup:'∪', sqcap:'⊓', sqcup:'⊔', uplus:'⊎',
+  in:'∈', notin:'∉', ni:'∋', subset:'⊂', subseteq:'⊆', supset:'⊃', supseteq:'⊇',
+  sim:'∼', simeq:'≃', approx:'≈', equiv:'≡', ne:'≠', neq:'≠',
+  le:'≤', leq:'≤', ge:'≥', geq:'≥', ll:'≪', gg:'≫', propto:'∝',
+  to:'→', rightarrow:'→', leftarrow:'←', leftrightarrow:'↔',
+  Rightarrow:'⇒', Leftarrow:'⇐', Leftrightarrow:'⇔', mapsto:'↦',
+  forall:'∀', exists:'∃', nexists:'∄', emptyset:'∅', varnothing:'∅',
+  infty:'∞', partial:'∂', nabla:'∇', degree:'°', circ:'∘', bullet:'•',
+  ldots:'…', cdots:'⋯', dots:'…', vdots:'⋮', ddots:'⋱',
+  mid:'∣', parallel:'∥', perp:'⊥', angle:'∠',
+  langle:'⟨', rangle:'⟩', lfloor:'⌊', rfloor:'⌋', lceil:'⌈', rceil:'⌉',
+  quad:'\u2003', qquad:'\u2003\u2003', ',':'\u2009', ';':'\u2005', '!':'', ' ':'\u00a0',
+};
+const _TEX_BB = { E:'𝔼', P:'ℙ', R:'ℝ', N:'ℕ', Z:'ℤ', Q:'ℚ', C:'ℂ', I:'𝕀', '1':'𝟙' };
+const _TEX_LIMIT_OPS = {
+  sum:'∑', prod:'∏', int:'∫', max:'max', min:'min', argmax:'arg max', argmin:'arg min',
+  sup:'sup', inf:'inf', lim:'lim',
+};
+const _TEX_FUNCS = new Set(['log','ln','exp','sin','cos','tan','cot','sec','csc','softmax','sigmoid','relu','diag','rank','tr','var','cov']);
+
+function renderLatex(raw, isDisplay) {
+  const s = String(raw || '').trim();
+  let pos = 0;
+
+  const skipWs = () => { while (pos < s.length && /\s/.test(s[pos])) pos++; };
+  const readBraced = () => {
+    skipWs();
+    if (s[pos] === '{') {
+      let depth = 0, start = pos + 1;
+      while (pos < s.length) {
+        if (s[pos] === '{') depth++;
+        else if (s[pos] === '}') { depth--; if (depth === 0) { const inner = s.slice(start, pos); pos++; return inner; } }
+        pos++;
+      }
+      return s.slice(start);
+    }
+    if (s[pos] === '\\') {
+      const m = s.slice(pos).match(/^\\([A-Za-z]+|.)/);
+      if (m) { pos += m[0].length; return m[0]; }
+    }
+    return s[pos++] || '';
+  };
+
+  const readScript = () => {
+    let sub = '', sup = '';
+    while (true) {
+      skipWs();
+      if (s[pos] === '_' && !sub) { pos++; sub = readBraced(); }
+      else if (s[pos] === '^' && !sup) { pos++; sup = readBraced(); }
+      else break;
+    }
+    return { sub, sup };
+  };
+
+  const parseSeq = () => {
+    const out = [];
+    while (pos < s.length) {
+      skipWs();
+      if (pos >= s.length) break;
+      const ch = s[pos];
+
+      if (ch === '{') {
+        const inner = readBraced();
+        const sc = readScript();
+        let node = renderLatexInner(inner, isDisplay);
+        if (sc.sub) node += '<sub>' + renderLatexInner(sc.sub, false) + '</sub>';
+        if (sc.sup) node += '<sup>' + renderLatexInner(sc.sup, false) + '</sup>';
+        out.push(node);
+        continue;
+      }
+
+      if (ch === '\\') {
+        pos++;
+        if (pos >= s.length) break;
+        const cmdMatch = s.slice(pos).match(/^([A-Za-z]+|.)/);
+        if (!cmdMatch) break;
+        const cmd = cmdMatch[1];
+        pos += cmd.length;
+
+        if (cmd === 'left' || cmd === 'right') {
+          skipWs();
+          let d = s[pos] || '';
+          if (d === '\\') {
+            const dm = s.slice(pos).match(/^\\([{}|]|langle|rangle|lfloor|rfloor|lceil|rceil)/);
+            if (dm) { d = dm[1]; pos += dm[0].length; }
+          } else if (d) { pos++; }
+          if (d === '.') continue;
+          const mapped = _TEX_SYMS[d] || d;
+          out.push(`<span class="m-delim">${esc(mapped)}</span>`);
+          continue;
+        }
+        if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac') {
+          const num = readBraced(), den = readBraced();
+          out.push(`<span class="m-frac"><span class="m-num">${renderLatexInner(num, false)}</span><span class="m-den">${renderLatexInner(den, false)}</span></span>`);
+          continue;
+        }
+        if (cmd === 'sqrt') {
+          const body = readBraced();
+          out.push(`<span class="m-sqrt"><span class="m-sqrt-sym">√</span><span class="m-sqrt-body">${renderLatexInner(body, false)}</span></span>`);
+          continue;
+        }
+        if (cmd === 'text' || cmd === 'mathrm' || cmd === 'operatorname') {
+          const txt = readBraced();
+          const sc = readScript();
+          let node = `<span class="m-text">${esc(txt)}</span>`;
+          if (sc.sub) node += '<sub>' + renderLatexInner(sc.sub, false) + '</sub>';
+          if (sc.sup) node += '<sup>' + renderLatexInner(sc.sup, false) + '</sup>';
+          out.push(node);
+          continue;
+        }
+        if (cmd === 'mathbf' || cmd === 'boldsymbol') {
+          const txt = readBraced();
+          out.push(`<b>${renderLatexInner(txt, false)}</b>`);
+          continue;
+        }
+        if (cmd === 'mathbb') {
+          const symRaw = readBraced().trim();
+          const glyph = _TEX_BB[symRaw] || symRaw;
+          const sc = readScript();
+          if (isDisplay && (sc.sub || sc.sup)) {
+            out.push(`<span class="m-op">${sc.sup?`<span class="m-op-sup">${renderLatexInner(sc.sup,false)}</span>`:''}<span class="m-op-main m-bb">${esc(glyph)}</span>${sc.sub?`<span class="m-op-sub">${renderLatexInner(sc.sub,false)}</span>`:''}</span>`);
+          } else {
+            let node = `<span class="m-bb">${esc(glyph)}</span>`;
+            if (sc.sub) node += '<sub>' + renderLatexInner(sc.sub, false) + '</sub>';
+            if (sc.sup) node += '<sup>' + renderLatexInner(sc.sup, false) + '</sup>';
+            out.push(node);
+          }
+          continue;
+        }
+        if (cmd === 'mathcal') {
+          const txt = readBraced();
+          out.push(`<span class="m-var">${esc(txt)}</span>`);
+          continue;
+        }
+        if (cmd === 'bar' || cmd === 'overline') {
+          const body = readBraced();
+          const sc = readScript();
+          let node = `<span class="m-bar">${renderLatexInner(body, false)}</span>`;
+          if (sc.sub) node += '<sub>' + renderLatexInner(sc.sub, false) + '</sub>';
+          if (sc.sup) node += '<sup>' + renderLatexInner(sc.sup, false) + '</sup>';
+          out.push(node);
+          continue;
+        }
+        if (cmd === 'hat' || cmd === 'widehat') {
+          const body = readBraced();
+          out.push(`${renderLatexInner(body, false)}&#x0302;`);
+          continue;
+        }
+        if (cmd === 'tilde' || cmd === 'widetilde') {
+          const body = readBraced();
+          out.push(`${renderLatexInner(body, false)}&#x0303;`);
+          continue;
+        }
+        if (cmd === 'vec') {
+          const body = readBraced();
+          out.push(`${renderLatexInner(body, false)}&#x20d7;`);
+          continue;
+        }
+        if (_TEX_LIMIT_OPS[cmd]) {
+          const mainSym = _TEX_LIMIT_OPS[cmd];
+          const sc = readScript();
+          if (isDisplay && (sc.sub || sc.sup)) {
+            out.push(`<span class="m-op">${sc.sup?`<span class="m-op-sup">${renderLatexInner(sc.sup,false)}</span>`:''}<span class="m-op-main">${esc(mainSym)}</span>${sc.sub?`<span class="m-op-sub">${renderLatexInner(sc.sub,false)}</span>`:''}</span>`);
+          } else {
+            let node = `<span class="m-rm">${esc(mainSym)}</span>`;
+            if (sc.sub) node += '<sub>' + renderLatexInner(sc.sub, false) + '</sub>';
+            if (sc.sup) node += '<sup>' + renderLatexInner(sc.sup, false) + '</sup>';
+            out.push(node);
+          }
+          continue;
+        }
+        if (_TEX_FUNCS.has(cmd)) {
+          const sc = readScript();
+          let node = `<span class="m-rm">${esc(cmd)}</span>`;
+          if (sc.sub) node += '<sub>' + renderLatexInner(sc.sub, false) + '</sub>';
+          if (sc.sup) node += '<sup>' + renderLatexInner(sc.sup, false) + '</sup>';
+          out.push(node);
+          continue;
+        }
+        if (_TEX_SYMS[cmd] !== undefined) {
+          const sc = readScript();
+          const sym = _TEX_SYMS[cmd];
+          const isGreek = /^[α-ωΑ-Ω]$/.test(sym);
+          let node = isGreek ? `<span class="m-var">${esc(sym)}</span>` : `<span class="m-sym">${esc(sym)}</span>`;
+          if (sc.sub) node += '<sub>' + renderLatexInner(sc.sub, false) + '</sub>';
+          if (sc.sup) node += '<sup>' + renderLatexInner(sc.sup, false) + '</sup>';
+          out.push(node);
+          continue;
+        }
+        out.push(`<span class="m-rm">${esc(cmd)}</span>`);
+        continue;
+      }
+
+      if (ch === '_' || ch === '^') {
+        const sc = readScript();
+        if (sc.sub) out.push('<sub>' + renderLatexInner(sc.sub, false) + '</sub>');
+        if (sc.sup) out.push('<sup>' + renderLatexInner(sc.sup, false) + '</sup>');
+        continue;
+      }
+
+      if (ch === '-') { pos++; out.push('<span class="m-sym">−</span>'); continue; }
+      if ('+=<>~'.includes(ch)) { pos++; out.push(`<span class="m-sym">${esc(ch)}</span>`); continue; }
+      if (/[A-Za-z]/.test(ch)) {
+        // Group multi-letter words like Cost, Complexity, Sim, Cos so they stay readable.
+        const wm = s.slice(pos).match(/^[A-Za-z]+/);
+        const word = wm[0]; pos += word.length;
+        const sc = readScript();
+        let node = word.length === 1 ? `<span class="m-var">${esc(word)}</span>` : `<span class="m-var">${esc(word)}</span>`;
+        if (sc.sub) node += '<sub>' + renderLatexInner(sc.sub, false) + '</sub>';
+        if (sc.sup) node += '<sup>' + renderLatexInner(sc.sup, false) + '</sup>';
+        out.push(node);
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        const nm = s.slice(pos).match(/^[0-9.]+/);
+        const num = nm[0]; pos += num.length;
+        const sc = readScript();
+        let node = esc(num);
+        if (sc.sub) node += '<sub>' + renderLatexInner(sc.sub, false) + '</sub>';
+        if (sc.sup) node += '<sup>' + renderLatexInner(sc.sup, false) + '</sup>';
+        out.push(node);
+        continue;
+      }
+      pos++;
+      out.push(esc(ch));
+    }
+    return out.join('');
+  };
+  return parseSeq();
+}
+function renderLatexInner(src, isDisplay) { return renderLatex(src, isDisplay); }
+
+/* Lightweight zero-dep offline syntax highlighter for fenced code blocks */
+const _HL_KW = /\b(def|class|return|import|from|as|if|elif|else|for|while|try|except|finally|with|async|await|lambda|yield|pass|break|continue|raise|and|or|not|in|is|const|let|var|function|new|typeof|export|default|switch|case|do|fn|pub|struct|enum|impl|match|select|where|join|left|right|inner|group|order|by|limit|having|insert|into|values|update|set|delete|create|table|union|distinct|echo|fi|then|done|esac|export|local|source|sudo|int|float|double|char|void|bool|auto|namespace|template|typename|public|private|protected|virtual|override|include|define|nullptr|sizeof|true|false|null|True|False|None|undefined|self|this)\b/g;
+function highlightCode(src, lang) {
+  const s = String(src || '');
+  const l = String(lang || '').toLowerCase();
+  if (!s || l === 'text' || l === 'txt' || l === 'plain' || /[│├└┌┐┘─┬┴┼]/.test(s)) return esc(s);
+  if (l === 'diff' || l === 'patch') {
+    return s.split('\n').map(ln => {
+      if (ln.startsWith('@@')) return `<span class="tok-diff-hunk">${esc(ln)}</span>`;
+      if (ln.startsWith('+') && !ln.startsWith('+++')) return `<span class="tok-diff-add">${esc(ln)}</span>`;
+      if (ln.startsWith('-') && !ln.startsWith('---')) return `<span class="tok-diff-del">${esc(ln)}</span>`;
+      return esc(ln);
+    }).join('\n');
+  }
+  const st = [];
+  const hold = (html) => { const k = st.length; st.push(html); return '\x00HL' + k + '\x00'; };
+  // 1. Stash comments and strings first so keywords inside them stay untouched.
+  let out = s.replace(/("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`)/g, (m) => hold(`<span class="tok-str">${esc(m)}</span>`));
+  if (['py','python','sh','bash','zsh','shell','yaml','yml','toml','r','ruby'].includes(l)) {
+    out = out.replace(/(#[^\n]*)/g, (m) => hold(`<span class="tok-cmt">${esc(m)}</span>`));
+  } else if (['sql'].includes(l)) {
+    out = out.replace(/(--[^\n]*)/g, (m) => hold(`<span class="tok-cmt">${esc(m)}</span>`));
+  } else {
+    out = out.replace(/(\/\/[^\n]*|\/\*[\s\S]*?\*\/)/g, (m) => hold(`<span class="tok-cmt">${esc(m)}</span>`));
+  }
+  out = esc(out);
+  if (l === 'json' || l === 'yaml' || l === 'yml') {
+    out = out.replace(/(\x00HL(\d+)\x00)(\s*:)/g, (_, ph, idx, col) => {
+      const orig = st[Number(idx)].replace('tok-str', 'tok-key');
+      st[Number(idx)] = orig;
+      return ph + col;
+    });
+  }
+  out = out.replace(_HL_KW, '<span class="tok-kw">$1</span>');
+  out = out.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>');
+  out = out.replace(/\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()/g, (m) => m.startsWith('tok-') ? m : `<span class="tok-fn">${m}</span>`);
+  out = out.replace(/\x00HL(\d+)\x00/g, (_, idx) => st[Number(idx)]);
+  return out;
+}
+
+/* Rich offline Markdown engine: headings, fenced code+copy, LaTeX math, tables, quotes, ordered/unordered lists, hr, inline styles */
+function renderMarkdownRich(src, collectCopy) {
+  const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+
+  const inline = (s) => {
+    const protectedSpans = [];
+    const stash = (html) => {
+      const id = protectedSpans.length;
+      protectedSpans.push(html);
+      return '\x00ST' + id + '\x00';
+    };
+    // 1. Protect inline code spans first.
+    let t = s.replace(/`([^`]+)`/g, (_, c) => stash('<code>' + esc(c) + '</code>'));
+    // 2. Protect inline LaTeX \( ... \)
+    t = t.replace(/\\\((.+?)\\\)/g, (_, tex) => stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
+    // 3. Protect inline single $...$ (strict: no leading/trailing space, not purely digits/currency)
+    t = t.replace(/(^|[^\w\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (_, pre, tex) => pre + stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
+    // 3b. Protect markdown file:// links as clean compact filename pills (no raw file:/// URL clutter!)
+    t = t.replace(/\[([^\]]+)\]\((file:\/\/[^\s)]+)\)/g, (_, label, furl) => {
+      const cleanPath = furl.replace(/^file:\/\//, '');
+      const disp = label.replace(/#L\d+(?:-L?\d+)?$/i, '');
+      return stash(`<span class="file-ref" title="${esc(cleanPath)}">${esc(disp || label)}</span>`);
+    });
+    // 3c. Protect markdown http(s) links before escaping / bare-URL linking
+    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => stash(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`));
+    t = esc(t);
+    t = t.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
+    t = t.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+    t = t.replace(/(^|[^\*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    // Auto-link bare URLs outside tags and protected spans
+    t = t.replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+    t = t.replace(/([✓✔])/g, '<span class="sg-ok">$1</span>');
+    t = t.replace(/([✗✘])/g, '<span class="sg-err">$1</span>');
+    t = t.replace(/(⚠)/g, '<span class="sg-warn">$1</span>');
+    t = t.replace(/\x00ST(\d+)\x00/g, (_, id) => protectedSpans[Number(id)]);
+    return t;
+  };
+
+  const isTableSep = (ln) => /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/.test(ln);
+  const splitCells = (ln) => ln.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+  const parseAligns = (ln) => splitCells(ln).map(c => {
+    const l = c.startsWith(':'), r = c.endsWith(':');
+    if (l && r) return 'center';
+    if (r) return 'right';
+    return 'left';
+  });
+
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    // Display math block: \[ ... \] (single or multi-line)
+    if (trimmed.startsWith('\\[')) {
+      if (trimmed.endsWith('\\]') && trimmed.length >= 4) {
+        out.push(`<div class="math-block">${renderLatex(trimmed.slice(2, -2), true)}</div>`);
+        i++; continue;
+      }
+      const mbuf = [trimmed.slice(2)];
+      i++;
+      while (i < lines.length) {
+        const lt = lines[i].trim();
+        if (lt.endsWith('\\]')) { mbuf.push(lt.slice(0, -2)); i++; break; }
+        if (lt === '\\]') { i++; break; }
+        mbuf.push(lines[i]); i++;
+      }
+      out.push(`<div class="math-block">${renderLatex(mbuf.join('\n'), true)}</div>`);
+      continue;
+    }
+
+    // Display math block: $$ ... $$ (single or multi-line)
+    if (trimmed.startsWith('$$')) {
+      if (trimmed.endsWith('$$') && trimmed.length >= 4) {
+        out.push(`<div class="math-block">${renderLatex(trimmed.slice(2, -2), true)}</div>`);
+        i++; continue;
+      }
+      const mbuf = [trimmed.slice(2)];
+      i++;
+      while (i < lines.length) {
+        const lt = lines[i].trim();
+        if (lt.endsWith('$$')) { mbuf.push(lt.slice(0, -2)); i++; break; }
+        if (lt === '$$') { i++; break; }
+        mbuf.push(lines[i]); i++;
+      }
+      out.push(`<div class="math-block">${renderLatex(mbuf.join('\n'), true)}</div>`);
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith('```')) {
+      const lang = trimmed.slice(3).trim() || 'text';
+      const buf = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        buf.push(lines[i]);
+        i++;
+      }
+      i++; // skip closing ```
+      const codeStr = buf.join('\n');
+      let copyBtn = '';
+      if (collectCopy) {
+        const cid = codeCopyStore.length;
+        codeCopyStore.push(codeStr);
+        copyBtn = `<button class="code-copy" onclick="copyText(codeCopyStore[${cid}],'已复制代码')">复制</button>`;
+      }
+      out.push(`<div class="code-block"><div class="code-hdr"><span>${esc(lang)}</span>${copyBtn}</div><pre>${highlightCode(codeStr, lang)}</pre></div>`);
+      continue;
+    }
+
+    // Blank line
+    if (!trimmed) { i++; continue; }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      out.push('<hr>'); i++; continue;
+    }
+
+    // Heading (h1-h6)
+    const hm = raw.match(/^(#{1,6})\s+(.*)$/);
+    if (hm) {
+      const lvl = hm[1].length;
+      out.push(`<h${lvl}>${inline(hm[2])}</h${lvl}>`); i++; continue;
+    }
+
+    // Table (with alignment support)
+    if (raw.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = splitCells(raw);
+      const aligns = parseAligns(lines[i + 1]);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+        rows.push(splitCells(lines[i]));
+        i++;
+      }
+      const th = '<thead><tr>' + headers.map((h, ci) => `<th style="text-align:${aligns[ci]||'left'}">${inline(h)}</th>`).join('') + '</tr></thead>';
+      const tb = '<tbody>' + rows.map(r => '<tr>' + headers.map((_, ci) => `<td style="text-align:${aligns[ci]||'left'}">${inline(r[ci] || '')}</td>`).join('') + '</tr>').join('') + '</tbody>';
+      out.push(`<div class="md-table-wrap"><table>${th}${tb}</table></div>`);
+      continue;
+    }
+
+    // Blockquote
+    if (/^\s*>\s?/.test(raw)) {
+      const qbuf = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qbuf.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      out.push('<blockquote>' + qbuf.map(inline).join('<br>') + '</blockquote>');
+      continue;
+    }
+
+    const renderLi = (bodyText) => {
+      const tm = bodyText.match(/^\[([ xX])\]\s+(.*)$/);
+      if (tm) {
+        const done = tm[1].toLowerCase() === 'x';
+        return `<li class="md-task${done?' done':''}"><span class="md-task-box">${done?'☑':'☐'}</span><span class="md-task-txt">${inline(tm[2])}</span></li>`;
+      }
+      return '<li>' + inline(bodyText) + '</li>';
+    };
+
+    // Unordered / task list (supports nested indentation cleanly)
+    if (/^\s*[-*•]\s+/.test(raw)) {
+      const baseIndent = (raw.match(/^(\s*)/) || ['',''])[1].length;
+      const items = [];
+      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+        const ind = (lines[i].match(/^(\s*)/) || ['',''])[1].length;
+        const bodyTxt = lines[i].replace(/^\s*[-*•]\s+/, '');
+        if (ind >= baseIndent + 2 && items.length) {
+          const prev = items[items.length - 1];
+          const sub = [];
+          while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i]) && ((lines[i].match(/^(\s*)/) || ['',''])[1].length >= baseIndent + 2)) {
+            sub.push(renderLi(lines[i].replace(/^\s*[-*•]\s+/, '')));
+            i++;
+          }
+          items[items.length - 1] = prev.replace(/<\/li>$/, '<ul>' + sub.join('') + '</ul></li>');
+          continue;
+        }
+        items.push(renderLi(bodyTxt));
+        i++;
+      }
+      out.push('<ul>' + items.join('') + '</ul>');
+      continue;
+    }
+
+    // Ordered list (preserves start="N", supports nested bullet sub-items & indented continuation lines)
+    if (/^\s*(\d+)[.)]\s+/.test(raw)) {
+      const baseIndent = (raw.match(/^(\s*)/) || ['',''])[1].length;
+      const startNum = parseInt((raw.match(/^\s*(\d+)[.)]\s+/) || ['','1'])[1], 10) || 1;
+      const items = [];
+      while (i < lines.length) {
+        if (/^\s*\d+[.)]\s+/.test(lines[i])) {
+          items.push('<li>' + inline(lines[i].replace(/^\s*\d+[.)]\s+/, '')) + '</li>');
+          i++;
+        } else if (items.length && /^\s*[-*•]\s+/.test(lines[i]) && ((lines[i].match(/^(\s*)/) || ['',''])[1].length >= baseIndent + 2)) {
+          const sub = [];
+          while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i]) && ((lines[i].match(/^(\s*)/) || ['',''])[1].length >= baseIndent + 2)) {
+            sub.push(renderLi(lines[i].replace(/^\s*[-*•]\s+/, '')));
+            i++;
+          }
+          items[items.length - 1] = items[items.length - 1].replace(/<\/li>$/, '<ul>' + sub.join('') + '</ul></li>');
+        } else if (items.length && lines[i].trim() && ((lines[i].match(/^(\s*)/) || ['',''])[1].length >= baseIndent + 2) && !lines[i].trim().startsWith('```') && !lines[i].trim().startsWith('#')) {
+          items[items.length - 1] = items[items.length - 1].replace(/<\/li>$/, '<br>' + inline(lines[i].trim()) + '</li>');
+          i++;
+        } else {
+          break;
+        }
+      }
+      out.push(`<ol${startNum !== 1 ? ` start="${startNum}"` : ''}>` + items.join('') + '</ol>');
+      continue;
+    }
+
+    // Paragraph (preserve intentional single line breaks for ASCII diagrams / lists)
+    const pbuf = [];
+    while (
+      i < lines.length && lines[i].trim() &&
+      !lines[i].trim().startsWith('```') &&
+      !lines[i].trim().startsWith('\\[') &&
+      !lines[i].trim().startsWith('$$') &&
+      !lines[i].match(/^#{1,6}\s+/) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !/^\s*[-*•]\s+/.test(lines[i]) &&
+      !/^\s*\d+[.)]\s+/.test(lines[i]) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))
+    ) {
+      pbuf.push(lines[i]);
+      i++;
+    }
+    // Heuristic: keep monospace box-drawing diagrams intact inside <pre>
+    const joined = pbuf.join('\n');
+    if (/[│├└┌┐┘─┬┴┼]/.test(joined) && pbuf.length >= 2) {
+      out.push(`<div class="code-block"><pre>${esc(joined)}</pre></div>`);
+    } else {
+      out.push('<p>' + pbuf.map(inline).join('<br>') + '</p>');
+    }
+  }
+  return out.join('\n');
+}
+

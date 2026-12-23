@@ -37,7 +37,7 @@ function pushNotif(pane, oldSt, newSt) {
   unreadNotifs++; updateNotifBadge(); updateTabTitle(); toast(msg, newSt === 'error');
   if (soundNotifEnabled) playChime(newSt);
   if (browserNotifEnabled && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-    try { new Notification('ai-panel · ' + label, { body: msg }); } catch (e) {}
+    try { new Notification('MuxDesk · ' + label, { body: msg }); } catch (e) {}
   }
 }
 function updateNotifBadge() {
@@ -82,7 +82,7 @@ function toggleBrowserNotif() {
     if (perm === 'granted') {
       browserNotifEnabled = true; localStorage.setItem('aip_bnotif','1');
       updateNotifButtons(); renderNotifHint();
-      new Notification('ai-panel', { body: '桌面通知已开启' });
+      new Notification('MuxDesk', { body: '桌面通知已开启' });
       toast('已开启桌面提醒');
     } else {
       renderNotifHint();
@@ -115,9 +115,16 @@ async function fetchNodes() {
 }
 function openNodesModal() {
   fetchNodes().then(() => {
+    const updatable = nodes.filter(n => n.node_id !== 'local' && n.online && latestAgentVer && n.version && n.version !== latestAgentVer && n.version !== '0.1.0');
+    const upAllBtn = document.getElementById('nodesUpgradeAllBtn');
+    if (upAllBtn) {
+      upAllBtn.style.display = updatable.length >= 2 ? 'inline-flex' : 'none';
+      upAllBtn.textContent = `全部升级 (${updatable.length})`;
+    }
     document.getElementById('nodesList').innerHTML = nodes.map(n => {
       const outdated = n.node_id !== 'local' && n.online && latestAgentVer && n.version && n.version !== latestAgentVer;
       const verTag = n.node_id === 'local' ? '' : ` · v${esc(n.version||'?')}`;
+      const seenAge = (n.node_id !== 'local' && n.last_seen) ? ` · ${fmtAge(n.last_seen)}前` : '';
       const actBtn = outdated
         ? (n.version === '0.1.0'
             ? `<button class="btn btn-sm btn-warn" style="margin-left:8px" onclick="copyUpgradeCmd()">复制升级命令</button>`
@@ -125,14 +132,25 @@ function openNodesModal() {
         : '';
       return `<div class="node-row">
       <div><span class="dot ${n.online?'online':'offline'}"></span> <b>${esc(n.node_id)}</b> <span style="color:var(--muted);margin-left:6px">${esc(n.hostname)} (${esc(n.ip||'-')})${verTag}</span></div>
-      <div class="row" style="color:var(--muted)">pane: ${n.pane_count||0} · ${n.online?'在线':'离线'}${actBtn}</div></div>`;
+      <div class="row" style="color:var(--muted)">pane: ${n.pane_count||0} · ${n.online?'在线':'离线'}${esc(seenAge)}${actBtn}</div></div>`;
     }).join('');
     document.getElementById('agentCmdBox').textContent =
       `curl -sS ${hubUrl}/agent/ai_panel_agent.py -o ai_panel_agent.py\nnohup python3 ai_panel_agent.py --hub ${hubUrl} --token ${agentToken} --node "$(hostname -s)" > agent.log 2>&1 &`;
     document.getElementById('a2aCmdBox').textContent =
-      `# 列出全部机器上的可调用 Agent\n./bin/ai-panel a2a list\n# 同步调用远端会话并等待回复（替换节点名与会话名）\n./bin/ai-panel a2a ask "NODE_NAME::SESSION_NAME" "请帮我检查最新训练指标" --from "local::codex" --timeout 120\n# HTTP API 方式（任意语言 / 远端机器可用）\ncurl -sS --noproxy '*' -H "Authorization: Bearer ${agentToken}" ${hubUrl}/api/a2a/agents`;
+      `# 列出全部机器上的可调用 Agent\n./bin/muxdesk a2a list\n# 同步调用远端会话并等待回复（替换节点名与会话名）\n./bin/muxdesk a2a ask "NODE_NAME::SESSION_NAME" "请帮我检查最新训练指标" --from "local::codex" --timeout 120\n# HTTP API 方式（任意语言 / 远端机器可用）\ncurl -sS --noproxy '*' -H "Authorization: Bearer ${agentToken}" ${hubUrl}/api/a2a/agents`;
     document.getElementById('nodesModal').classList.add('open');
   });
+}
+async function upgradeAllOutdatedNodes() {
+  const targets = nodes.filter(n => n.node_id !== 'local' && n.online && latestAgentVer && n.version && n.version !== latestAgentVer && n.version !== '0.1.0');
+  if (!targets.length) return;
+  let okCnt = 0;
+  for (const n of targets) {
+    const d = await apiCmd('self_update', {}, n.node_id, true);
+    if (d && d.ok) okCnt++;
+  }
+  toast(`已向 ${okCnt}/${targets.length} 个节点发送升级指令`);
+  setTimeout(() => { fetchNodes(); openNodesModal(); }, 3500);
 }
 function copyAgentCmd() { copyText(document.getElementById('agentCmdBox').textContent, '已复制接入命令'); }
 function copyUpgradeCmd() {
@@ -171,10 +189,111 @@ async function fetchPanes() {
   const ib = document.getElementById('inboxBadge');
   if (wc + ec > 0) { ib.style.display = 'inline-block'; ib.textContent = wc + ec; } else ib.style.display = 'none';
   if (selectedKey && !currentPane()) selectedKey = null;
-  renderList(); updateDetailHeader();
+  renderList(); updateDetailHeader(); updateMobileBackBadge();
 }
 
-function renderList() {
+const _DRAFT_KEY = 'aip_drafts_v1';
+let composerDrafts = (function(){ try { const o = JSON.parse(localStorage.getItem(_DRAFT_KEY) || '{}'); return (o && typeof o === 'object') ? o : {}; } catch (_) { return {}; } })();
+let draftSaveTimer = null;
+function _persistDrafts() {
+  try {
+    const keys = Object.keys(composerDrafts);
+    if (keys.length > 40) keys.slice(0, keys.length - 40).forEach(k => delete composerDrafts[k]);
+    localStorage.setItem(_DRAFT_KEY, JSON.stringify(composerDrafts));
+  } catch (_) {}
+}
+function saveComposerDraft(key, val) {
+  if (!key) return;
+  const s = String(val || '');
+  if (s.trim()) composerDrafts[key] = s.slice(0, 16000);
+  else delete composerDrafts[key];
+  _persistDrafts();
+}
+function loadComposerDraft(key) { return (key && composerDrafts[key]) ? composerDrafts[key] : ''; }
+function hasComposerDraft(key) { return !!(key && composerDrafts[key] && composerDrafts[key].trim()); }
+function clearComposerDraft(key) {
+  if (!key || !composerDrafts[key]) return;
+  delete composerDrafts[key];
+  _persistDrafts();
+  renderList();
+}
+
+function updateMobileBackBadge() {
+  const b = document.getElementById('mobileBackBadge');
+  if (!b) return;
+  const otherUrgent = allSessionPanes.filter(p => p.remote_key !== selectedKey && (p.status === 'waiting_input' || p.status === 'error')).length;
+  if (otherUrgent > 0) { b.style.display = 'inline-block'; b.textContent = otherUrgent > 9 ? '9+' : String(otherUrgent); }
+  else b.style.display = 'none';
+}
+
+function syncUrlHash() {
+  if (!selectedKey) return;
+  try {
+    localStorage.setItem('aip_last_pane', selectedKey);
+    const nextHash = '#' + encodeURIComponent(selectedKey) + '/' + encodeURIComponent(activeTab || 'transcript');
+    if (location.hash !== nextHash) history.replaceState(null, '', nextHash);
+  } catch (_) {}
+}
+function parseUrlHash() {
+  const raw = String(location.hash || '').replace(/^#/, '');
+  if (!raw) return null;
+  const idx = raw.lastIndexOf('/');
+  const key = decodeURIComponent(idx >= 0 ? raw.slice(0, idx) : raw);
+  const tab = idx >= 0 ? decodeURIComponent(raw.slice(idx + 1)) : '';
+  const validTabs = new Set(['transcript', 'tail', 'git_diff', 'tool_info', 'events', 'queue']);
+  return { key, tab: validTabs.has(tab) ? tab : '' };
+}
+function restoreInitialPane() {
+  if (selectedKey || !allSessionPanes.length) return;
+  const parsed = parseUrlHash();
+  let targetKey = parsed ? parsed.key : '';
+  let targetTab = parsed ? parsed.tab : '';
+  if (!targetKey) {
+    try { targetKey = localStorage.getItem('aip_last_pane') || ''; } catch (_) {}
+  }
+  if (!targetKey) return;
+  if (allSessionPanes.some(p => p.remote_key === targetKey)) {
+    selectPane(targetKey);
+    if (targetTab && targetTab !== activeTab) switchTab(targetTab, true);
+  }
+}
+window.addEventListener('hashchange', () => {
+  const parsed = parseUrlHash();
+  if (!parsed || !parsed.key) return;
+  if (allSessionPanes.some(p => p.remote_key === parsed.key)) {
+    if (selectedKey !== parsed.key) selectPane(parsed.key);
+    if (parsed.tab && parsed.tab !== activeTab) switchTab(parsed.tab, true);
+  }
+});
+
+let pinnedKeys = [];
+function isPanePinned(key) { return pinnedKeys.indexOf(key) >= 0; }
+function togglePinPane(key, ev) {
+  if (ev) ev.stopPropagation();
+  const idx = pinnedKeys.indexOf(key);
+  if (idx >= 0) pinnedKeys.splice(idx, 1);
+  else pinnedKeys.unshift(key);
+  if (pinnedKeys.length > 50) pinnedKeys = pinnedKeys.slice(0, 50);
+  if (typeof syncPrefsPatch === 'function') syncPrefsPatch({ pinned_keys: pinnedKeys.slice() });
+  renderList();
+}
+function quickChipStatus(val) {
+  const sf = document.getElementById('statusFilter');
+  if (sf) sf.value = val;
+  document.querySelectorAll('#asideQuickChips .qchip').forEach(el => {
+    el.classList.toggle('active', el.dataset.qchip === val);
+  });
+  renderList();
+}
+function syncQuickChipUI() {
+  const sf = document.getElementById('statusFilter');
+  const val = sf ? sf.value : 'all';
+  document.querySelectorAll('#asideQuickChips .qchip').forEach(el => {
+    el.classList.toggle('active', el.dataset.qchip === val);
+  });
+}
+
+function getVisibleSortedPanes() {
   const q = document.getElementById('searchInput').value.trim().toLowerCase();
   const sf = document.getElementById('statusFilter').value;
   const tf = document.getElementById('toolFilter').value;
@@ -183,16 +302,30 @@ function renderList() {
   else if (sf !== 'all') items = items.filter(p => p.status === sf);
   if (tf !== 'all') items = items.filter(p => p.tool === tf);
   if (q) items = items.filter(p => (p.session||'').toLowerCase().includes(q) || (p.node_id||'').toLowerCase().includes(q) || (p.title||'').toLowerCase().includes(q) || (p.cwd||'').toLowerCase().includes(q));
-  items.sort((a, b) => (PRIO[a.status] ?? 9) - (PRIO[b.status] ?? 9) || a.node_id.localeCompare(b.node_id) || a.session.localeCompare(b.session));
+  items.sort((a, b) => {
+    const pa = isPanePinned(a.remote_key) ? 0 : 1;
+    const pb = isPanePinned(b.remote_key) ? 0 : 1;
+    if (pa !== pb) return pa - pb;
+    return (PRIO[a.status] ?? 9) - (PRIO[b.status] ?? 9) || a.node_id.localeCompare(b.node_id) || a.session.localeCompare(b.session);
+  });
+  return items;
+}
+
+function renderList() {
+  syncQuickChipUI();
+  const items = getVisibleSortedPanes();
   const box = document.getElementById('sessionList');
   if (!items.length) { setHtmlIfChanged(box, '<div style="text-align:center;color:var(--muted);padding:28px 10px;font-size:13px">没有匹配的会话</div>'); return; }
   const html = items.map(p => {
     const active = p.remote_key === selectedKey ? ' active' : '';
+    const pinned = isPanePinned(p.remote_key);
+    const hasDraft = hasComposerDraft(p.remote_key);
     const sibCount = allSessionPanes.filter(x => x.node_id === p.node_id && x.session === p.session).length;
     const subTag = sibCount > 1 ? `<span class="tool-tag">⧉${sibCount}窗</span>` : '';
+    const draftTag = hasDraft ? `<span class="draft-tag">草稿</span>` : '';
     return `<div class="card${active}" onclick="selectPane('${esc(p.remote_key)}')">
-      <div class="card-top"><span class="sess-name">${esc(p.session)}</span><span class="badge ${esc(p.status)}"><span class="dot ${esc(p.status)}"></span>${STATE_LABEL[p.status]||p.status}</span></div>
-      <div class="card-meta"><span class="${p.node_id!=='local'?'node-tag remote':'node-tag'}">${esc(p.node_id)}</span><span class="tool-tag" data-tool="${esc(p.tool)}">${esc(p.tool)}</span>${subTag}<span>${fmtAge(p.status_since)}${p.muted?' · 静音':''}</span></div>
+      <div class="card-top"><span class="sess-name">${esc(p.session)}</span><span class="card-acts"><button type="button" class="pin-btn${pinned?' pinned':''}" onclick="togglePinPane('${esc(p.remote_key)}',event)" title="${pinned?'取消置顶':'置顶会话'}">${pinned?'★':'☆'}</button><span class="badge ${esc(p.status)}"><span class="dot ${esc(p.status)}"></span>${STATE_LABEL[p.status]||p.status}</span></span></div>
+      <div class="card-meta"><span class="${p.node_id!=='local'?'node-tag remote':'node-tag'}">${esc(p.node_id)}</span><span class="tool-tag" data-tool="${esc(p.tool)}">${esc(p.tool)}</span>${subTag}${draftTag}<span>${fmtAge(p.status_since)}${p.muted?' · 静音':''}</span></div>
       ${p.title ? `<div class="card-title">${esc(p.title)}</div>` : ''}
     </div>`;
   }).join('');
@@ -207,7 +340,12 @@ window.addEventListener('resize', () => {
 });
 
 function selectPane(key) {
+  const prevKey = selectedKey;
   const changed = selectedKey !== key;
+  if (changed && prevKey) {
+    const ta = document.getElementById('sendText');
+    if (ta) saveComposerDraft(prevKey, ta.value);
+  }
   selectedKey = key;
   if (window.innerWidth <= 860) document.body.classList.add('mobile-detail');
   const p = currentPane();
@@ -218,13 +356,21 @@ function selectPane(key) {
     ipProbeSeq++; ipProbeTs = 0;
     forceTailBottom = true; lastRenderedTailKey = ''; lastRenderedTailHtml = '';
     lastPlainTail = ''; lastPaneCols = 0;
-    lastTranscriptKey = ''; lastTranscriptSig = ''; lastEventsSig = ''; activeDiffFile = '';
+    lastTranscriptKey = ''; lastTranscriptSig = ''; lastEventsSig = ''; activeDiffFile = ''; lastGitDiffText = '';
     histIdx = -1; histDraft = ''; histItems = [];
     lastTranscriptPrompts = []; lastTranscriptAssistant = ''; activePromptIdx = -1; pendingJumpIdx = null; lastPromptsSig = '';
     currentInteractivePrompt = null; currentInteractiveKey = ''; lastInteractiveSig = ''; renderInteractivePrompt(null, '');
     clearTermSearchState();
     closeModelPop();
     setModelButtonLabel(p.tool, '', '');
+    const ta = document.getElementById('sendText');
+    if (ta) {
+      ta.value = loadComposerDraft(key);
+      if (typeof setMdPreview === 'function') setMdPreview(false);
+      if (typeof autoSizeComposer === 'function') autoSizeComposer();
+    }
+    const artBtn = document.getElementById('artifactBtn');
+    if (artBtn) artBtn.style.display = (p.tool === 'agy' || p.tool === 'claude') ? 'inline-flex' : 'none';
     // Smart unified default view: reading-first Markdown chat for Codex, Claude, AND agy on ALL nodes!
     // Auto-open terminal when waiting for approval / trust prompt so user can confirm immediately.
     const preferChat = ['codex', 'claude', 'agy'].includes(p.tool) && p.status !== 'waiting_input';
@@ -232,7 +378,8 @@ function selectPane(key) {
     // Auto-show keypad if waiting for approval or in terminal mode.
     toggleKeypad(p.status === 'waiting_input' || activeTab === 'tail');
   }
-  renderList(); updateDetailHeader(); renderPromptOutline(); updateComposerQueuePill(); switchTab(activeTab, true);
+  renderList(); updateDetailHeader(); updateMobileBackBadge(); renderPromptOutline(); updateComposerQueuePill(); switchTab(activeTab, true);
+  syncUrlHash();
   fetchSkillsForCurrent(); fetchToolInfo();
 }
 
@@ -288,6 +435,7 @@ function switchTab(tab, fromSelect) {
     ipCard.classList.toggle('open', showIp);
   }
   if (!fromSelect && tab === 'tail') toggleKeypad(true);
+  syncUrlHash();
   refreshActiveTab();
   setTimeout(updateJumpPill, 80);
 }
@@ -543,7 +691,7 @@ async function fetchTranscript(manual) {
   lastTranscriptAssistant = _lastAsst ? _lastAsst.text.trim() : '';
   renderPromptOutline();
   // Clear optimistic user bubble once the real message appears or after 30s.
-  if (optimisticMsg && optimisticMsg.key === key) {
+  if (optimisticMsg && optimisticMsg.key === key && optimisticMsg.state !== 'error') {
     const matched = msgs.slice(-4).some(m => m.role === 'user' && (m.text||'').trim() === optimisticMsg.text.trim());
     if (matched || (Date.now() - optimisticMsg.ts) > 30000) optimisticMsg = null;
   }
@@ -627,7 +775,10 @@ async function fetchTranscript(manual) {
 
   let optHtml = '';
   if (optActive) {
-    optHtml = `<div class="msg-card user optimistic"><div class="md-view">${renderMarkdownRich(optimisticMsg.text, true)}</div><div class="msg-opt-tag">${esc(optimisticMsg.state || '已发送，等待响应…')}</div></div>`;
+    const isOptErr = optimisticMsg.state === 'error';
+    optHtml = isOptErr
+      ? `<div class="msg-card user optimistic is-err"><div class="md-view">${renderMarkdownRich(optimisticMsg.text, true)}</div><div class="msg-opt-row"><span class="msg-opt-tag">发送失败：${esc(optimisticMsg.errMsg || '请检查网络或会话状态')}</span><button type="button" class="btn btn-sm" onclick="retryOptimisticSend()">重试</button><button type="button" class="btn btn-sm btn-ghost" onclick="dismissOptimisticMsg()">忽略</button></div></div>`
+      : `<div class="msg-card user optimistic"><div class="md-view">${renderMarkdownRich(optimisticMsg.text, true)}</div><div class="msg-opt-tag">${esc(optimisticMsg.state || '已发送，等待响应…')}</div></div>`;
   }
 
   let actHtml = '';
@@ -787,18 +938,31 @@ function toggleUserFold(idx, btn) {
   btn.textContent = open ? '收起' : '展开';
 }
 
+let lastGitDiffText = '';
+function copyLastGitDiff() {
+  if (!lastGitDiffText) { toast('暂无 Diff 可复制', true); return; }
+  copyText(lastGitDiffText, '已复制 Diff');
+}
 async function fetchGitDiff(filePath) {
   const p = currentPane(); if (!p) return;
   if (typeof filePath === 'string') activeDiffFile = filePath;
   const box = document.getElementById('gitDiffBox');
-  box.innerHTML = '<div style="color:var(--muted);padding:12px">检查 Git 变更中...</div>';
+  if (!box.innerHTML.trim()) box.innerHTML = '<div style="color:var(--muted);padding:12px">检查 Git 变更中...</div>';
   const data = await apiGet(`/api/git_diff?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}&file=${encodeURIComponent(activeDiffFile)}`);
   if (!data || !data.ok) { box.innerHTML = `<div class="empty">${esc((data&&data.error)||'读取失败')}</div>`; return; }
-  if (!data.is_git) { box.innerHTML = `<div class="empty">${esc(data.message||'非 Git 仓库')}</div>`; return; }
+  if (!data.is_git) { lastGitDiffText = ''; box.innerHTML = `<div class="empty">${esc(data.message||'非 Git 仓库')}</div>`; return; }
   const files = data.files || [];
-  let html = `<div class="info-sec"><div class="row" style="flex-wrap:wrap;justify-content:space-between;margin-bottom:8px">
-    <div><span class="tool-tag" style="background:rgba(56,189,248,.16);color:#7dd3fc">branch: ${esc(data.branch)}</span><span style="font-size:12px;color:var(--muted);margin-left:8px">${esc(data.repo_root)} · ${files.length} 个变更</span></div>
-    <button class="btn" onclick="fetchGitDiff('')">全部 diff</button></div>`;
+  lastGitDiffText = data.diff || '';
+  let plusCnt = 0, minusCnt = 0;
+  if (lastGitDiffText) {
+    lastGitDiffText.split('\n').forEach(ln => {
+      if (ln.startsWith('+') && !ln.startsWith('+++ ')) plusCnt++;
+      else if (ln.startsWith('-') && !ln.startsWith('--- ')) minusCnt++;
+    });
+  }
+  let html = `<div class="info-sec"><div class="row" style="flex-wrap:wrap;justify-content:space-between;margin-bottom:8px;gap:8px">
+    <div class="row" style="flex-wrap:wrap;gap:6px"><span class="tool-tag diff-branch-tag">branch: ${esc(data.branch)}</span><span class="diff-stat-pill"><span class="plus">+${plusCnt}</span> / <span class="minus">-${minusCnt}</span></span><span style="font-size:12px;color:var(--muted)">${esc(data.repo_root)} · ${files.length} 个变更</span></div>
+    <div class="row" style="gap:5px"><button class="btn btn-sm" onclick="fetchGitDiff(activeDiffFile)">刷新</button><button class="btn btn-sm" onclick="copyLastGitDiff()">复制 Diff</button><button class="btn btn-sm" onclick="fetchGitDiff('')">全部</button></div></div>`;
   if (files.length) html += `<div class="row" style="flex-wrap:wrap;gap:5px">` + files.map(f => `<span class="diff-file${f.path===activeDiffFile?' active':''}" onclick="fetchGitDiff('${esc(f.path).replace(/'/g,"\\'")}')"><b style="color:var(--wait)">${esc(f.status)}</b>${esc(f.path)}</span>`).join('') + `</div>`;
   html += `</div>`;
   if (data.stat) html += `<pre class="ev-item" style="font-family:ui-monospace,monospace;white-space:pre;overflow-x:auto">${esc(data.stat)}</pre>`;
@@ -824,7 +988,7 @@ async function fetchEvents() {
   if (!data || !data.ok) return;
   const items = data.events || [], sig = items.length ? `${p?p.remote_key:''}|${items[0].id}|${items.length}` : 'empty';
   if (sig === lastEventsSig) return; lastEventsSig = sig;
-  document.getElementById('eventsBox').innerHTML = items.length ? items.map(e => `<div class="ev-item"><div class="ev-top"><span>[${esc(e.kind)}] ${esc(e.old_status)} → ${esc(e.new_status)} (${esc(e.source)})</span><span>${new Date((e.ts||0)*1000).toLocaleTimeString()}</span></div><div style="white-space:pre-wrap;color:#dbe7f8">${esc((e.message||'').slice(0,400))}</div></div>`).join('') : '<div class="empty">暂无事件</div>';
+  document.getElementById('eventsBox').innerHTML = items.length ? items.map(e => `<div class="ev-item"><div class="ev-top"><span>[${esc(e.kind)}] ${esc(e.old_status)} → ${esc(e.new_status)} (${esc(e.source)})</span><span>${new Date((e.ts||0)*1000).toLocaleTimeString()}</span></div><div style="white-space:pre-wrap;color:var(--text-soft)">${esc((e.message||'').slice(0,400))}</div></div>`).join('') : '<div class="empty">暂无事件</div>';
 }
 const QUEUE_STATUS_LABEL = { pending: '排队中', sent: '已发送', failed: '失败', cancelled: '已取消' };
 function setQueueScope(sc) {
@@ -899,20 +1063,137 @@ async function fetchToolInfo() {
   document.getElementById('toolShortcuts').innerHTML = (toolInfoCache.shortcuts||[]).map(s => `<button class="kbtn tool" title="${esc(s.desc||'')}" onclick="sendKey('${esc(s.key)}')">${esc(s.label)}</button>`).join('');
   let h = '';
   if ((toolInfoCache.extra_launch_hints||[]).length) h += `<div class="info-sec"><h4>快捷启动命令</h4><div class="row" style="flex-wrap:wrap">` + toolInfoCache.extra_launch_hints.map(x => `<button class="btn" onclick="insertCommand('${esc(x.cmd)}')">${esc(x.label)}: <code>${esc(x.cmd)}</code></button>`).join('') + `</div></div>`;
-  if ((toolInfoCache.plans||[]).length) h += `<div class="info-sec"><h4>Claude Plans (${toolInfoCache.plans.length}) — 点击预览</h4>` + toolInfoCache.plans.map(pl => `<div class="ev-item" style="cursor:pointer" onclick="openArtifact('claude_plan','${esc(pl.name)}','')"><div class="ev-top"><b style="color:var(--accent)">${esc(pl.name)}</b><span>预览</span></div><div style="color:#cbd5e1">${esc(pl.preview)}</div></div>`).join('') + `</div>`;
+  if ((toolInfoCache.plans||[]).length) h += `<div class="info-sec"><h4>Claude Plans (${toolInfoCache.plans.length}) — 点击预览</h4>` + toolInfoCache.plans.map(pl => `<div class="ev-item" style="cursor:pointer" onclick="openArtifact('claude_plan','${esc(pl.name)}','')"><div class="ev-top"><b style="color:var(--accent)">${esc(pl.name)}</b><span>预览</span></div><div style="color:var(--muted)">${esc(pl.preview)}</div></div>`).join('') + `</div>`;
   if ((toolInfoCache.subagents||[]).length) h += `<div class="info-sec"><h4>Claude 子 Agent (${toolInfoCache.subagents.length})</h4>` + toolInfoCache.subagents.map(sa => `<div class="ev-item"><div class="ev-top"><b>${esc(sa.id)}</b><span>${esc(sa.type)}</span></div><div style="color:var(--muted)">${esc(sa.project)}</div></div>`).join('') + `</div>`;
   if ((toolInfoCache.sessions||[]).length) h += `<div class="info-sec"><h4>Claude 会话 (${toolInfoCache.sessions.length})</h4>` + toolInfoCache.sessions.map(s => `<div class="ev-item"><div class="ev-top"><b>${esc(s.name)}</b><span>${esc(s.status)} · v${esc(s.version)}</span></div><div style="color:var(--muted)">${esc(s.cwd)}</div></div>`).join('') + `</div>`;
   if ((toolInfoCache.models||[]).length) h += `<div class="info-sec"><h4>Codex 可用模型</h4><div class="row" style="flex-wrap:wrap">` + toolInfoCache.models.map(m => `<span class="tool-tag" style="padding:3px 7px;font-size:11.5px;text-transform:none">${esc(m)}</span>`).join('') + `</div></div>`;
   if ((toolInfoCache.recent_prompts||[]).length) h += `<div class="info-sec"><h4>Codex 近期指令（点击填入）</h4>` + toolInfoCache.recent_prompts.map(rp => `<div class="ev-item" style="cursor:pointer" onclick="insertCommand('${esc(rp.text).replace(/'/g,'')}')">${esc(rp.text)}</div>`).join('') + `</div>`;
-  if ((toolInfoCache.conversations||[]).length) h += `<div class="info-sec"><h4>agy 最近对话与 Artifacts</h4>` + toolInfoCache.conversations.map(c => `<div class="ev-item"><div class="ev-top"><b>${esc(c.short_id)}</b><span>${esc(c.id)}</span></div><div class="row" style="flex-wrap:wrap;gap:5px;margin-top:4px">${(c.artifacts||[]).length ? c.artifacts.map(a => `<button class="btn" style="padding:2px 7px;font-size:11px" onclick="openArtifact('agy_artifact','${esc(a)}','${esc(c.id)}')">${esc(a)}</button>`).join('') : '<span style="color:var(--muted)">(无 .md 产物)</span>'}</div></div>`).join('') + `</div>`;
+  if ((toolInfoCache.conversations||[]).length) h += `<div class="info-sec"><h4>agy 最近对话与 Artifacts <button type="button" class="btn btn-sm" style="margin-left:8px" onclick="openArtifactBrowser()">打开产物浏览器</button></h4>` + toolInfoCache.conversations.map(c => `<div class="ev-item"><div class="ev-top"><b>${esc(c.short_id)}${c.current?' <span class="art-badge cur">当前会话</span>':''}</b><span>${esc(c.id)}</span></div><div class="row" style="flex-wrap:wrap;gap:5px;margin-top:4px">${(c.artifacts||[]).length ? c.artifacts.map(a => `<button class="btn btn-sm" style="padding:2px 7px;font-size:11px" onclick="openArtifact('agy_artifact','${esc(a)}','${esc(c.id)}')">${esc(a)}</button>`).join('') : '<span style="color:var(--muted)">(无 .md 产物)</span>'}</div></div>`).join('') + `</div>`;
   document.getElementById('toolInfoBox').innerHTML = h || '<div class="empty">当前工具暂无额外元数据</div>';
 }
 
-async function openArtifact(kind, name, convId) {
-  const data = await apiGet(`/api/artifact?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}&conv_id=${encodeURIComponent(convId||'')}`);
+let artBrowserScope = 'current', artBrowserFromList = false;
+async function openArtifactBrowser() {
+  const p = currentPane();
+  if (!p) { toast('请先选择一个会话', true); return; }
+  closeMoreMenu(); closeFontMenu(); closeThemeMenu(); closeModelPop();
+  document.getElementById('artSearchInput').value = '';
+  document.getElementById('artBrowserTitle').textContent = p.tool === 'claude' ? `Plans · ${p.session}` : `产物 · ${p.session}`;
+  const natBtn = document.getElementById('artNativeTermBtn');
+  if (natBtn) natBtn.style.display = p.tool === 'agy' ? 'inline-flex' : 'none';
+  document.getElementById('artifactBrowserModal').classList.add('open');
+  document.getElementById('artBrowserBody').innerHTML = '<div style="color:var(--muted);padding:18px;text-align:center">读取产物列表中...</div>';
+  await refreshArtifactBrowser(true);
+}
+async function refreshArtifactBrowser(autoScope) {
+  const p = currentPane(); if (!p) return;
+  await fetchToolInfo();
+  const data = toolInfoCache || {};
+  const convTag = document.getElementById('artBrowserConvTag');
+  if (convTag) {
+    if (p.tool === 'agy' && data.current_conv_id) { convTag.style.display = 'inline-block'; convTag.textContent = data.current_conv_id.slice(0, 8); }
+    else { convTag.style.display = 'none'; }
+  }
+  if (autoScope && p.tool === 'agy') {
+    const curConv = (data.conversations || []).find(c => c.current);
+    const hasCur = curConv && ((curConv.artifacts_detail || curConv.artifacts || []).length > 0);
+    artBrowserScope = hasCur ? 'current' : 'all';
+  }
+  document.getElementById('artScopeCur').style.display = p.tool === 'agy' ? 'inline-flex' : 'none';
+  document.getElementById('artScopeAll').style.display = p.tool === 'agy' ? 'inline-flex' : 'none';
+  document.getElementById('artScopeCur').classList.toggle('btn-active', artBrowserScope === 'current');
+  document.getElementById('artScopeAll').classList.toggle('btn-active', artBrowserScope === 'all');
+  renderArtifactBrowser();
+}
+function setArtifactScope(sc) {
+  artBrowserScope = sc === 'all' ? 'all' : 'current';
+  document.getElementById('artScopeCur').classList.toggle('btn-active', artBrowserScope === 'current');
+  document.getElementById('artScopeAll').classList.toggle('btn-active', artBrowserScope === 'all');
+  renderArtifactBrowser();
+}
+function renderArtifactBrowser() {
+  const body = document.getElementById('artBrowserBody');
+  const p = currentPane();
+  if (!body || !p) return;
+  const q = (document.getElementById('artSearchInput').value || '').trim().toLowerCase();
+  const data = toolInfoCache || {};
+  const cards = [];
+  if (p.tool === 'claude') {
+    (data.plans || []).forEach(pl => {
+      if (q && !(pl.name || '').toLowerCase().includes(q) && !(pl.preview || '').toLowerCase().includes(q)) return;
+      cards.push(`<div class="art-card" onclick="openBrowserArtifact('claude_plan','${esc(pl.name)}','')">
+        <div class="art-head"><span class="art-name">${esc(pl.name)}</span><span class="art-badges"><span class="art-badge">Claude Plan</span></span></div>
+        ${pl.preview ? `<div class="art-sum">${esc(pl.preview)}</div>` : ''}
+        <div class="art-meta">${pl.mtime ? esc(fmtAge(pl.mtime) + '前') : ''}${pl.size ? ' · ' + esc(fmtBytes(pl.size)) : ''}</div>
+      </div>`);
+    });
+  } else {
+    const convs = (data.conversations || []).filter(c => artBrowserScope === 'all' || c.current);
+    convs.forEach(c => {
+      const list = Array.isArray(c.artifacts_detail) && c.artifacts_detail.length
+        ? c.artifacts_detail
+        : (c.artifacts || []).map(nm => ({ name: nm, size: 0, mtime: c.mtime || 0, summary: '' }));
+      list.forEach(a => {
+        if (q && !(a.name || '').toLowerCase().includes(q) && !(a.summary || '').toLowerCase().includes(q) && !(c.short_id || '').toLowerCase().includes(q)) return;
+        const badges = [];
+        if (c.current) badges.push('<span class="art-badge cur">当前会话</span>');
+        if (a.request_feedback) badges.push('<span class="art-badge fb">待确认</span>');
+        if (a.user_facing) badges.push('<span class="art-badge">用户可见</span>');
+        cards.push(`<div class="art-card" onclick="openBrowserArtifact('agy_artifact','${esc(a.name)}','${esc(c.id)}')">
+          <div class="art-head"><span class="art-name">${esc(a.name)}</span><span class="art-badges">${badges.join('')}</span></div>
+          ${a.summary ? `<div class="art-sum">${esc(a.summary)}</div>` : ''}
+          <div class="art-meta">${esc(c.short_id)}${a.mtime ? ' · ' + esc(fmtAge(a.mtime) + '前') : ''}${a.size ? ' · ' + esc(fmtBytes(a.size)) : ''}</div>
+        </div>`);
+      });
+    });
+  }
+  if (!cards.length) {
+    const hint = (p.tool === 'agy' && artBrowserScope === 'current')
+      ? '当前会话暂无 .md 产物，可切换到「全部对话」查看历史产物。'
+      : '未找到匹配的 Markdown 产物（旧版本远端节点升级到 v0.3.0 后可浏览远端产物）。';
+    body.innerHTML = `<div class="empty" style="padding:32px">${esc(hint)}</div>`;
+    return;
+  }
+  body.innerHTML = cards.join('');
+}
+function openBrowserArtifact(kind, name, convId) {
+  artBrowserFromList = true;
+  document.getElementById('artifactBrowserModal').classList.remove('open');
+  openArtifact(kind, name, convId, true);
+}
+function backToArtifactBrowser() {
+  document.getElementById('mdModal').classList.remove('open');
+  openArtifactBrowser();
+}
+function openNativeArtifactInTerm() {
+  closeModals();
+  openNativeSlashInTerm('/artifact');
+}
+
+async function openArtifact(kind, name, convId, fromBrowser) {
+  const p = currentPane();
+  const node = p ? p.node_id : 'local';
+  const data = await apiGet(`/api/artifact?node=${encodeURIComponent(node)}&kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}&conv_id=${encodeURIComponent(convId||'')}`);
   if (!data || !data.ok) { toast((data&&data.error)||'读取失败', true); return; }
   lastMdRaw = data.content || ''; mdShowRaw = false; codeCopyStore = [];
   document.getElementById('mdTitle').textContent = name + (data.truncated?' (已截断)':'');
+  const backBtn = document.getElementById('mdBackBtn');
+  if (backBtn) backBtn.style.display = (fromBrowser || artBrowserFromList) ? 'inline-flex' : 'none';
+  artBrowserFromList = !!fromBrowser;
+  const metaBar = document.getElementById('mdMetaBar');
+  if (metaBar) {
+    const m = data.meta || {};
+    const tags = [];
+    if (m.request_feedback) tags.push('<span class="art-badge fb">待确认</span>');
+    if (m.user_facing) tags.push('<span class="art-badge">用户可见</span>');
+    if (data.size) tags.push(`<span class="art-badge">${esc(fmtBytes(data.size))}</span>`);
+    if (m.summary || tags.length) {
+      metaBar.style.display = 'block';
+      metaBar.innerHTML = `${tags.length ? `<div class="row" style="gap:5px;margin-bottom:${m.summary?'4px':'0'}">${tags.join('')}</div>` : ''}${m.summary ? `<div>${esc(m.summary)}</div>` : ''}`;
+    } else {
+      metaBar.style.display = 'none';
+    }
+  }
   document.getElementById('mdRendered').innerHTML = renderMarkdownRich(lastMdRaw, true);
   document.getElementById('mdRaw').textContent = lastMdRaw;
   document.getElementById('mdRendered').style.display = 'block';
@@ -923,6 +1204,11 @@ async function openArtifact(kind, name, convId) {
 function toggleMdRaw() { mdShowRaw = !mdShowRaw; document.getElementById('mdRendered').style.display = mdShowRaw?'none':'block'; document.getElementById('mdRaw').style.display = mdShowRaw?'block':'none'; document.getElementById('mdToggleBtn').textContent = mdShowRaw?'渲染预览':'源码'; }
 function copyMdRaw() { copyText(lastMdRaw, '已复制 Markdown'); }
 
+const inboxDrafts = {};
+function onInboxDraftInput(rk, val) { inboxDrafts[rk] = val; }
+function onInboxKeydown(ev, n, p, id, rk) {
+  if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); inboxSend(n, p, id, rk); }
+}
 async function openInboxModal() {
   document.getElementById('inboxModal').classList.add('open');
   const body = document.getElementById('inboxBody');
@@ -933,17 +1219,18 @@ async function openInboxModal() {
     const t = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=12`);
     const ctxHtml = (t && t.ok && t.html) ? t.html : esc((t && t.text) || p.last_summary || '');
     const id = 'ib_' + p.remote_key.replace(/[^a-zA-Z0-9_]/g,'_');
+    const saved = esc(inboxDrafts[p.remote_key] || '');
     return `<div class="inbox-card${p.status==='error'?' err':''}">
-      <div class="row" style="justify-content:space-between;flex-wrap:wrap"><div class="row"><span class="badge ${esc(p.status)}">${STATE_LABEL[p.status]||p.status}</span><b>${esc(p.session)}</b><span class="node-tag${p.node_id!=='local'?' remote':''}">${esc(p.node_id)}</span><span class="tool-tag">${esc(p.tool)}</span></div><button class="btn" onclick="closeModals();selectPane('${esc(p.remote_key)}')">打开</button></div>
+      <div class="row" style="justify-content:space-between;flex-wrap:wrap"><div class="row"><span class="badge ${esc(p.status)}">${STATE_LABEL[p.status]||p.status}</span><b>${esc(p.session)}</b><span class="node-tag${p.node_id!=='local'?' remote':''}">${esc(p.node_id)}</span><span class="tool-tag">${esc(p.tool)}</span></div><button class="btn btn-sm" onclick="closeModals();selectPane('${esc(p.remote_key)}')">打开</button></div>
       <div class="inbox-pre">${ctxHtml}</div>
-      <div class="row" style="flex-wrap:wrap;gap:5px"><button class="btn btn-ok" onclick="inboxApprove('${esc(p.node_id)}','${esc(p.pane_id)}','y')">批准 y</button><button class="btn btn-warn" onclick="inboxApprove('${esc(p.node_id)}','${esc(p.pane_id)}','n')">拒绝 n</button><button class="kbtn" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','1')">1</button><button class="kbtn" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','2')">2</button><button class="kbtn" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','enter')">Enter</button><button class="btn btn-danger" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','c-c')">Ctrl-C</button><input class="input" id="${id}" placeholder="快速回复..." style="flex:1;min-width:130px;padding:4px 8px"><button class="btn btn-primary" onclick="inboxSend('${esc(p.node_id)}','${esc(p.pane_id)}','${id}')">发送</button></div>
+      <div class="row" style="flex-wrap:wrap;gap:5px"><button class="btn btn-sm btn-ok" onclick="inboxApprove('${esc(p.node_id)}','${esc(p.pane_id)}','y')">批准 y</button><button class="btn btn-sm btn-warn" onclick="inboxApprove('${esc(p.node_id)}','${esc(p.pane_id)}','n')">拒绝 n</button><button class="kbtn" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','1')">1</button><button class="kbtn" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','2')">2</button><button class="kbtn" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','enter')">Enter</button><button class="btn btn-sm btn-danger" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','c-c')">Ctrl-C</button><input class="input" id="${id}" value="${saved}" oninput="onInboxDraftInput('${esc(p.remote_key)}',this.value)" onkeydown="onInboxKeydown(event,'${esc(p.node_id)}','${esc(p.pane_id)}','${id}','${esc(p.remote_key)}')" placeholder="快速回复 (Enter 发送)..." style="flex:1;min-width:130px;padding:4px 8px"><button class="btn btn-sm btn-primary" onclick="inboxSend('${esc(p.node_id)}','${esc(p.pane_id)}','${id}','${esc(p.remote_key)}')">发送</button></div>
     </div>`;
   }));
   body.innerHTML = cards.join('');
 }
 async function inboxApprove(n,p,d){ await apiCmd('approve',{target:p,decision:d},n); setTimeout(async()=>{await fetchPanes();openInboxModal();},450); }
 async function inboxKey(n,p,k){ await apiCmd('send_key',{target:p,key:k},n,true); setTimeout(async()=>{await fetchPanes();openInboxModal();},350); }
-async function inboxSend(n,p,id){ const txt=(document.getElementById(id)||{}).value||''; if(!txt.trim())return; await apiCmd('send',{target:p,text:txt,force:true},n); setTimeout(async()=>{await fetchPanes();openInboxModal();},500); }
+async function inboxSend(n,p,id,rk){ const el=document.getElementById(id); const txt=(el?el.value:'')||''; if(!txt.trim())return; const res=await apiCmd('send',{target:p,text:txt,force:true},n); if(res&&res.ok&&rk) delete inboxDrafts[rk]; setTimeout(async()=>{await fetchPanes();openInboxModal();},500); }
 
 const TERM_OVERLAY_CMDS = new Set(['/status','/usage','/cost','/context','/mcp','/memory','/permissions','/approvals','/resume','/rewind','/skills','/hooks','/model']);
 let cachedModels = [];

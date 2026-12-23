@@ -17,7 +17,7 @@ let queueItemsAll = [], pendingQueueItems = [], queueScope = 'all', lastQueueSig
 let prevStates = new Map(), notifHistory = [], unreadNotifs = 0;
 let browserNotifEnabled = (typeof Notification !== 'undefined' && Notification.permission === 'granted' && localStorage.getItem('aip_bnotif') === '1');
 let soundNotifEnabled = localStorage.getItem('aip_sound') !== '0'; // enabled by default (works over HTTP!)
-const BASE_TITLE = 'ai-panel · 多机 AI 会话控制台';
+const BASE_TITLE = 'MuxDesk · 多机 AI 会话控制台';
 
 function playChime(kind) {
   try {
@@ -54,9 +54,9 @@ function updateTabTitle() {
   document.title = unreadNotifs > 0 ? `(${unreadNotifs}) ${BASE_TITLE}` : BASE_TITLE;
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && unreadNotifs > 0) {
-    // Keep unread count until user opens Notification modal, just stop blinking urgency.
-    updateTabTitle();
+  if (!document.hidden) {
+    if (unreadNotifs > 0) updateTabTitle();
+    if (typeof onPageResume === 'function') onPageResume();
   }
 });
 let skillCache = { commands: [], skills: [], tool: '' }, activeSkillTab = 'commands';

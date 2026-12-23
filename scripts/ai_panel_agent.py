@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-AGENT_VERSION = "0.2.9"
+AGENT_VERSION = "0.3.0"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -1113,12 +1113,144 @@ class RemoteAgent:
 
         if cmd == "tool_info":
             t = str(args.get("tool", "")).strip().lower()
+            target_t = str(args.get("target", "")).strip()
+            cwd_t = str(args.get("cwd", "")).strip()
+            pane_pid_t = 0
+            if target_t:
+                for p in list_tmux_panes():
+                    if p["pane_id"] == target_t or p["session"] == target_t:
+                        cwd_t = cwd_t or str(p.get("cwd") or "")
+                        pane_pid_t = int(p.get("pane_pid") or 0)
+                        break
             shortcuts = {
                 "claude": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Ctrl+O 详情", "key": "c-o"}, {"label": "Ctrl+B 后台", "key": "c-b"}, {"label": "Esc 中断", "key": "esc"}, {"label": "Esc×2 回退", "key": "esc2"}],
                 "codex": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Tab 补全", "key": "tab"}, {"label": "Esc 取消", "key": "esc"}, {"label": "批准 y", "key": "y"}, {"label": "总是 a", "key": "a"}],
                 "agy": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Tab 补全", "key": "tab"}, {"label": "Esc 取消", "key": "esc"}, {"label": "Ctrl+C 中断", "key": "c-c"}, {"label": "Ctrl+L 清屏", "key": "c-l"}],
             }
-            return {"ok": True, "tool": t, "data": {"tool": t, "shortcuts": shortcuts.get(t, [{"label": "Shift+Tab", "key": "btab"}, {"label": "Esc", "key": "esc"}])}}
+            data = {"tool": t, "shortcuts": shortcuts.get(t, [{"label": "Shift+Tab", "key": "btab"}, {"label": "Esc", "key": "esc"}])}
+            home = os.path.expanduser("~")
+            if t == "agy":
+                cur_cid = ""
+                fp_cur = _find_agy_transcript(cwd_t, pane_pid=pane_pid_t) if (cwd_t or pane_pid_t) else None
+                if fp_cur:
+                    parts = os.path.normpath(fp_cur).split(os.sep)
+                    if "brain" in parts:
+                        bi = len(parts) - 1 - parts[::-1].index("brain")
+                        if bi + 1 < len(parts):
+                            cur_cid = parts[bi + 1]
+                brain_root = os.path.join(home, ".gemini", "antigravity-cli", "brain")
+                convs = []
+                if os.path.isdir(brain_root):
+                    try:
+                        dirs = [os.path.join(brain_root, d) for d in os.listdir(brain_root) if os.path.isdir(os.path.join(brain_root, d))]
+                    except OSError:
+                        dirs = []
+                    dirs.sort(key=lambda p: (1 if os.path.basename(p) == cur_cid else 0, os.path.getmtime(p)), reverse=True)
+                    for dp in dirs[:16]:
+                        cid = os.path.basename(dp)
+                        md_paths = glob.glob(os.path.join(dp, "*.md"))
+                        try:
+                            md_paths.sort(key=lambda x: os.path.getmtime(x), reverse=True)
+                        except OSError:
+                            md_paths.sort()
+                        mds, details = [], []
+                        for mp in md_paths[:16]:
+                            bn = os.path.basename(mp)
+                            mds.append(bn)
+                            try:
+                                st = os.stat(mp)
+                                mt, sz = float(st.st_mtime), int(st.st_size)
+                            except OSError:
+                                mt, sz = 0.0, 0
+                            meta = {}
+                            try:
+                                with open(mp + ".metadata.json", "r", encoding="utf-8", errors="replace") as mf:
+                                    mj = json.load(mf)
+                                if isinstance(mj, dict):
+                                    meta = {
+                                        "summary": str(mj.get("summary") or "")[:360],
+                                        "user_facing": bool(mj.get("userFacing", False)),
+                                        "request_feedback": bool(mj.get("requestFeedback", False)),
+                                        "updated_at": str(mj.get("updatedAt") or "")[:40],
+                                    }
+                            except (OSError, ValueError):
+                                pass
+                            details.append({
+                                "name": bn, "size": sz, "mtime": mt,
+                                "summary": meta.get("summary", ""),
+                                "user_facing": meta.get("user_facing", False),
+                                "request_feedback": meta.get("request_feedback", False),
+                                "updated_at": meta.get("updated_at", ""),
+                            })
+                        try:
+                            dmt = os.path.getmtime(dp)
+                        except OSError:
+                            dmt = 0.0
+                        convs.append({
+                            "id": cid, "short_id": cid[:8], "current": bool(cur_cid and cid == cur_cid),
+                            "artifacts": mds, "artifacts_detail": details, "mtime": dmt,
+                        })
+                data["current_conv_id"] = cur_cid
+                data["conversations"] = convs
+            elif t == "claude":
+                pdir = os.path.join(home, ".claude", "plans")
+                plans = []
+                if os.path.isdir(pdir):
+                    for mp in sorted(glob.glob(os.path.join(pdir, "*.md")), key=os.path.getmtime, reverse=True)[:16]:
+                        try:
+                            with open(mp, "r", encoding="utf-8", errors="replace") as pf:
+                                prev = pf.read(240).strip().replace("\n", " ")
+                            st = os.stat(mp)
+                            plans.append({"name": os.path.basename(mp), "preview": redact_preserving_ansi(prev[:160]), "mtime": float(st.st_mtime), "size": int(st.st_size)})
+                        except OSError:
+                            continue
+                data["plans"] = plans
+            return {"ok": True, "tool": t, "data": data}
+
+        if cmd == "artifact":
+            home = os.path.expanduser("~")
+            k = str(args.get("kind", "")).strip().lower()
+            fname = str(args.get("name", "")).strip()
+            cid = str(args.get("conv_id", "")).strip()
+            if not fname or "/" in fname or "\\" in fname or ".." in fname or not fname.endswith(".md"):
+                return {"ok": False, "error": "invalid artifact filename"}
+            if k == "claude_plan":
+                root = os.path.realpath(os.path.join(home, ".claude", "plans"))
+                target_f = os.path.realpath(os.path.join(root, fname))
+            elif k == "agy_artifact":
+                if not cid or "/" in cid or "\\" in cid or ".." in cid:
+                    return {"ok": False, "error": "invalid conversation id"}
+                root = os.path.realpath(os.path.join(home, ".gemini", "antigravity-cli", "brain", cid))
+                target_f = os.path.realpath(os.path.join(root, fname))
+            else:
+                return {"ok": False, "error": "unsupported artifact kind: " + k}
+            if not target_f.startswith(root + os.sep) or not os.path.isfile(target_f):
+                return {"ok": False, "error": "artifact not found"}
+            try:
+                with open(target_f, "r", encoding="utf-8", errors="replace") as af:
+                    content = af.read(65536)
+                sz = int(os.path.getsize(target_f))
+                mt = float(os.path.getmtime(target_f))
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+            meta = {}
+            if k == "agy_artifact":
+                try:
+                    with open(target_f + ".metadata.json", "r", encoding="utf-8", errors="replace") as mf:
+                        mj = json.load(mf)
+                    if isinstance(mj, dict):
+                        meta = {
+                            "summary": str(mj.get("summary") or "")[:360],
+                            "user_facing": bool(mj.get("userFacing", False)),
+                            "request_feedback": bool(mj.get("requestFeedback", False)),
+                            "updated_at": str(mj.get("updatedAt") or "")[:40],
+                        }
+                except (OSError, ValueError):
+                    pass
+            return {
+                "ok": True, "kind": k, "name": fname, "conv_id": cid, "size": sz, "mtime": mt,
+                "meta": meta, "content": redact_preserving_ansi(content), "truncated": sz > 65536,
+            }
 
         if cmd == "git_diff":
             cwd = os.path.expanduser(str(args.get("cwd", "")).strip())
@@ -1418,7 +1550,7 @@ class RemoteAgent:
             qcmds = {
                 "claude": [{"cmd": "/status", "desc": "查看状态"}, {"cmd": "/usage", "desc": "查看用量"}, {"cmd": "/cost", "desc": "查看费用"}, {"cmd": "/context", "desc": "上下文占用"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/mcp", "desc": "MCP 服务"}, {"cmd": "/diff", "desc": "查看改动"}],
                 "codex": [{"cmd": "/status", "desc": "查看状态"}, {"cmd": "/usage", "desc": "查看用量"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/approvals", "desc": "审批模式"}, {"cmd": "/skills", "desc": "查看 Skills"}, {"cmd": "/diff", "desc": "查看 diff"}],
-                "agy": [{"cmd": "/status", "desc": "查看状态"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/plan", "desc": "分步规划"}, {"cmd": "/goal", "desc": "目标模式"}, {"cmd": "/help", "desc": "查看帮助"}],
+                "agy": [{"cmd": "/status", "desc": "查看状态"}, {"cmd": "/artifact", "desc": "浏览产物"}, {"cmd": "/compact", "desc": "压缩上下文"}, {"cmd": "/plan", "desc": "分步规划"}, {"cmd": "/goal", "desc": "目标模式"}, {"cmd": "/help", "desc": "查看帮助"}],
             }
             return {
                 "ok": True, "tool": t, "session": sess, "pane_status": pane_st, "cwd": cwd_q,

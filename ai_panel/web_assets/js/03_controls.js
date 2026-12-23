@@ -66,6 +66,7 @@ function handleSmartSlash(rawTxt) {
   if (tl === '/model' || tl === '/effort') { openModelModal(); return true; }
   if (tl === '/status' || tl === '/usage' || tl === '/cost') { openStatusModal(); return true; }
   if (tl === '/diff') { closeModals(); switchTab('git_diff'); return true; }
+  if (tl === '/artifact' || tl === '/artifacts') { closeModals(); openArtifactBrowser(); return true; }
   if (TERM_OVERLAY_CMDS.has(tl)) { openNativeSlashInTerm(t); return true; }
   return false;
 }
@@ -109,15 +110,16 @@ async function sendPrompt(){
   if(!txt.trim()){toast('请输入指令',true);return;}
   closeAc();
   const wantQueue = document.getElementById('queueSend').checked;
-  if (!wantQueue && handleSmartSlash(txt)) { pushPromptHistory(p.remote_key, txt); ta.value=''; setMdPreview(false); autoSizeComposer(); histIdx=-1; return; }
+  if (!wantQueue && handleSmartSlash(txt)) { pushPromptHistory(p.remote_key, txt); clearComposerDraft(p.remote_key); ta.value=''; setMdPreview(false); autoSizeComposer(); histIdx=-1; return; }
   if (!wantQueue && activeTab === 'transcript') {
-    optimisticMsg = { key: p.remote_key, text: txt, ts: Date.now(), state: '发送中…' };
+    optimisticMsg = { key: p.remote_key, text: txt, ts: Date.now(), state: '发送中…', errMsg: '' };
     lastTranscriptSig = '';
     fetchTranscript(true);
   }
   const d=await apiCmd('send',{target:p.pane_id,text:txt,queue:wantQueue});
   if(d&&d.ok){
     pushPromptHistory(p.remote_key, txt);
+    clearComposerDraft(p.remote_key);
     histIdx = -1; histDraft = ''; histItems = [];
     ta.value=''; setMdPreview(false); autoSizeComposer(); forceTailBottom=true;
     if(d.queued) {
@@ -133,9 +135,25 @@ async function sendPrompt(){
     else if(activeTab==='tail') setTimeout(()=>fetchTail(false),180);
     else if(activeTab==='queue') renderQueueBox();
   } else {
-    optimisticMsg = null;
-    if(activeTab==='transcript') fetchTranscript(true);
+    if (!wantQueue && activeTab === 'transcript') {
+      optimisticMsg = { key: p.remote_key, text: txt, ts: Date.now(), state: 'error', errMsg: (d && d.error) || '网络异常' };
+      lastTranscriptSig = '';
+      fetchTranscript(true);
+    } else {
+      optimisticMsg = null;
+    }
   }
+}
+function retryOptimisticSend() {
+  if (!optimisticMsg || !optimisticMsg.text) return;
+  const ta = document.getElementById('sendText');
+  if (ta) { ta.value = optimisticMsg.text; autoSizeComposer(); }
+  sendPrompt();
+}
+function dismissOptimisticMsg() {
+  optimisticMsg = null;
+  lastTranscriptSig = '';
+  if (activeTab === 'transcript') fetchTranscript(true);
 }
 async function sendApprove(dec){ const p=currentPane(); if(!p)return; await apiCmd('approve',{target:p.pane_id,decision:dec}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
 async function sendCancel(){ const p=currentPane(); if(!p)return; await apiCmd('cancel',{target:p.pane_id}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
@@ -648,7 +666,14 @@ function mdInsertLink() {
 }
 applyMdBarState();
 
-sendTa.addEventListener('input', () => { histIdx = -1; autoSizeComposer(); updateAutocomplete(); });
+sendTa.addEventListener('input', () => {
+  histIdx = -1;
+  autoSizeComposer();
+  updateAutocomplete();
+  clearTimeout(draftSaveTimer);
+  const rk = selectedKey, val = sendTa.value;
+  draftSaveTimer = setTimeout(() => { saveComposerDraft(rk, val); renderList(); }, 200);
+});
 sendTa.addEventListener('paste', (e) => {
   const s = sendTa.selectionStart || 0, end = sendTa.selectionEnd || 0;
   if (s === end) return;
@@ -838,6 +863,18 @@ document.addEventListener('click', (e) => {
   const fm = document.getElementById('fontMenu');
   if (fm && fm.classList.contains('open') && !e.target.closest('.font-wrap')) closeFontMenu();
 });
+function openShortcutsModal() {
+  closeMoreMenu(); closeFontMenu(); closeThemeMenu(); closeModelPop();
+  const el = document.getElementById('shortcutsModal');
+  if (el) el.classList.add('open');
+}
+function stepSession(delta) {
+  const list = getVisibleSortedPanes();
+  if (!list.length) return;
+  const idx = list.findIndex(p => p.remote_key === selectedKey);
+  const next = idx < 0 ? 0 : (idx + delta + list.length) % list.length;
+  selectPane(list[next].remote_key);
+}
 document.addEventListener('keydown', (e) => {
   if (e.defaultPrevented) return;
   const mod = e.ctrlKey || e.metaKey;
@@ -845,6 +882,22 @@ document.addEventListener('keydown', (e) => {
     const k = String(e.key || '').toLowerCase();
     if (k === 'k') { e.preventDefault(); openCmdPalette(); return; }
     if (k === 'f' && activeTab === 'tail' && selectedKey) { e.preventDefault(); openTermSearch(); return; }
+  }
+  if (e.altKey && !mod && !e.shiftKey && !e.isComposing) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); stepSession(1); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); stepSession(-1); return; }
+    if (String(e.key || '').toLowerCase() === 'i') { e.preventDefault(); openInboxModal(); return; }
+    const tabOrder = ['transcript', 'tail', 'git_diff', 'tool_info', 'events', 'queue'];
+    if (/^[1-6]$/.test(e.key) && selectedKey) {
+      e.preventDefault();
+      switchTab(tabOrder[parseInt(e.key, 10) - 1]);
+      return;
+    }
+  }
+  const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+  const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+  if (e.key === '?' && !mod && !e.altKey && !inField && !e.isComposing) {
+    e.preventDefault(); openShortcutsModal(); return;
   }
   if (e.key === 'Escape') {
     const cp = document.getElementById('cmdPalette');

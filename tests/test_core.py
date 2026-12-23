@@ -1344,6 +1344,146 @@ class TestAnsiSkillsHub(unittest.TestCase):
         ).decode("utf-8")
         self.assertIn("PARITY OK", out)
 
+    def test_web_gzip_etag_sse_cache_and_pinned_keys(self):
+        import gzip
+        import urllib.request
+        import urllib.error
+        from http.cookiejar import CookieJar
+        from ai_panel.web import WebConsoleServer, hash_password
+
+        tmpdir = tempfile.TemporaryDirectory()
+        store = StateStore(os.path.join(tmpdir.name, "state.db"))
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg["notifiers"]["tmux_message"]["enabled"] = False
+        cfg["notifiers"]["log_file"]["enabled"] = False
+        router = CommandRouter(cfg, store, Notifier(cfg, store))
+        srv = WebConsoleServer(
+            {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
+            router,
+        )
+        srv.start()
+        base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+        cj = CookieJar()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(cj),
+        )
+        try:
+            # gzip + ETag + 304 on /login
+            req = urllib.request.Request(base + "/login", headers={"Accept-Encoding": "gzip"})
+            with opener.open(req, timeout=5) as r:
+                self.assertEqual(r.headers.get("Content-Encoding"), "gzip")
+                etag = r.headers.get("ETag")
+                self.assertTrue(etag)
+                self.assertEqual(r.headers.get("Referrer-Policy"), "same-origin")
+                body = gzip.decompress(r.read()).decode("utf-8")
+                self.assertIn("MuxDesk", body)
+
+            req_304 = urllib.request.Request(base + "/login", headers={"If-None-Match": etag})
+            with self.assertRaises(urllib.error.HTTPError) as ctx304:
+                opener.open(req_304, timeout=5)
+            self.assertEqual(ctx304.exception.code, 304)
+
+            # Login & verify / gzip payload + SSE never gzipped
+            login_req = urllib.request.Request(
+                base + "/api/auth/login",
+                data=json.dumps({"username": "admin", "password": "pw123"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(login_req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+
+            app_req = urllib.request.Request(base + "/", headers={"Accept-Encoding": "gzip"})
+            with opener.open(app_req, timeout=5) as r:
+                self.assertEqual(r.headers.get("Content-Encoding"), "gzip")
+                raw_gz = r.read()
+                self.assertLess(len(raw_gz), len(srv._app_raw) // 2)
+                self.assertIn("artifactBrowserModal", gzip.decompress(raw_gz).decode("utf-8"))
+
+            sse_req = urllib.request.Request(base + "/api/events_stream", headers={"Accept-Encoding": "gzip"})
+            with opener.open(sse_req, timeout=5) as r:
+                self.assertIsNone(r.headers.get("Content-Encoding"))
+                self.assertIn("text/event-stream", r.headers.get("Content-Type", ""))
+
+            # Shared SSE snapshot cache avoids redundant list queries within TTL
+            calls = [0]
+            orig_exec = router.execute
+            def counting_exec(cmd, args=None, source="cli"):
+                if cmd == "list":
+                    calls[0] += 1
+                return orig_exec(cmd, args, source=source)
+            with mock.patch.object(router, "execute", side_effect=counting_exec):
+                srv._invalidate_state_snapshot()
+                s1 = srv._get_state_snapshot()
+                s2 = srv._get_state_snapshot()
+                self.assertEqual(s1["sig"], s2["sig"])
+                self.assertEqual(calls[0], 1)
+                srv._invalidate_state_snapshot()
+                srv._get_state_snapshot()
+                self.assertEqual(calls[0], 2)
+
+            # pinned_keys sanitization & 50-item cap
+            pk_payload = {"pinned_keys": ["local::%1", "local::%1", ""] + ["k::{}".format(i) for i in range(60)]}
+            pk_req = urllib.request.Request(
+                base + "/api/prefs",
+                data=json.dumps(pk_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                method="POST",
+            )
+            with opener.open(pk_req, timeout=5) as r:
+                pd = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(pd["ok"])
+                pks = pd["prefs"]["pinned_keys"]
+                self.assertEqual(len(pks), 50)
+                self.assertEqual(pks[0], "local::%1")
+                self.assertEqual(len(set(pks)), 50)
+        finally:
+            srv.stop()
+            store.close()
+            tmpdir.cleanup()
+
+    def test_agy_artifact_browser_metadata_and_security(self):
+        from ai_panel import tool_inspector
+
+        with tempfile.TemporaryDirectory() as td:
+            brain = os.path.join(td, ".gemini", "antigravity-cli", "brain")
+            cid = "44444444-4444-4444-4444-444444444444"
+            cdir = os.path.join(brain, cid)
+            os.makedirs(cdir)
+            md_fp = os.path.join(cdir, "demo_plan.md")
+            with open(md_fp, "w", encoding="utf-8") as f:
+                f.write("# Demo Plan\n\ntoken=sk-1234567890abcdefghijklmnop\n")
+            with open(md_fp + ".metadata.json", "w", encoding="utf-8") as f:
+                json.dump({
+                    "summary": "Plan summary text",
+                    "userFacing": True,
+                    "requestFeedback": True,
+                    "updatedAt": "2026-12-24T00:00:00Z",
+                }, f)
+            fake_tr = os.path.join(cdir, ".system_generated", "logs", "transcript.jsonl")
+            with mock.patch("ai_panel.tool_inspector.os.path.expanduser", return_value=td), \
+                 mock.patch("ai_panel.transcript._find_agy_transcript", return_value=fake_tr):
+                info = tool_inspector.inspect_tool_features("agy", cwd="/tmp/proj", pane_pid=123)
+                self.assertTrue(info["ok"])
+                self.assertEqual(info["data"]["current_conv_id"], cid)
+                convs = info["data"]["conversations"]
+                self.assertEqual(len(convs), 1)
+                self.assertTrue(convs[0]["current"])
+                det = convs[0]["artifacts_detail"][0]
+                self.assertEqual(det["name"], "demo_plan.md")
+                self.assertEqual(det["summary"], "Plan summary text")
+                self.assertTrue(det["request_feedback"])
+                self.assertTrue(det["user_facing"])
+
+                art = tool_inspector.read_artifact_md("agy_artifact", "demo_plan.md", conv_id=cid)
+                self.assertTrue(art["ok"])
+                self.assertEqual(art["meta"]["summary"], "Plan summary text")
+                self.assertNotIn("sk-1234567890", art["content"])
+
+                bad = tool_inspector.read_artifact_md("agy_artifact", "../evil.md", conv_id=cid)
+                self.assertFalse(bad["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

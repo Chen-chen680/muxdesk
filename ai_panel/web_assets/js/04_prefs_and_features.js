@@ -50,6 +50,10 @@ async function syncStateFromServer() {
           lastPromptsSig = '';
           renderPromptOutline();
         }
+        if (Array.isArray(p.pinned_keys)) {
+          pinnedKeys = p.pinned_keys.map(x => String(x || '')).filter(Boolean).slice(0, 50);
+          renderList();
+        }
       } finally {
         _suppressPrefSync = false;
       }
@@ -341,6 +345,7 @@ function buildCmdItems(qRaw) {
 
   const actions = [
     { group: '快捷操作', label: '新建会话', sub: 'New Session', kw: 'new create session', run: () => openNewModal() },
+    { group: '快捷操作', label: '浏览产物 (/artifact)', sub: 'Artifacts / Plans', kw: 'artifact artifacts plan walkthrough agy claude', run: () => openArtifactBrowser(), needPane: true },
     { group: '快捷操作', label: '交接摘要（跨会话/跨节点）', sub: 'Handoff', kw: 'handoff summary export send', run: () => openHandoffModal(), needPane: true },
     { group: '快捷操作', label: '打开用量与额度', sub: 'Usage', kw: 'usage quota status weekly', run: () => openStatusModal(), needPane: true },
     { group: '快捷操作', label: '切换模型', sub: 'Model', kw: 'model switch effort', run: () => toggleModelPop(), needPane: true },
@@ -350,6 +355,7 @@ function buildCmdItems(qRaw) {
     { group: '快捷操作', label: '查看收藏', sub: `${bookmarks.length} 条`, kw: 'bookmark fav star', run: () => openFavModal() },
     { group: '快捷操作', label: '导出全部收藏 Markdown', sub: 'Copy MD', kw: 'export bookmark markdown', run: () => exportBookmarksMd() },
     { group: '快捷操作', label: '节点管理', sub: `${nodes.length || 1} 节点`, kw: 'node agent update', run: () => openNodesModal() },
+    { group: '快捷操作', label: '键盘快捷键速查', sub: '?', kw: 'shortcut keyboard hotkey help', run: () => openShortcutsModal() },
     { group: '快捷操作', label: '刷新当前会话', sub: 'Refresh', kw: 'refresh reload', run: () => { fetchNodes(); fetchPanes(); refreshActiveTab(); } },
   ];
   for (const a of actions) {
@@ -357,11 +363,17 @@ function buildCmdItems(qRaw) {
     if (match(a.label, a.sub, a.kw)) out.push(a);
   }
 
-  for (const x of allSessionPanes) {
+  const orderedPanes = allSessionPanes.slice().sort((a, b) => {
+    const pa = isPanePinned(a.remote_key) ? 0 : 1;
+    const pb = isPanePinned(b.remote_key) ? 0 : 1;
+    return pa - pb || (PRIO[a.status] ?? 9) - (PRIO[b.status] ?? 9);
+  });
+  for (const x of orderedPanes) {
     if (match(x.session, x.node_id, x.tool, x.cwd, x.title, x.status)) {
+      const pinMark = isPanePinned(x.remote_key) ? '★ ' : '';
       out.push({
         group: '会话',
-        label: x.session,
+        label: pinMark + x.session,
         sub: `${x.node_id} · ${x.tool} · ${STATE_LABEL[x.status] || x.status}`,
         dot: x.status,
         run: () => selectPane(x.remote_key),
@@ -542,7 +554,7 @@ async function sendHandoffToPane() {
 }
 
 /* ---- SSE real-time push with graceful polling fallback ---- */
-let sseSource = null, sseLive = false, sseReconnectTimer = null;
+let sseSource = null, sseLive = false, sseReconnectTimer = null, lastSseSig = '';
 function setSseState(mode) {
   sseLive = (mode === 'live');
   const dot = document.getElementById('sseDot');
@@ -551,6 +563,13 @@ function setSseState(mode) {
   if (mode === 'live') { dot.classList.add('live'); dot.title = '实时推送已连接 (SSE)'; }
   else if (mode === 'warn') { dot.classList.add('warn'); dot.title = '实时推送中断，已回退轮询'; }
   else { dot.title = '正在建立实时推送...'; }
+}
+function onPageResume() {
+  if (!sseLive && !sseSource) connectEventStream();
+  fetchPanes();
+  if (selectedKey && activeTab === 'transcript') fetchTranscript(false);
+  else if (selectedKey && activeTab === 'tail') fetchTail(true);
+  else if (activeTab === 'events') fetchEvents();
 }
 function connectEventStream() {
   if (typeof EventSource === 'undefined') { setSseState('warn'); return; }
@@ -563,8 +582,25 @@ function connectEventStream() {
       clearTimeout(sseReconnectTimer);
       scheduleNextPoll();
     };
-    es.addEventListener('state', () => {
-      if (document.hidden) return;
+    es.addEventListener('state', (ev) => {
+      let sigChanged = true;
+      try {
+        const d = JSON.parse((ev && ev.data) || '{}');
+        if (d.counts) {
+          const c = d.counts, wc = c.waiting_input || 0, ec = c.error || 0;
+          const cw = document.getElementById('cWait'); if (cw) cw.textContent = wc;
+          const cr = document.getElementById('cRun'); if (cr) cr.textContent = c.running || 0;
+          const cd = document.getElementById('cDone'); if (cd) cd.textContent = c.done || 0;
+          const ce = document.getElementById('cErr'); if (ce) ce.textContent = ec;
+          const ib = document.getElementById('inboxBadge');
+          if (ib) { if (wc + ec > 0) { ib.style.display = 'inline-block'; ib.textContent = wc + ec; } else ib.style.display = 'none'; }
+        }
+        if (d.sig) {
+          sigChanged = (d.sig !== lastSseSig);
+          lastSseSig = d.sig;
+        }
+      } catch (_) {}
+      if (document.hidden || !sigChanged) return;
       fetchPanes();
       if (selectedKey && activeTab === 'transcript') fetchTranscript(false);
       else if (selectedKey && activeTab === 'tail') fetchTail(true);
@@ -609,6 +645,7 @@ function scheduleNextPoll() {
   const me = await apiGet('/api/me');
   if (me && me.ok) { const ul = document.getElementById('userLabel'); if (ul) { ul.textContent = me.username + ' · 退出'; } }
   await Promise.all([syncStateFromServer(), fetchNodes(), fetchPanes(), fetchQueue()]);
+  restoreInitialPane();
   connectEventStream();
   scheduleNextPoll();
 })();

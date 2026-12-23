@@ -193,29 +193,100 @@ def _inspect_codex(cwd: str = "") -> Dict[str, Any]:
     }
 
 
-def _inspect_agy(cwd: str = "") -> Dict[str, Any]:
+def _read_artifact_meta(md_path: str) -> Dict[str, Any]:
+    """Read companion <name>.md.metadata.json safely (non-secret UI hints only)."""
+    meta = _safe_read_json(md_path + ".metadata.json")
+    if not isinstance(meta, dict):
+        return {}
+    return {
+        "summary": str(meta.get("summary") or "")[:360],
+        "user_facing": bool(meta.get("userFacing", False)),
+        "request_feedback": bool(meta.get("requestFeedback", False)),
+        "updated_at": str(meta.get("updatedAt") or "")[:40],
+    }
+
+
+def _match_agy_conv_id(cwd: str = "", pane_pid: int = 0) -> str:
+    if not cwd and not pane_pid:
+        return ""
+    try:
+        from . import transcript
+        fp = transcript._find_agy_transcript(cwd, pane_pid=pane_pid)
+        if not fp:
+            return ""
+        # Layout: ~/.gemini/antigravity-cli/brain/<conv_id>/.system_generated/logs/transcript.jsonl
+        norm = os.path.normpath(fp)
+        parts = norm.split(os.sep)
+        if "brain" in parts:
+            idx = len(parts) - 1 - parts[::-1].index("brain")
+            if idx + 1 < len(parts):
+                return parts[idx + 1]
+    except Exception:
+        return ""
+    return ""
+
+
+def _inspect_agy(cwd: str = "", pane_pid: int = 0) -> Dict[str, Any]:
     home = os.path.expanduser("~")
     brain_root = os.path.join(home, ".gemini", "antigravity-cli", "brain")
+    current_conv_id = _match_agy_conv_id(cwd=cwd, pane_pid=pane_pid)
     conversations: List[Dict[str, Any]] = []
     if os.path.isdir(brain_root):
-        dirs = [
-            os.path.join(brain_root, d)
-            for d in os.listdir(brain_root)
-            if os.path.isdir(os.path.join(brain_root, d))
-        ]
-        dirs.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-        for dp in dirs[:12]:
+        try:
+            dirs = [
+                os.path.join(brain_root, d)
+                for d in os.listdir(brain_root)
+                if os.path.isdir(os.path.join(brain_root, d))
+            ]
+        except OSError:
+            dirs = []
+        dirs.sort(
+            key=lambda p: (1 if os.path.basename(p) == current_conv_id else 0, os.path.getmtime(p)),
+            reverse=True,
+        )
+        for dp in dirs[:16]:
             conv_id = os.path.basename(dp)
-            mds = sorted(os.path.basename(x) for x in glob.glob(os.path.join(dp, "*.md")))
+            md_paths = glob.glob(os.path.join(dp, "*.md"))
+            try:
+                md_paths.sort(key=lambda x: os.path.getmtime(x), reverse=True)
+            except OSError:
+                md_paths.sort()
+            mds: List[str] = []
+            details: List[Dict[str, Any]] = []
+            for mp in md_paths[:16]:
+                bn = os.path.basename(mp)
+                mds.append(bn)
+                try:
+                    st = os.stat(mp)
+                    mtime, size = float(st.st_mtime), int(st.st_size)
+                except OSError:
+                    mtime, size = 0.0, 0
+                meta = _read_artifact_meta(mp)
+                details.append({
+                    "name": bn,
+                    "size": size,
+                    "mtime": mtime,
+                    "summary": meta.get("summary", ""),
+                    "user_facing": meta.get("user_facing", False),
+                    "request_feedback": meta.get("request_feedback", False),
+                    "updated_at": meta.get("updated_at", ""),
+                })
+            try:
+                dir_mtime = os.path.getmtime(dp)
+            except OSError:
+                dir_mtime = 0.0
             conversations.append({
                 "id": conv_id,
                 "short_id": conv_id[:8],
-                "artifacts": mds[:8],
-                "mtime": os.path.getmtime(dp),
+                "current": bool(current_conv_id and conv_id == current_conv_id),
+                "artifacts": mds,
+                "artifacts_detail": details,
+                "mtime": dir_mtime,
             })
 
     return {
         "tool": "agy",
+        "current_conv_id": current_conv_id,
         "shortcuts": TOOL_SHORTCUTS["agy"],
         "conversations": conversations,
         "extra_launch_hints": [
@@ -226,14 +297,14 @@ def _inspect_agy(cwd: str = "") -> Dict[str, Any]:
     }
 
 
-def inspect_tool_features(tool: str = "", cwd: str = "") -> Dict[str, Any]:
+def inspect_tool_features(tool: str = "", cwd: str = "", pane_pid: int = 0) -> Dict[str, Any]:
     t = (tool or "").strip().lower()
     if t == "claude":
         return {"ok": True, "tool": "claude", "data": _inspect_claude(cwd), "ts": time.time()}
     if t == "codex":
         return {"ok": True, "tool": "codex", "data": _inspect_codex(cwd), "ts": time.time()}
     if t == "agy":
-        return {"ok": True, "tool": "agy", "data": _inspect_agy(cwd), "ts": time.time()}
+        return {"ok": True, "tool": "agy", "data": _inspect_agy(cwd=cwd, pane_pid=pane_pid), "ts": time.time()}
     return {
         "ok": True,
         "tool": t or "generic",
@@ -271,14 +342,20 @@ def read_artifact_md(kind: str, name: str, conv_id: str = "") -> Dict[str, Any]:
     try:
         with open(target, "r", encoding="utf-8", errors="replace") as f:
             content = f.read(65536)
+        size = int(os.path.getsize(target))
+        mtime = float(os.path.getmtime(target))
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
 
+    meta = _read_artifact_meta(target) if k == "agy_artifact" else {}
     return {
         "ok": True,
         "kind": k,
         "name": fname,
         "conv_id": conv_id,
+        "size": size,
+        "mtime": mtime,
+        "meta": meta,
         "content": redact_secrets(content),
-        "truncated": os.path.getsize(target) > 65536,
+        "truncated": size > 65536,
     }

@@ -1,5 +1,6 @@
 """Authenticated HTTP Web console server + multi-node Hub API for ai-panel."""
 
+import gzip
 import hashlib
 import hmac
 import json
@@ -182,6 +183,7 @@ _REMOTE_ALLOWED_COMMANDS = {
     "tail",
     "skills",
     "tool_info",
+    "artifact",
     "git_diff",
     "transcript",
     "list_dir",
@@ -212,6 +214,47 @@ class WebConsoleServer:
             self.local_ip = "127.0.0.1"
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+        # Precomputed compressed HTML + ETag for fast desktop/mobile loads.
+        self._app_raw = APP_HTML.encode("utf-8")
+        self._app_gz = gzip.compress(self._app_raw, compresslevel=6)
+        self._app_etag = '"{}"'.format(hashlib.sha1(self._app_raw).hexdigest()[:16])
+        self._login_raw = LOGIN_HTML.encode("utf-8")
+        self._login_gz = gzip.compress(self._login_raw, compresslevel=6)
+        self._login_etag = '"{}"'.format(hashlib.sha1(self._login_raw).hexdigest()[:16])
+        # Shared SSE snapshot cache so N open tabs only query state once per window.
+        self._sse_lock = threading.Lock()
+        self._sse_cache: Optional[Dict[str, Any]] = None
+
+    def _invalidate_state_snapshot(self) -> None:
+        with self._sse_lock:
+            self._sse_cache = None
+
+    def _get_state_snapshot(self, force: bool = False) -> Dict[str, Any]:
+        now = time.time()
+        with self._sse_lock:
+            if not force and self._sse_cache is not None and (now - self._sse_cache["ts"]) < 0.65:
+                return self._sse_cache
+        local_res = self.router.execute("list", {}, source="sse")
+        local_panes = local_res.get("panes") or []
+        remote_panes = self.hub.get_remote_panes(include_all=False)
+        counts = self.hub.aggregate_counts(local_res.get("counts") or {})
+        parts: List[str] = []
+        for lp in local_panes:
+            parts.append("l:{}:{}:{}:{}".format(
+                lp.get("pane_id", ""), lp.get("status", ""),
+                lp.get("last_output_hash", ""), int(lp.get("muted", 0)),
+            ))
+        for rp in remote_panes:
+            parts.append("r:{}:{}:{}:{}".format(
+                rp.get("remote_key", ""), rp.get("status", ""),
+                str(rp.get("last_summary", ""))[-24:], 0,
+            ))
+        parts.sort()
+        sig = hashlib.sha1("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
+        snap = {"ts": now, "sig": sig, "counts": counts}
+        with self._sse_lock:
+            self._sse_cache = snap
+        return snap
 
     def start(self) -> None:
         if not self.password_hash:
@@ -231,17 +274,46 @@ class WebConsoleServer:
                 body: bytes,
                 content_type: str,
                 extra_headers: Optional[List[Tuple[str, str]]] = None,
+                etag: str = "",
+                gz_body: Optional[bytes] = None,
+                cache_control: str = "no-store",
             ) -> None:
+                if etag and code == 200:
+                    inm = (self.headers.get("If-None-Match") or "").strip()
+                    if inm and (inm == etag or inm == "*"):
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        self.send_header("Cache-Control", cache_control)
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Referrer-Policy", "same-origin")
+                        self.end_headers()
+                        return
+                accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+                use_gz = False
+                payload = body
+                if "gzip" in accept_enc and code == 200 and len(body) >= 1024:
+                    if gz_body is not None:
+                        payload = gz_body
+                        use_gz = True
+                    elif not content_type.startswith("text/event-stream"):
+                        payload = gzip.compress(body, compresslevel=6)
+                        use_gz = True
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(payload)))
+                if use_gz:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                if etag:
+                    self.send_header("ETag", etag)
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "same-origin")
+                self.send_header("Cache-Control", cache_control)
                 for k, v in (extra_headers or []):
                     self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(payload)
 
             def _send_json(
                 self,
@@ -252,8 +324,18 @@ class WebConsoleServer:
                 body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self._send_bytes(code, body, "application/json; charset=utf-8", extra_headers)
 
-            def _send_html(self, code: int, html: str) -> None:
-                self._send_bytes(code, html.encode("utf-8"), "text/html; charset=utf-8")
+            def _send_html(
+                self,
+                code: int,
+                raw_body: bytes,
+                gz_body: Optional[bytes] = None,
+                etag: str = "",
+                cache_control: str = "no-cache",
+            ) -> None:
+                self._send_bytes(
+                    code, raw_body, "text/html; charset=utf-8",
+                    etag=etag, gz_body=gz_body, cache_control=cache_control,
+                )
 
             def _get_cookie_token(self) -> str:
                 raw = self.headers.get("Cookie", "")
@@ -403,7 +485,7 @@ class WebConsoleServer:
                         self.send_header("Location", "/")
                         self.end_headers()
                         return
-                    self._send_html(200, LOGIN_HTML)
+                    self._send_html(200, app._login_raw, gz_body=app._login_gz, etag=app._login_etag)
                     return
 
                 user = self._current_user()
@@ -413,7 +495,7 @@ class WebConsoleServer:
                         self.send_header("Location", "/login")
                         self.end_headers()
                         return
-                    self._send_html(200, APP_HTML)
+                    self._send_html(200, app._app_raw, gz_body=app._app_gz, etag=app._app_etag)
                     return
 
                 if not user:
@@ -510,7 +592,7 @@ class WebConsoleServer:
                     target = (qs.get("target", [""])[0] or "").strip()
                     cwd = (qs.get("cwd", [""])[0] or "").strip()
                     if node_id and node_id != "local":
-                        res = app.hub.call_node(node_id, "tool_info", {"tool": tool, "cwd": cwd})
+                        res = app.hub.call_node(node_id, "tool_info", {"tool": tool, "target": target, "cwd": cwd})
                     else:
                         res = app.router.execute(
                             "tool_info", {"tool": tool, "target": target, "cwd": cwd}, source="web:{}".format(user)
@@ -533,12 +615,16 @@ class WebConsoleServer:
                     return
 
                 if path == "/api/artifact":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
                     kind = (qs.get("kind", [""])[0] or "").strip()
                     name = (qs.get("name", [""])[0] or "").strip()
                     conv_id = (qs.get("conv_id", [""])[0] or "").strip()
-                    res = app.router.execute(
-                        "artifact", {"kind": kind, "name": name, "conv_id": conv_id}, source="web:{}".format(user)
-                    )
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(node_id, "artifact", {"kind": kind, "name": name, "conv_id": conv_id})
+                    else:
+                        res = app.router.execute(
+                            "artifact", {"kind": kind, "name": name, "conv_id": conv_id}, source="web:{}".format(user)
+                        )
                     self._send_json(200 if res.get("ok") else 400, res)
                     return
 
@@ -639,23 +725,9 @@ class WebConsoleServer:
                     deadline = time.time() + 1800.0  # recycle cleanly every 30 min
                     try:
                         while time.time() < deadline and app._server is not None:
-                            local_res = app.router.execute("list", {}, source="sse")
-                            local_panes = local_res.get("panes") or []
-                            remote_panes = app.hub.get_remote_panes(include_all=False)
-                            counts = app.hub.aggregate_counts(local_res.get("counts") or {})
-                            parts = []
-                            for lp in local_panes:
-                                parts.append("l:{}:{}:{}:{}".format(
-                                    lp.get("pane_id", ""), lp.get("status", ""),
-                                    lp.get("last_output_hash", ""), int(lp.get("muted", 0)),
-                                ))
-                            for rp in remote_panes:
-                                parts.append("r:{}:{}:{}:{}".format(
-                                    rp.get("remote_key", ""), rp.get("status", ""),
-                                    str(rp.get("last_summary", ""))[-24:], 0,
-                                ))
-                            parts.sort()
-                            sig = hashlib.sha1("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
+                            snap = app._get_state_snapshot()
+                            sig = snap["sig"]
+                            counts = snap["counts"]
                             now = time.time()
                             if sig != last_sig:
                                 last_sig = sig
@@ -818,8 +890,23 @@ class WebConsoleServer:
                     if not isinstance(data, dict):
                         self._send_json(400, {"ok": False, "error": "invalid json"})
                         return
-                    allowed_keys = ("theme", "font_fam", "font_size", "md_bar", "prompts_open")
+                    allowed_keys = ("theme", "font_fam", "font_size", "md_bar", "prompts_open", "pinned_keys")
                     clean = {k: data[k] for k in allowed_keys if k in data}
+                    if "pinned_keys" in clean:
+                        raw_pk = clean["pinned_keys"]
+                        if isinstance(raw_pk, list):
+                            seen = set()
+                            norm_pk: List[str] = []
+                            for item in raw_pk[:200]:
+                                s = str(item or "").strip()[:120]
+                                if s and s not in seen:
+                                    seen.add(s)
+                                    norm_pk.append(s)
+                                    if len(norm_pk) >= 50:
+                                        break
+                            clean["pinned_keys"] = norm_pk
+                        else:
+                            del clean["pinned_keys"]
                     prefs = app.store.set_user_prefs(user, clean) if app.store is not None else clean
                     self._send_json(200, {"ok": True, "prefs": prefs})
                     return
@@ -871,6 +958,8 @@ class WebConsoleServer:
                         res = app.hub.call_node(node_id, cmd, args)
                     else:
                         res = app.router.execute(cmd, args, source="web:{}".format(user))
+                    if cmd in ("send", "send_key", "approve", "cancel", "mute", "unmute", "new_session", "rename_session", "kill_session", "kill_pane"):
+                        app._invalidate_state_snapshot()
                     self._send_json(200 if res.get("ok") else 400, res)
                     return
 

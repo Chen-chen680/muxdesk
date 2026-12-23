@@ -41,11 +41,13 @@ If you run multiple AI coding agents inside `tmux` panes, you know the pain:
 | --- | --- |
 | **Zero-dependency core** | Pure Python 3.7+ standard library (`http.server`, `sqlite3`, `subprocess`). Works on legacy dev servers out of the box. |
 | **Multi-CLI unified control** | First-class support for **Claude Code**, **OpenAI Codex CLI**, **Antigravity (`agy`)**, and **Cursor Agent** — including wrapper chains like `sh -> wrapper -> claude`. |
-| **Reading-first chat view** | Turns structured agent transcripts into a calm, borderless Markdown stream with syntax highlighting, **offline LaTeX math**, collapsible tool traces, live thinking preview, and CLI-matched color accents. |
-| **Sidebar Prompt Outline** | Browse every previous user prompt in the sidebar, click to jump straight to that message with flash highlight, and sync highlight as you scroll. |
-| **Mobile-ready remote control** | Master-detail responsive layout, `100dvh` safe-area composer, auto-sizing input, one-tap `y`/`n`/Ctrl-C approval, interactive keypad (`↑`/`↓`/`Tab`/`Esc`/`1-4`), and desktop notifications. |
-| **Full CLI parity** | Switch `/model` and `/effort`, inspect `/status` / `/usage` / `/cost`, browse discovered Skills & slash commands, preview Git diffs, and navigate/create working directories visually. |
-| **Multi-machine Hub** | Join any remote machine with one `curl` + `python3` agent command (`self_update` supported) and manage every node from a single Web UI. |
+| **Reading-first chat view** | Turns structured agent transcripts into a calm, borderless Markdown stream with syntax highlighting, **offline LaTeX math**, collapsible tool traces, live thinking preview, **8 curated themes**, custom fonts, and reply bookmarking synced via SQLite. |
+| **Native `/artifact` & Plans browser** | Browse and preview `agy` brain artifacts (with `.metadata.json` summaries & review badges) and Claude Code Plans from Web UI across local & remote nodes, with one-click fallback to terminal `/artifact`. |
+| **Power-user navigation** | Global **`Cmd/Ctrl+K` Command Palette**, inline **terminal find (`Cmd/Ctrl+F`)**, **per-session draft isolation**, URL hash deep-links, **pinned sessions**, sidebar prompt outline, **one-click Handoff Summary**, and keyboard shortcuts (`?`). |
+| **Realtime & lightweight transport** | Pure-stdlib **SSE push** (`/api/events_stream`) backed by a shared snapshot cache, `gzip` compression (4× smaller payloads), `ETag`/`304`, and **PWA** install support. |
+| **Mobile-ready remote control** | Master-detail responsive layout, `100dvh` safe-area composer, auto-sizing Markdown input, unread attention badge on back button, one-tap `y`/`n`/Ctrl-C approval, and interactive keypad. |
+| **Full CLI parity** | Switch `/model` and `/effort`, inspect `/status` / `/usage` / `/cost` (including weekly quota bars), browse discovered Skills & slash commands, inspect/copy Git diffs (`+N/-M`), and navigate/create working directories visually. |
+| **Multi-machine Hub** | Join any remote machine with one `curl` + `python3` agent command (`self_update` & bulk upgrade supported) and manage every node from a single Web UI. |
 | **Cross-node A2A API & CLI** | Let any agent discover, inspect, message, `ask` (send & wait for reply), or `spawn` sessions on local or remote nodes. |
 | **Privacy & safety first** | ANSI stripping, automatic secret/token redaction, `0600` Unix control socket, PBKDF2-HMAC-SHA256 Web auth, and optional `--dry-run` hook installation. |
 
@@ -212,25 +214,40 @@ tmux source-file ~/.tmux.conf
 | `ai_panel/daemon.py` | Background polling loop, hook ingestion, edge-triggered notifications & queue dispatcher |
 | `ai_panel/detector.py` | Process-tree discovery & heuristic state inference (`running`/`waiting_input`/`done`/`error`/`idle`) |
 | `ai_panel/transcript.py` | Structured transcript parsers for Claude Code, Codex CLI, and `agy` |
-| `ai_panel/web.py` / `web_static.py` | Authenticated HTTP API & zero-build single-page Web Console |
+| `ai_panel/web.py` / `web_static.py` | Authenticated HTTP API, SSE push, gzip/ETag caching & zero-build asset loader |
+| `ai_panel/web_assets/` | Modular zero-build frontend (`index.html`, `login.html`, `styles.css`, `js/*.js`) |
 | `ai_panel/hub.py` / `a2a.py` | Multi-node Hub registry, proxy routing, and cross-node A2A orchestration |
 | `ai_panel/cli_control.py` | `/model`, `/effort`, `/status`, `/usage`, and `/cost` integration across CLIs |
-| `ai_panel/skills.py` / `tool_inspector.py` | Slash command, Skill, plan, sub-agent, and artifact discovery |
+| `ai_panel/skills.py` / `tool_inspector.py` | Slash command, Skill, plan, sub-agent, and `/artifact` metadata discovery |
 | `ai_panel/fs_browser.py` / `git_view.py` | Safe directory browser (`mkdir`) and read-only Git diff viewer |
 | `ai_panel/sanitizer.py` | ANSI stripping, CJK width calculation, and secret/token redaction |
 | `ai_panel/tui.py` / `router.py` | Interactive terminal dashboard and unified command router |
-| `scripts/ai_panel_agent.py` | Standalone zero-dependency remote node agent (supports `self_update`) |
+| `scripts/ai_panel_agent.py` | Standalone zero-dependency remote node agent (supports `self_update` & artifacts) |
+| `scripts/check_agent_parity.py` | CI parity guard between Hub detector patterns/parser and standalone agent |
 | `scripts/install_hooks.py` | Safe `--dry-run`-first installer for `tmux`, Claude Code, and Codex hooks |
+| `deploy/` | `systemd --user` and macOS `launchd` service templates |
 | `tests/test_core.py` | Unit tests covering state detection, transcripts, Hub/A2A, security, and frontend JS integrity |
+
+### Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl/Cmd + K` | Open Command Palette (or insert Markdown link when text is selected in composer) |
+| `Ctrl/Cmd + F` | Inline find inside Terminal view |
+| `Alt + ↑ / ↓` | Previous / next session |
+| `Alt + 1 ~ 6` | Switch tabs (Chat / Terminal / Diff / Info / Events / Queue) |
+| `Alt + I` | Open Approval Inbox |
+| `?` | Open Keyboard Shortcuts sheet |
+| `/artifact` | Open native Artifacts / Plans browser (`agy` & Claude Code) |
 
 ---
 
 ## Security & Privacy
 
 - **Local control socket**: `runtime/control.sock` with `0600` permissions.
-- **Web authentication**: Salted `PBKDF2-HMAC-SHA256` password hashing and opaque expiring sessions (`Cache-Control: no-store`).
+- **Web authentication**: Salted `PBKDF2-HMAC-SHA256` password hashing, opaque expiring sessions, `X-Requested-With: ai-panel` CSRF guard, and `Referrer-Policy: same-origin`.
 - **Node & A2A auth**: Separate random Bearer `agent_token` stored in `runtime/config.json` (`0600`, gitignored).
-- **Redaction by default**: Terminal tails, summaries, logs, and notifications scrub ANSI codes and common API keys/tokens automatically.
+- **Redaction by default**: Terminal tails, summaries, logs, artifacts, and notifications scrub ANSI codes and common API keys/tokens automatically.
 - **Read-only by default on hooks**: `install_hooks.py` previews diffs unless `--apply` is explicitly passed.
 
 > **Network note**: For internet-facing access, place MuxDesk behind HTTPS (e.g., Caddy, Nginx, Tailscale, or SSH port forwarding) rather than exposing plain HTTP directly.
@@ -240,6 +257,8 @@ tmux source-file ~/.tmux.conf
 ## Development & Tests
 
 ```bash
+python3 -m compileall -q ai_panel scripts tests
+python3 scripts/check_agent_parity.py
 python3 -m unittest discover -s tests -q
 ```
 
@@ -248,10 +267,11 @@ python3 -m unittest discover -s tests -q
 ## Roadmap
 
 - [ ] Multi-agent visual workflow orchestration (DAG / parallel hand-offs built on A2A)
-- [ ] Optional CLI binary alias (`muxdesk`) alongside `ai-panel`
+- [x] Optional CLI binary alias (`bin/muxdesk`) alongside `bin/ai-panel`
 - [ ] Generic Slack / Discord / Telegram / Webhook notification adapters
-- [ ] WebSocket/SSE streaming upgrade for sub-200ms token feedback
-- [ ] Docker / systemd / launchd deployment templates
+- [x] SSE real-time push (`/api/events_stream`) with graceful polling fallback
+- [x] `systemd` / `launchd` deployment templates (`deploy/`)
+- [ ] Docker image template
 
 ---
 

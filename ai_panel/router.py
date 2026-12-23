@@ -863,12 +863,14 @@ class CommandRouter:
         tool = str(args.get("tool", "")).strip().lower()
         target = str(args.get("target", "")).strip()
         cwd = str(args.get("cwd", "")).strip()
-        if target and (not tool or not cwd):
+        pane_pid = 0
+        if target:
             pane = self._resolve_pane(target)
             if pane:
                 tool = tool or str(pane.get("tool", ""))
                 cwd = cwd or str(pane.get("cwd", ""))
-        return tool_inspector.inspect_tool_features(tool=tool, cwd=cwd)
+                pane_pid = int(pane.get("pane_pid") or 0)
+        return tool_inspector.inspect_tool_features(tool=tool, cwd=cwd, pane_pid=pane_pid)
 
     def _cmd_git_diff(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
         target = str(args.get("target", "")).strip()

@@ -41,11 +41,13 @@
 | --- | --- |
 | **零依赖纯标准库** | 仅使用 Python 3.7+ 标准库（`http.server`、`sqlite3`、`subprocess`），老旧开发机也可开箱即用。 |
 | **多 CLI 统一管控** | 原生适配 **Claude Code**、**OpenAI Codex CLI**、**Antigravity (`agy`)** 与 **Cursor Agent**，支持 `sh -> wrapper -> claude` 等包装进程链识别。 |
-| **阅读优先的对话视图** | 将结构化会话记录渲染为安静、无边框的 Markdown 对话流，支持语法高亮、**离线 LaTeX 数学公式**、可折叠工具调用、实时思考摘要及各 CLI 专属配色。 |
-| **侧边栏提问导航** | 自动汇总当前会话的历史用户输入，点击即可平滑跳转并高亮对应回合，滚动阅读时自动联动高亮。 |
-| **手机端远程操控** | 响应式主从切换布局、`100dvh` 键盘安全区输入栏、自适应增高输入框、一键 `y`/`n`/Ctrl-C 审批、交互按键栏（`↑`/`↓`/`Tab`/`Esc`/`1-4`）及通知提醒。 |
-| **完整 CLI 能力适配** | 支持 `/model` 与 `/effort` 切换、`/status` / `/usage` / `/cost` 查看、Skills 与斜杠命令发现、Git Diff 预览、可视化目录选择与新建目录。 |
-| **多机 Hub 统一接入** | 远端机器仅需一条 `curl` + `python3` 命令即可接入（支持 Hub 一键 `self_update` 升级），统一在一个网页中管理。 |
+| **阅读优先的对话视图** | 将结构化会话记录渲染为安静、无边框的 Markdown 对话流，支持语法高亮、**离线 LaTeX 数学公式**、可折叠工具调用、实时思考摘要、**8 套主题**、字体字号调节与 SQLite 跨端同步收藏。 |
+| **原生 `/artifact` 与 Plans 浏览** | 跨本机与远端节点浏览、搜索并预览 `agy` 产物（含 `.metadata.json` 摘要与「待确认」角标）及 Claude Code Plans，支持一键切回终端打开原生 `/artifact`。 |
+| **高效导航与防误操作** | 全局 **`Cmd/Ctrl+K` 命令面板**、**终端内查找（`Cmd/Ctrl+F`）**、**按会话草稿隔离**、URL hash 深链恢复、**会话置顶**、侧边栏提问导航、**一键交接摘要**及快捷键速查（`?`）。 |
+| **实时推送与轻量传输** | 纯标准库 **SSE 实时推送**（共享快照缓存）、`gzip` 压缩（体积缩小 4×）、`ETag`/`304` 协商缓存与 **PWA** 安装支持。 |
+| **手机端远程操控** | 响应式主从切换布局、`100dvh` 键盘安全区 Markdown 输入栏、返回按钮跨会话未读徽标、一键 `y`/`n`/Ctrl-C 审批与交互按键栏。 |
+| **完整 CLI 能力适配** | 支持 `/model` 与 `/effort` 切换、`/status` / `/usage` / `/cost`（含周额度进度条）、Skills 与斜杠命令发现、Git Diff 预览与复制（`+N/-M`）、可视化目录选择与新建目录。 |
+| **多机 Hub 统一接入** | 远端机器仅需一条 `curl` + `python3` 命令即可接入（支持一键与批量 `self_update` 升级），统一在一个网页中管理。 |
 | **跨节点 A2A 调用** | 支持任意机器上的 Agent 或脚本通过 Bearer `agent_token` 发现、查看、发送指令、`ask`（发送并等待回复）或 `spawn` 远端新会话。 |
 | **隐私与安全优先** | 默认清洗 ANSI 转义与自动脱敏常见 API Key / Token，控制 socket 权限 `0600`，Web 端使用 PBKDF2-HMAC-SHA256 密码哈希，Hook 安装默认 `--dry-run`。 |
 
@@ -212,25 +214,40 @@ tmux source-file ~/.tmux.conf
 | `ai_panel/daemon.py` | 后台轮询主循环、Hook 事件接收、边沿触发通知与队列调度 |
 | `ai_panel/detector.py` | 进程树发现与状态推断（`running`/`waiting_input`/`done`/`error`/`idle`） |
 | `ai_panel/transcript.py` | Claude Code、Codex CLI 与 `agy` 结构化对话解析器 |
-| `ai_panel/web.py` / `web_static.py` | 带认证的 HTTP API 与零构建单页 Web 控制台 |
+| `ai_panel/web.py` / `web_static.py` | 带认证的 HTTP API、SSE 实时推送、gzip/ETag 缓存与零构建资源加载器 |
+| `ai_panel/web_assets/` | 模块化零构建前端（`index.html`、`login.html`、`styles.css`、`js/*.js`） |
 | `ai_panel/hub.py` / `a2a.py` | 多节点 Hub 注册表、请求转发与跨节点 A2A 调用 |
 | `ai_panel/cli_control.py` | 跨 CLI 的 `/model`、`/effort`、`/status`、`/usage`、`/cost` 适配 |
-| `ai_panel/skills.py` / `tool_inspector.py` | 斜杠命令、Skills、Plans、子 Agent 与 Artifacts 发现 |
+| `ai_panel/skills.py` / `tool_inspector.py` | 斜杠命令、Skills、Plans、子 Agent 与 `/artifact` 元数据发现 |
 | `ai_panel/fs_browser.py` / `git_view.py` | 安全目录浏览器（支持 `mkdir`）与只读 Git Diff 视图 |
 | `ai_panel/sanitizer.py` | ANSI 清洗、CJK 宽度计算与常见密钥脱敏 |
 | `ai_panel/tui.py` / `router.py` | 交互式终端看板与统一指令路由器 |
-| `scripts/ai_panel_agent.py` | 独立零依赖远端节点 Agent（支持 `self_update`） |
+| `scripts/ai_panel_agent.py` | 独立零依赖远端节点 Agent（支持 `self_update` 与远端产物读取） |
+| `scripts/check_agent_parity.py` | CI 一致性校验脚本（守护 Hub 与远端 Agent 状态识别规则同步） |
 | `scripts/install_hooks.py` | 默认 `--dry-run` 的 `tmux` / Claude Code / Codex Hook 安装脚本 |
+| `deploy/` | `systemd --user` 与 macOS `launchd` 服务模板 |
 | `tests/test_core.py` | 单元测试（覆盖状态检测、对话解析、Hub/A2A、安全脱敏及前端 JS 完整性检查） |
+
+### 常用快捷键
+
+| 快捷键 | 功能 |
+| --- | --- |
+| `Ctrl/Cmd + K` | 打开命令面板（在输入框选中文本时保留插入 Markdown 链接） |
+| `Ctrl/Cmd + F` | 终端视图内查找 |
+| `Alt + ↑ / ↓` | 切换上一 / 下一会话 |
+| `Alt + 1 ~ 6` | 切换视图 Tab（对话 / 终端 / 改动 / 详情 / 日志 / 队列） |
+| `Alt + I` | 打开待审批弹窗 |
+| `?` | 打开快捷键速查弹窗 |
+| `/artifact` | 打开产物 / Plans 浏览器（`agy` 与 Claude Code） |
 
 ---
 
 ## 安全与隐私
 
 - **本地控制通道**：Unix socket（`runtime/control.sock`），权限 `0600`。
-- **Web 登录认证**：加盐 `PBKDF2-HMAC-SHA256` 密码哈希与可过期随机会话令牌（`Cache-Control: no-store`）。
+- **Web 登录认证**：加盐 `PBKDF2-HMAC-SHA256` 密码哈希、随机会话令牌、`X-Requested-With: ai-panel` CSRF 防护与 `Referrer-Policy: same-origin`。
 - **节点与 A2A 认证**：独立的随机 Bearer `agent_token`，仅保存在本地 gitignore 的 `runtime/config.json`（`0600`）中。
-- **默认脱敏**：终端输出、摘要、日志和通知自动清洗 ANSI 与常见 API Key / Token。
+- **默认脱敏**：终端输出、摘要、产物、日志和通知自动清洗 ANSI 与常见 API Key / Token。
 - **非侵入安装**：`install_hooks.py` 必须显式传入 `--apply` 才会写入配置。
 
 > **公网访问建议**：请将 MuxDesk 放在 HTTPS 反向代理（如 Caddy、Nginx）、Tailscale 或 SSH 端口转发之后使用，避免直接向公网暴露明文 HTTP。
@@ -240,6 +257,8 @@ tmux source-file ~/.tmux.conf
 ## 开发与测试
 
 ```bash
+python3 -m compileall -q ai_panel scripts tests
+python3 scripts/check_agent_parity.py
 python3 -m unittest discover -s tests -q
 ```
 
@@ -248,10 +267,11 @@ python3 -m unittest discover -s tests -q
 ## 路线图
 
 - [ ] 基于 A2A 的多 Agent 可视化工作流编排（DAG / 并行协作）
-- [ ] 提供 `muxdesk` CLI 命令别名
+- [x] 提供 `bin/muxdesk` CLI 命令别名（与 `bin/ai-panel` 并存）
 - [ ] 通用 Slack / Discord / Telegram / 自定义 Webhook 通知适配器
-- [ ] WebSocket / SSE 流式推送，进一步降低回复延迟
-- [ ] Docker / systemd / launchd 部署模板
+- [x] SSE 实时推送（`/api/events_stream`）与轮询兜底
+- [x] `systemd` / `launchd` 部署模板（`deploy/`）
+- [ ] Docker 部署模板
 
 ---
 

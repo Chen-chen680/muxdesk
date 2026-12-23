@@ -97,6 +97,11 @@
           <option value="agy">agy</option><option value="agent">agent</option>
         </select>
       </div>
+      <div class="aside-quick-chips" id="asideQuickChips">
+        <button type="button" class="qchip active" data-qchip="all" onclick="quickChipStatus('all')">全部</button>
+        <button type="button" class="qchip" data-qchip="attention" onclick="quickChipStatus('attention')">待处理</button>
+        <button type="button" class="qchip" data-qchip="running" onclick="quickChipStatus('running')">运行中</button>
+      </div>
       <label class="chk"><input type="checkbox" id="includeAll" onchange="fetchPanes()"> 显示普通 tmux shell</label>
     </div>
     <div class="list" id="sessionList"></div>
@@ -120,7 +125,7 @@
       <!-- Single compact header bar -->
       <div class="ws-bar">
         <div class="ws-left">
-          <button class="btn btn-sm mobile-back-btn" onclick="mobileBackToList()">← 会话</button>
+          <button class="btn btn-sm mobile-back-btn" onclick="mobileBackToList()">← 会话 <span class="unread-badge" id="mobileBackBadge" style="display:none">0</span></button>
           <span class="ws-title" id="dSession">-</span>
           <span class="badge" id="dBadge">-</span>
           <span class="tool-tag" id="dTool">-</span>
@@ -141,6 +146,8 @@
               <button onclick="closeMoreMenu();zoomCurrentPane()">放大/还原</button>
               <button id="muteBtn" onclick="closeMoreMenu();toggleMute()">静音</button>
               <button onclick="closeMoreMenu();openHandoffModal()">交接摘要</button>
+              <button onclick="closeMoreMenu();openArtifactBrowser()">产物 /artifact</button>
+              <button onclick="closeMoreMenu();openShortcutsModal()">快捷键 (?)</button>
               <button onclick="closeMoreMenu();openRenameModal()">重命名</button>
               <button class="danger" onclick="closeMoreMenu();killCurrentPane()">关闭窗格</button>
               <button class="danger" onclick="closeMoreMenu();openKillModal()">关闭会话</button>
@@ -201,7 +208,7 @@
       <!-- Collapsible interactive keypad -->
       <div class="keypad-bar" id="keypadBar">
         <span id="toolShortcuts" class="row" style="gap:4px;flex-wrap:wrap"></span>
-        <span style="color:#2a3952">|</span>
+        <span style="color:var(--border-strong)">|</span>
         <button class="kbtn" onclick="sendKey('up')">↑</button>
         <button class="kbtn" onclick="sendKey('down')">↓</button>
         <button class="kbtn" onclick="sendKey('left')">←</button>
@@ -248,6 +255,7 @@
               <button class="btn btn-sm" id="modelPickBtn" onclick="toggleModelPop(event)" title="切换模型与思考强度"><span class="mp-dot"></span><span class="mp-txt" id="modelPickTxt">模型</span><span class="mp-chev">▾</span></button>
               <button class="btn btn-sm" id="mdToggleBarBtn" onclick="toggleMdToolbar()" title="Markdown 工具栏与预览">MD</button>
               <button class="btn btn-sm" onclick="openStatusModal()" title="状态、周额度与 Token 用量">用量</button>
+              <button class="btn btn-sm" id="artifactBtn" style="display:none" onclick="openArtifactBrowser()" title="浏览会话产物 (/artifact)">产物</button>
               <button class="btn btn-sm" onclick="openSkillsModal()" title="命令与 Skills">Skills <span id="skillBadgeCount" style="color:var(--muted)">0</span></button>
               <div id="quickCmds"></div>
             </div>
@@ -270,9 +278,44 @@
 </div></div>
 
 <div class="modal-bg" id="mdModal"><div class="modal wide" style="max-width:840px">
-  <h3><span id="mdTitle">文档预览</span><div class="row"><button class="btn" id="mdToggleBtn" onclick="toggleMdRaw()">源码</button><button class="btn" onclick="copyMdRaw()">复制</button><button class="btn" onclick="closeModals()">关闭</button></div></h3>
-  <div id="mdRendered" class="md-view" style="max-height:70vh;overflow-y:auto;padding:4px"></div>
-  <pre id="mdRaw" class="term wrap" style="display:none;max-height:70vh;overflow-y:auto"></pre>
+  <h3><span id="mdTitle">文档预览</span><div class="row"><button class="btn btn-sm" id="mdBackBtn" style="display:none" onclick="backToArtifactBrowser()">← 列表</button><button class="btn btn-sm" id="mdToggleBtn" onclick="toggleMdRaw()">源码</button><button class="btn btn-sm" onclick="copyMdRaw()">复制</button><button class="btn btn-sm" onclick="closeModals()">关闭</button></div></h3>
+  <div id="mdMetaBar" class="art-meta-bar" style="display:none"></div>
+  <div id="mdRendered" class="md-view" style="max-height:68vh;overflow-y:auto;padding:4px"></div>
+  <pre id="mdRaw" class="term wrap" style="display:none;max-height:68vh;overflow-y:auto"></pre>
+</div></div>
+
+<div class="modal-bg" id="artifactBrowserModal"><div class="modal wide" style="max-width:760px">
+  <h3>
+    <span class="row" style="gap:8px"><span id="artBrowserTitle">产物浏览器</span><span class="node-tag" id="artBrowserConvTag" style="display:none">-</span></span>
+    <div class="row" style="gap:6px">
+      <button type="button" class="btn btn-sm" id="artNativeTermBtn" onclick="openNativeArtifactInTerm()" title="在终端中启动原生 /artifact 交互界面">终端 /artifact</button>
+      <button type="button" class="btn btn-sm" onclick="refreshArtifactBrowser()">刷新</button>
+      <button type="button" class="btn btn-sm" onclick="closeModals()">关闭</button>
+    </div>
+  </h3>
+  <div class="row" style="gap:6px;margin-bottom:10px;flex-wrap:wrap">
+    <button type="button" class="btn btn-sm btn-active" id="artScopeCur" onclick="setArtifactScope('current')">当前会话</button>
+    <button type="button" class="btn btn-sm" id="artScopeAll" onclick="setArtifactScope('all')">全部对话</button>
+    <input class="input" id="artSearchInput" placeholder="搜索文件名或摘要..." oninput="renderArtifactBrowser()" style="flex:1;min-width:160px;height:30px;padding:0 10px;font-size:12.5px">
+  </div>
+  <div id="artBrowserBody" style="max-height:62vh;overflow-y:auto"></div>
+</div></div>
+
+<div class="modal-bg" id="shortcutsModal"><div class="modal" style="max-width:520px">
+  <h3><span>键盘快捷键</span><button type="button" class="btn btn-sm" onclick="closeModals()">关闭</button></h3>
+  <div class="kb-grid">
+    <div class="kb-row"><span>全局命令面板</span><span><kbd>Ctrl/Cmd</kbd>+<kbd>K</kbd></span></div>
+    <div class="kb-row"><span>终端输出查找</span><span><kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd></span></div>
+    <div class="kb-row"><span>切换上一 / 下一会话</span><span><kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd></span></div>
+    <div class="kb-row"><span>切换视图 Tab（对话~队列）</span><span><kbd>Alt</kbd>+<kbd>1</kbd> ~ <kbd>6</kbd></span></div>
+    <div class="kb-row"><span>打开待审批</span><span><kbd>Alt</kbd>+<kbd>I</kbd></span></div>
+    <div class="kb-row"><span>打开产物浏览器</span><span><code>/artifact</code></span></div>
+    <div class="kb-row"><span>输入框发送 / 换行</span><span><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></span></div>
+    <div class="kb-row"><span>Markdown 加粗/斜体/代码</span><span><kbd>Ctrl/Cmd</kbd>+<kbd>B</kbd>/<kbd>I</kbd>/<kbd>E</kbd></span></div>
+    <div class="kb-row"><span>历史指令召回</span><span><kbd>↑</kbd> / <kbd>↓</kbd></span></div>
+    <div class="kb-row"><span>快捷键速查</span><span><kbd>?</kbd></span></div>
+    <div class="kb-row"><span>关闭当前弹窗</span><span><kbd>Esc</kbd></span></div>
+  </div>
 </div></div>
 
 <div class="modal-bg" id="notifModal"><div class="modal wide">
@@ -282,7 +325,7 @@
 </div></div>
 
 <div class="modal-bg" id="nodesModal"><div class="modal wide">
-  <h3><span>多机开发机统一管理</span><button class="btn" onclick="closeModals()">关闭</button></h3>
+  <h3><span>多机开发机统一管理</span><div class="row" style="gap:6px"><button type="button" class="btn btn-sm btn-primary" id="nodesUpgradeAllBtn" style="display:none" onclick="upgradeAllOutdatedNodes()">全部升级</button><button class="btn btn-sm" onclick="closeModals()">关闭</button></div></h3>
   <div id="nodesList"></div>
   <label style="margin-top:14px">远端接入命令</label>
   <div class="code-box" id="agentCmdBox">加载中...</div>

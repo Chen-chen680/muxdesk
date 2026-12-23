@@ -380,11 +380,24 @@
 </div></div>
 
 <div class="modal-bg" id="skillsModal"><div class="modal wide">
-  <h3><span id="skillsTitle">命令与 Skills</span><button class="btn" onclick="closeModals()">关闭</button></h3>
-  <div class="row" style="margin-bottom:10px">
-    <button class="btn btn-active" id="skTabCmd" onclick="switchSkillTab('commands')">命令</button>
-    <button class="btn" id="skTabSk" onclick="switchSkillTab('skills')">Skills</button>
-    <input class="input" id="skillSearch" placeholder="搜索..." oninput="renderSkillsModal()">
+  <h3>
+    <span id="skillsTitle">命令与 Skills</span>
+    <div class="row" style="gap:6px">
+      <button type="button" class="btn btn-sm" onclick="openNativeSkillsOrHelp()" title="在终端打开原生 /help 或 /skills">终端打开</button>
+      <button class="btn btn-sm" onclick="closeModals()">关闭</button>
+    </div>
+  </h3>
+  <div class="row" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
+    <button class="btn btn-sm btn-active" id="skTabCmd" onclick="switchSkillTab('commands')">命令</button>
+    <button class="btn btn-sm" id="skTabSk" onclick="switchSkillTab('skills')">Skills</button>
+    <input class="input" id="skillSearch" placeholder="搜索命令 / 用法 / 描述..." oninput="renderSkillsModal()" style="flex:1;min-width:150px">
+  </div>
+  <div class="sk-cat-bar" id="skCatBar">
+    <button type="button" class="qchip active" data-skcat="all" onclick="setSkillCat('all')">全部</button>
+    <button type="button" class="qchip" data-skcat="view" onclick="setSkillCat('view')">网页面板</button>
+    <button type="button" class="qchip" data-skcat="overlay" onclick="setSkillCat('overlay')">终端菜单</button>
+    <button type="button" class="qchip" data-skcat="workflow" onclick="setSkillCat('workflow')">工作流</button>
+    <button type="button" class="qchip" data-skcat="session" onclick="setSkillCat('session')">会话</button>
   </div>
   <div id="skillsBody" style="max-height:52vh;overflow-y:auto"></div>
 </div></div>

@@ -1484,6 +1484,28 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 bad = tool_inspector.read_artifact_md("agy_artifact", "../evil.md", conv_id=cid)
                 self.assertFalse(bad["ok"])
 
+    def test_cli_builtin_command_catalogs_and_modes(self):
+        from ai_panel import skills
+
+        expected = {
+            "claude": {"/model", "/effort", "/status", "/usage", "/cost", "/context", "/diff", "/artifact", "/skills", "/export", "/copy", "/compact", "/rewind", "/permissions", "/mcp", "/hooks", "/memory", "/agents", "/tasks", "/btw", "/doctor", "/sandbox"},
+            "codex": {"/model", "/status", "/usage", "/diff", "/skills", "/export", "/copy", "/compact", "/new", "/review", "/goal", "/btw", "/side", "/approvals", "/permissions", "/mcp", "/resume", "/fork", "/agents", "/doctor", "/sandbox"},
+            "agy": {"/model", "/effort", "/status", "/usage", "/context", "/quota", "/credits", "/diff", "/artifact", "/skills", "/export", "/copy", "/plan", "/goal", "/grill-me", "/boost", "/teamwork", "/swarm", "/btw", "/config", "/permissions", "/mcp", "/hooks", "/resume", "/rewind", "/worktrees", "/codesearch", "/keybindings", "/changelog"},
+        }
+        valid_modes = {"web", "term", "send"}
+        valid_cats = {"view", "overlay", "workflow", "session"}
+        for tool, must_have in expected.items():
+            res = skills.discover_tools_and_skills(tool)
+            self.assertTrue(res["ok"])
+            cmds = res["data"]["commands"]
+            cmd_set = {c["cmd"] for c in cmds}
+            self.assertTrue(must_have.issubset(cmd_set), "missing in {}: {}".format(tool, must_have - cmd_set))
+            for c in cmds:
+                if c.get("source") in ("global", "project"):
+                    continue
+                self.assertIn(c.get("mode"), valid_modes, "bad mode for {} {}".format(tool, c))
+                self.assertIn(c.get("cat"), valid_cats, "bad cat for {} {}".format(tool, c))
+
 
 if __name__ == "__main__":
     unittest.main()

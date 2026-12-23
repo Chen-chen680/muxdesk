@@ -1232,7 +1232,17 @@ async function inboxApprove(n,p,d){ await apiCmd('approve',{target:p,decision:d}
 async function inboxKey(n,p,k){ await apiCmd('send_key',{target:p,key:k},n,true); setTimeout(async()=>{await fetchPanes();openInboxModal();},350); }
 async function inboxSend(n,p,id,rk){ const el=document.getElementById(id); const txt=(el?el.value:'')||''; if(!txt.trim())return; const res=await apiCmd('send',{target:p,text:txt,force:true},n); if(res&&res.ok&&rk) delete inboxDrafts[rk]; setTimeout(async()=>{await fetchPanes();openInboxModal();},500); }
 
-const TERM_OVERLAY_CMDS = new Set(['/status','/usage','/cost','/context','/mcp','/memory','/permissions','/approvals','/resume','/rewind','/skills','/hooks','/model']);
+const TERM_OVERLAY_CMDS = new Set([
+  '/status','/usage','/cost','/context','/quota','/credits',
+  '/config','/settings','/permissions','/approvals','/sandbox',
+  '/mcp','/hooks','/plugin','/plugins','/marketplace','/memory',
+  '/resume','/rewind','/checkpoint','/fork','/rename','/title',
+  '/agents','/tasks','/worktrees','/projects','/add-dir',
+  '/doctor','/debug','/changelog','/release-notes','/keybindings',
+  '/voice','/thinking','/theme','/vim','/output-style','/cache',
+  '/codesearch','/remote-control','/ultrareview','/feedback','/bug',
+  '/btw','/side','/skills','/help','/model','/effort','/login','/logout',
+]);
 let cachedModels = [];
 let modelCatalogCache = {};
 let activeModelCatalog = null;

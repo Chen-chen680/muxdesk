@@ -49,7 +49,13 @@ async function openStatusModal() {
   const totHtml = (tt.total || tt.input || tt.output)
     ? `<div class="stat-box"><div class="k">累计 Token</div><div class="v">${fmtTok(tt.total || ((tt.input||0)+(tt.output||0)))}</div><div style="font-size:11px;color:var(--muted);margin-top:2px">入 ${fmtTok(tt.input)} · 出 ${fmtTok(tt.output)}${tt.cache?` · 缓 ${fmtTok(tt.cache)}`:''}</div></div>`
     : '';
-  const qBtns = (d.quick_commands || []).map(c => `<button class="btn btn-sm" title="${esc(c.desc)}" onclick="${c.cmd==='/diff'?"closeModals();switchTab('git_diff')":`openNativeSlashInTerm('${esc(c.cmd)}')`}">${esc(c.cmd)}</button>`).join('');
+  const qBtns = (d.quick_commands || []).map(c => {
+    let act = `openNativeSlashInTerm('${esc(c.cmd)}')`;
+    if (c.cmd === '/diff') act = "closeModals();switchTab('git_diff')";
+    else if (c.cmd === '/artifact') act = "closeModals();openArtifactBrowser()";
+    else if (c.cmd === '/skills') act = "closeModals();openSkillsModal('skills')";
+    return `<button class="btn btn-sm" title="${esc(c.desc)}" onclick="${act}">${esc(c.cmd)}</button>`;
+  }).join('');
   body.innerHTML = `${quotaHtml}<div class="stat-grid">
       <div class="stat-box"><div class="k">状态</div><div class="v">${esc(STATE_LABEL[d.pane_status||p.status]||p.status)}</div><div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(p.node_id)} · ${esc(p.tool)}</div></div>
       <div class="stat-box"><div class="k">模型</div><div class="v" style="font-size:12.5px">${esc(modelLabel)}</div><div style="margin-top:6px"><button class="btn btn-sm" onclick="openModelModal()">切换</button></div></div>
@@ -62,12 +68,28 @@ async function openStatusModal() {
 }
 function handleSmartSlash(rawTxt) {
   const t = (rawTxt || '').trim();
-  const tl = t.toLowerCase();
-  if (tl === '/model' || tl === '/effort') { openModelModal(); return true; }
-  if (tl === '/status' || tl === '/usage' || tl === '/cost') { openStatusModal(); return true; }
-  if (tl === '/diff') { closeModals(); switchTab('git_diff'); return true; }
-  if (tl === '/artifact' || tl === '/artifacts') { closeModals(); openArtifactBrowser(); return true; }
-  if (TERM_OVERLAY_CMDS.has(tl)) { openNativeSlashInTerm(t); return true; }
+  if (!t.startsWith('/')) return false;
+  const sp = t.indexOf(' ');
+  const cmd = (sp === -1 ? t : t.slice(0, sp)).toLowerCase();
+  const hasArgs = sp !== -1 && t.slice(sp + 1).trim().length > 0;
+  // Bare commands mapped to rich native Web UI panels
+  if (!hasArgs) {
+    if (cmd === '/model' || cmd === '/effort') { closeModals(); openModelModal(); return true; }
+    if (cmd === '/status' || cmd === '/usage' || cmd === '/cost' || cmd === '/context' || cmd === '/quota' || cmd === '/credits') { closeModals(); openStatusModal(); return true; }
+    if (cmd === '/diff') { closeModals(); switchTab('git_diff'); return true; }
+    if (cmd === '/artifact' || cmd === '/artifacts') { closeModals(); openArtifactBrowser(); return true; }
+    if (cmd === '/skills') { closeModals(); openSkillsModal('skills'); return true; }
+    if (cmd === '/commands' || cmd === '/help') { closeModals(); openSkillsModal('commands'); return true; }
+    if (cmd === '/export') { closeModals(); openHandoffModal(); return true; }
+    if (cmd === '/copy') {
+      if (lastTranscriptAssistant) copyText(lastTranscriptAssistant, '已复制最新回复');
+      else if (lastPlainTail) copyText(lastPlainTail, '已复制终端输出');
+      else toast('暂无可复制内容', true);
+      return true;
+    }
+    // Interactive TUI overlays switch straight to Terminal tab + keypad
+    if (TERM_OVERLAY_CMDS.has(cmd)) { openNativeSlashInTerm(cmd); return true; }
+  }
   return false;
 }
 
@@ -78,21 +100,68 @@ async function sendDirectCommand(txt){
   const d=await apiCmd('send',{target:p.pane_id,text:txt,queue:document.getElementById('queueSend').checked});
   if(d&&d.ok) setTimeout(()=>{fetchPanes();refreshActiveTab();},350);
 }
-function openSkillsModal(){ const p=currentPane(); if(!p)return; document.getElementById('skillsTitle').textContent=`${p.tool.toUpperCase()} 命令与 Skills (${p.node_id})`; document.getElementById('skillSearch').value=''; document.getElementById('skillsModal').classList.add('open'); renderSkillsModal(); }
-function switchSkillTab(tab){ activeSkillTab=tab; document.getElementById('skTabCmd').classList.toggle('btn-active',tab==='commands'); document.getElementById('skTabSk').classList.toggle('btn-active',tab==='skills'); renderSkillsModal(); }
+let activeSkillCat = 'all';
+function openSkillsModal(defaultTab){
+  const p=currentPane(); if(!p)return;
+  if (defaultTab === 'commands' || defaultTab === 'skills') activeSkillTab = defaultTab;
+  document.getElementById('skillsTitle').textContent=`${p.tool.toUpperCase()} 命令与 Skills (${p.node_id})`;
+  document.getElementById('skillSearch').value='';
+  document.getElementById('skTabCmd').classList.toggle('btn-active', activeSkillTab==='commands');
+  document.getElementById('skTabSk').classList.toggle('btn-active', activeSkillTab==='skills');
+  const cb = document.getElementById('skCatBar');
+  if (cb) cb.style.display = activeSkillTab === 'commands' ? 'flex' : 'none';
+  document.getElementById('skillsModal').classList.add('open');
+  renderSkillsModal();
+}
+function switchSkillTab(tab){
+  activeSkillTab=tab;
+  document.getElementById('skTabCmd').classList.toggle('btn-active',tab==='commands');
+  document.getElementById('skTabSk').classList.toggle('btn-active',tab==='skills');
+  const cb = document.getElementById('skCatBar');
+  if (cb) cb.style.display = tab === 'commands' ? 'flex' : 'none';
+  renderSkillsModal();
+}
+function setSkillCat(cat) {
+  activeSkillCat = cat || 'all';
+  document.querySelectorAll('#skCatBar .qchip').forEach(el => el.classList.toggle('active', el.dataset.skcat === activeSkillCat));
+  renderSkillsModal();
+}
+function openNativeSkillsOrHelp() {
+  const cmd = activeSkillTab === 'skills' ? '/skills' : '/help';
+  closeModals();
+  openNativeSlashInTerm(cmd);
+}
+function _skModeBadge(mode) {
+  if (mode === 'web') return '<span class="sk-mode-tag web">面板</span>';
+  if (mode === 'term') return '<span class="sk-mode-tag term">终端</span>';
+  if (mode === 'send') return '<span class="sk-mode-tag send">指令</span>';
+  return '';
+}
 function renderSkillsModal(){
   const q=document.getElementById('skillSearch').value.trim().toLowerCase(), box=document.getElementById('skillsBody');
-  const list=activeSkillTab==='commands'?skillCache.commands:skillCache.skills;
-  const f=q?list.filter(it=>((it.cmd||it.invoke||'')+' '+(it.desc||'')).toLowerCase().includes(q)):list;
-  box.innerHTML=f.length?f.map(it=>{const inv=it.cmd||it.invoke;return `<div class="skill-row"><div class="skill-main"><div><span class="skill-name">${esc(inv)}</span>${it.source?`<span class="tool-tag" style="margin-left:5px">${esc(it.source)}</span>`:''}</div><div class="skill-desc" title="${esc(it.desc)}">${esc(it.desc)}</div></div><div class="row"><button class="btn" onclick="closeModals();insertCommand('${esc(inv)} ')">填入</button><button class="btn btn-primary" onclick="sendDirectCommand('${esc(inv)}')">发送</button></div></div>`;}).join(''):'<div class="empty" style="padding:24px">无匹配结果</div>';
+  let list=activeSkillTab==='commands'?skillCache.commands:skillCache.skills;
+  if (activeSkillTab === 'commands' && activeSkillCat !== 'all') {
+    list = list.filter(it => (it.cat || 'workflow') === activeSkillCat);
+  }
+  const f=q?list.filter(it=>((it.cmd||it.invoke||'')+' '+(it.usage||'')+' '+(it.desc||'')).toLowerCase().includes(q)):list;
+  box.innerHTML=f.length?f.map(it=>{
+    const inv=it.cmd||it.invoke;
+    const badge = activeSkillTab === 'commands' ? _skModeBadge(it.mode) : '';
+    const usage = (activeSkillTab === 'commands' && it.usage) ? `<span class="sk-usage">${esc(it.usage)}</span>` : '';
+    const actLbl = it.mode === 'web' ? '打开' : (it.mode === 'term' ? '终端打开' : '发送');
+    return `<div class="skill-row"><div class="skill-main"><div><span class="skill-name">${esc(inv)}</span>${usage}${badge}${it.source?`<span class="tool-tag" style="margin-left:5px">${esc(it.source)}</span>`:''}</div><div class="skill-desc" title="${esc(it.desc)}">${esc(it.desc)}</div></div><div class="row"><button class="btn btn-sm" onclick="closeModals();insertCommand('${esc(inv)} ')">填入</button><button class="btn btn-sm btn-primary" onclick="sendDirectCommand('${esc(inv)}')">${actLbl}</button></div></div>`;
+  }).join(''):'<div class="empty" style="padding:24px">无匹配结果</div>';
 }
 function updateAutocomplete(){
   const val=document.getElementById('sendText').value, pop=document.getElementById('acPop');
   if((!val.startsWith('/')&&!val.startsWith('$'))||val.includes('\n')||val.includes(' ')){pop.classList.remove('open');return;}
   const q=val.slice(1).toLowerCase();
-  const all=[...skillCache.commands.map(c=>({inv:c.cmd,desc:c.desc})),...skillCache.skills.map(s=>({inv:s.invoke,desc:s.desc}))].filter(it=>!q||it.inv.toLowerCase().includes(q)||it.desc.toLowerCase().includes(q)).slice(0,12);
+  const all=[
+    ...skillCache.commands.map(c=>({inv:c.cmd,desc:c.desc,usage:c.usage||'',mode:c.mode||''})),
+    ...skillCache.skills.map(s=>({inv:s.invoke,desc:s.desc,usage:'',mode:''}))
+  ].filter(it=>!q||it.inv.toLowerCase().includes(q)||it.usage.toLowerCase().includes(q)||it.desc.toLowerCase().includes(q)).slice(0,18);
   if(!all.length){pop.classList.remove('open');return;}
-  pop.innerHTML=all.map(it=>`<div class="ac-item" onclick="insertCommand('${esc(it.inv)} ')"><span class="ac-cmd">${esc(it.inv)}</span><span class="ac-desc">${esc(it.desc)}</span></div>`).join('');
+  pop.innerHTML=all.map(it=>`<div class="ac-item" onclick="insertCommand('${esc(it.inv)} ')"><span class="ac-cmd">${esc(it.inv)}${it.mode?_skModeBadge(it.mode):''}</span><span class="ac-desc">${esc(it.desc)}</span></div>`).join('');
   pop.classList.add('open');
 }
 function closeAc(){ document.getElementById('acPop').classList.remove('open'); }

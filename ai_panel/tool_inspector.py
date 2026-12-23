@@ -142,6 +142,9 @@ def _inspect_claude(cwd: str = "") -> Dict[str, Any]:
         "extra_launch_hints": [
             {"label": "恢复上次对话", "cmd": "claude --continue"},
             {"label": "计划模式启动", "cmd": "claude --permission-mode plan"},
+            {"label": "独立 Worktree", "cmd": "claude --worktree"},
+            {"label": "后台会话", "cmd": "claude --bg"},
+            {"label": "多 Agent 评审", "cmd": "claude ultrareview"},
         ],
     }
 
@@ -189,6 +192,8 @@ def _inspect_codex(cwd: str = "") -> Dict[str, Any]:
             {"label": "恢复最近会话", "cmd": "codex resume --last"},
             {"label": "分叉当前会话", "cmd": "codex fork --last"},
             {"label": "非交互 Code Review", "cmd": "codex review"},
+            {"label": "Agent 中心", "cmd": "codex agents"},
+            {"label": "独立 Worktree", "cmd": "codex --worktree"},
         ],
     }
 
@@ -293,6 +298,8 @@ def _inspect_agy(cwd: str = "", pane_pid: int = 0) -> Dict[str, Any]:
             {"label": "继续上次会话", "cmd": "agy --continue"},
             {"label": "Plan 模式启动", "cmd": "agy --mode plan"},
             {"label": "Auto 模式启动", "cmd": "agy --mode auto"},
+            {"label": "查看对话空间占用", "cmd": "agy conversations list"},
+            {"label": "精简历史对话", "cmd": "agy conversations compact --dry-run"},
         ],
     }
 

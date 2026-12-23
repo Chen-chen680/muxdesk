@@ -1658,3 +1658,14 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
     background: var(--btn-bg); color: var(--heading);
   }
+
+  .sk-cat-bar { display: flex; gap: 5px; margin-bottom: 10px; flex-wrap: wrap; }
+  .sk-mode-tag {
+    font-size: 10px; padding: 1px 5px; border-radius: 4px; margin-left: 5px;
+    border: 1px solid var(--border); color: var(--muted); background: var(--btn-bg);
+    vertical-align: middle;
+  }
+  .sk-mode-tag.web { color: var(--done); border-color: rgba(22, 163, 74, .32); background: rgba(22, 163, 74, .09); }
+  .sk-mode-tag.term { color: var(--wait); border-color: rgba(217, 119, 6, .32); background: rgba(217, 119, 6, .09); }
+  .sk-mode-tag.send { color: var(--accent); border-color: rgba(122, 162, 247, .32); background: var(--accent-soft); }
+  .sk-usage { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); margin-left: 5px; }

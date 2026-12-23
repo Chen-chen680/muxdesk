@@ -12,7 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from ai_panel import detector  # noqa: E402
+from ai_panel import detector, skills  # noqa: E402
 from scripts import ai_panel_agent as agent  # noqa: E402
 
 
@@ -30,6 +30,13 @@ def main() -> int:
     missing_info = sorted(hub_info - ag_info)
     if missing_info:
         errors.append("Missing INFO_OVERLAY_PATTERNS in agent: {}".format(missing_info))
+
+    for tool, hub_cmds in skills.BUILTIN_COMMANDS.items():
+        hub_set = {c["cmd"] for c in hub_cmds}
+        ag_set = {c["cmd"] for c in agent.BUILTIN_CMDS.get(tool, [])}
+        missing_cmds = sorted(hub_set - ag_set)
+        if missing_cmds:
+            errors.append("Missing BUILTIN_CMDS[{}] in agent: {}".format(tool, missing_cmds))
 
     samples = [
         "\n".join([

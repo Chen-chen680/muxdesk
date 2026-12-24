@@ -137,11 +137,15 @@ function jumpToBottom() {
   }
   const v = document.getElementById('viewerArea');
   v.scrollTop = v.scrollHeight;
+  if (activeTab === 'transcript' && typeof markCurrentTranscriptRead === 'function') markCurrentTranscriptRead();
   updateJumpPill();
 }
 document.getElementById('viewerArea').addEventListener('scroll', () => {
   updateJumpPill();
   syncActivePromptOnScroll();
+  if (activeTab === 'transcript' && isViewerNearBottom() && typeof markCurrentTranscriptRead === 'function') {
+    markCurrentTranscriptRead();
+  }
 }, { passive: true });
 
 /* Offline recursive-descent LaTeX -> HTML renderer (no CDN needed) */
@@ -444,14 +448,22 @@ function renderMarkdownRich(src, collectCopy) {
     t = t.replace(/\\\((.+?)\\\)/g, (_, tex) => stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
     // 3. Protect inline single $...$ (strict: no leading/trailing space, not purely digits/currency)
     t = t.replace(/(^|[^\w\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (_, pre, tex) => pre + stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
-    // 3b. Protect markdown file:// links as clean compact filename pills (no raw file:/// URL clutter!)
+    // 3b. Protect markdown file:// links as clickable file-ref buttons (open in right reading canvas)
     t = t.replace(/\[([^\]]+)\]\((file:\/\/[^\s)]+)\)/g, (_, label, furl) => {
       const cleanPath = furl.replace(/^file:\/\//, '');
       const disp = label.replace(/#L\d+(?:-L?\d+)?$/i, '');
-      return stash(`<span class="file-ref" title="${esc(cleanPath)}">${esc(disp || label)}</span>`);
+      const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      return stash(`<button type="button" class="file-ref" title="${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
     });
     // 3c. Protect markdown http(s) links before escaping / bare-URL linking
     t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => stash(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`));
+    // 3d. Protect relative/workspace markdown links like [P0 报告](./P0.md), [统计](./data.json)
+    t = t.replace(/\[([^\]]+)\]\((?!https?:\/\/|mailto:|#|data:|javascript:)([^\s)]+)\)/gi, (_, label, relPath) => {
+      const cleanPath = relPath.trim();
+      const disp = label.replace(/#L\d+(?:-L?\d+)?$/i, '');
+      const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      return stash(`<button type="button" class="file-ref" title="点击在右侧阅读: ${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
+    });
     t = esc(t);
     t = t.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
     t = t.replace(/~~([^~]+)~~/g, '<del>$1</del>');

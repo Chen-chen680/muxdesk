@@ -164,6 +164,7 @@ class CommandRouter:
             "skills": self._cmd_skills,
             "list_dir": self._cmd_list_dir,
             "mkdir": self._cmd_mkdir,
+            "read_file": self._cmd_read_file,
             "models": self._cmd_models,
             "cli_status": self._cmd_cli_status,
             "switch_model": self._cmd_switch_model,
@@ -978,6 +979,16 @@ class CommandRouter:
                 message="mkdir {}".format(res.get("path", "")),
             )
         return res
+
+    def _cmd_read_file(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
+        target = str(args.get("target", "")).strip()
+        cwd = str(args.get("cwd", "")).strip()
+        path = str(args.get("path", "")).strip()
+        if target and not cwd:
+            pane = self._resolve_pane(target)
+            if pane:
+                cwd = str(pane.get("cwd", ""))
+        return fs_browser.read_workspace_file(path=path, cwd=cwd)
 
     def _cmd_models(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
         tool = str(args.get("tool", "")).strip().lower()

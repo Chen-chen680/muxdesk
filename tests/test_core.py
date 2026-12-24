@@ -1706,6 +1706,43 @@ class TestAnsiSkillsHub(unittest.TestCase):
             store.close()
             tmpdir.cleanup()
 
+    def test_workspace_read_file_and_security(self):
+        from ai_panel import fs_browser
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = os.path.join(td, "proj")
+            os.makedirs(ws)
+            md_fp = os.path.join(ws, "P0.md")
+            with open(md_fp, "w", encoding="utf-8") as f:
+                f.write("# P0 Report\n\ntoken=sk-1234567890abcdefghijklmnop\n")
+            json_fp = os.path.join(ws, "summary.json")
+            with open(json_fp, "w", encoding="utf-8") as f:
+                f.write('{"total":42,"ok":true}')
+            bin_fp = os.path.join(ws, "data.bin")
+            with open(bin_fp, "wb") as f:
+                f.write(b"\x00\x01\x02\x03binary")
+            env_fp = os.path.join(ws, ".env")
+            with open(env_fp, "w", encoding="utf-8") as f:
+                f.write("SECRET=nope\n")
+            outside_fp = os.path.join(td, "outside.txt")
+            with open(outside_fp, "w", encoding="utf-8") as f:
+                f.write("do not read")
+
+            r_md = fs_browser.read_workspace_file("./P0.md#L1-L10", cwd=ws)
+            self.assertTrue(r_md["ok"])
+            self.assertEqual(r_md["file_type"], "markdown")
+            self.assertEqual(r_md["rel_path"], "P0.md")
+            self.assertNotIn("sk-1234567890", r_md["content"])
+
+            r_js = fs_browser.read_workspace_file("./summary.json", cwd=ws)
+            self.assertTrue(r_js["ok"])
+            self.assertEqual(r_js["file_type"], "json")
+            self.assertIn('\n  "total": 42', r_js["content"])
+
+            self.assertFalse(fs_browser.read_workspace_file("./data.bin", cwd=ws)["ok"])
+            self.assertFalse(fs_browser.read_workspace_file("./.env", cwd=ws)["ok"])
+            self.assertFalse(fs_browser.read_workspace_file("../outside.txt", cwd=ws)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

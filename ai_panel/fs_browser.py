@@ -1,15 +1,30 @@
 """Safe directory browsing and creation helpers for the Web session creator."""
 
+import json
 import os
 import re
+import subprocess
 from typing import Any, Dict, List
+
+from .sanitizer import redact_secrets
 
 _MAX_DIRS = 300
 _MAX_FILES = 150
+_MAX_READ_BYTES = 131072
 _SENSITIVE_NAME_RE = re.compile(
-    r"(?:\.key$|\.pem$|^id_rsa|^id_ed25519|^credentials\.json$|^\.netrc$|^\.env$)",
+    r"(?:\.key$|\.pem$|^id_rsa|^id_ed25519|^credentials\.json$|^\.netrc$|^\.env(?:\.|$)|^auth\.json$|oauth-token|oneapi-key)",
     re.IGNORECASE,
 )
+_SENSITIVE_DIR_PARTS = {".ssh", ".aws", ".gnupg", ".kube"}
+_EXT_TO_LANG = {
+    ".py": "python", ".js": "javascript", ".mjs": "javascript", ".ts": "typescript",
+    ".tsx": "typescript", ".jsx": "javascript", ".json": "json", ".jsonl": "json",
+    ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".sh": "bash", ".bash": "bash",
+    ".sql": "sql", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".c": "c", ".h": "c",
+    ".hpp": "cpp", ".go": "go", ".rs": "rust", ".css": "css", ".html": "html",
+    ".xml": "xml", ".csv": "text", ".tsv": "text", ".log": "text", ".txt": "text",
+    ".md": "markdown", ".markdown": "markdown",
+}
 
 
 def _is_sensitive_file(name: str) -> bool:
@@ -133,4 +148,124 @@ def make_dir(parent_path: str, name: str) -> Dict[str, Any]:
         "path": target,
         "name": raw_name,
         "message": "已创建目录: {}".format(raw_name),
+    }
+
+
+def _find_git_root(cwd_real: str) -> str:
+    if not cwd_real or not os.path.isdir(cwd_real):
+        return ""
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", cwd_real, "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        root = out.decode("utf-8", errors="replace").strip()
+        return os.path.realpath(root) if root and os.path.isdir(root) else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def read_workspace_file(path: str, cwd: str = "", max_bytes: int = _MAX_READ_BYTES) -> Dict[str, Any]:
+    """Safely read a workspace report/JSON/code file relative to pane cwd or allowlisted roots."""
+    raw = (path or "").strip()
+    if not raw or "\x00" in raw:
+        return {"ok": False, "error": "无效的文件路径"}
+    # Strip optional line/fragment suffixes (e.g. ./P0.md#L10-L20 or file:///...)
+    if raw.startswith("file://"):
+        raw = raw[7:]
+    raw = re.sub(r"#L?\d+(?:-L?\d+)?$", "", raw, flags=re.IGNORECASE)
+    raw = raw.split("#", 1)[0].split("?", 1)[0].strip()
+    if not raw:
+        return {"ok": False, "error": "无效的文件路径"}
+
+    home = os.path.expanduser("~")
+    cwd_exp = os.path.expanduser((cwd or "").strip())
+    cwd_real = os.path.realpath(cwd_exp) if (cwd_exp and os.path.isdir(cwd_exp)) else ""
+
+    if os.path.isabs(os.path.expanduser(raw)):
+        cand = os.path.expanduser(raw)
+    elif cwd_real:
+        cand = os.path.join(cwd_real, raw)
+    else:
+        return {"ok": False, "error": "缺少会话工作目录，无法解析相对路径"}
+
+    target = os.path.realpath(cand)
+    roots: List[str] = []
+    if cwd_real:
+        roots.append(cwd_real)
+        groot = _find_git_root(cwd_real)
+        if groot and groot not in roots:
+            roots.append(groot)
+            # Retry relative path against repo root if not found under cwd
+            if not os.path.isfile(target) and not os.path.isabs(raw):
+                alt = os.path.realpath(os.path.join(groot, raw))
+                if os.path.isfile(alt):
+                    target = alt
+    for extra in (
+        os.path.join(home, ".gemini", "antigravity-cli", "brain"),
+        os.path.join(home, ".claude", "plans"),
+    ):
+        er = os.path.realpath(extra)
+        if os.path.isdir(er):
+            roots.append(er)
+
+    if not any(target.startswith(r + os.sep) for r in roots):
+        return {"ok": False, "error": "拒绝访问工作区与产物目录之外的文件"}
+
+    parts = set(target.split(os.sep))
+    if parts & _SENSITIVE_DIR_PARTS:
+        return {"ok": False, "error": "出于安全考虑禁止读取该目录"}
+    fname = os.path.basename(target)
+    if _is_sensitive_file(fname):
+        return {"ok": False, "error": "出于安全考虑禁止读取敏感文件: {}".format(fname)}
+    if not os.path.isfile(target):
+        return {"ok": False, "error": "文件不存在: {}".format(raw)}
+
+    try:
+        st = os.stat(target)
+        size = int(st.st_size)
+        mtime = float(st.st_mtime)
+        cap = max(4096, min(int(max_bytes or _MAX_READ_BYTES), 262144))
+        with open(target, "rb") as f:
+            raw_bytes = f.read(cap)
+    except OSError as exc:
+        return {"ok": False, "error": "读取文件失败: {}".format(exc)}
+
+    if b"\x00" in raw_bytes[:2048]:
+        return {"ok": False, "error": "不支持预览二进制文件"}
+
+    content = raw_bytes.decode("utf-8", errors="replace")
+    truncated = size > cap
+    ext = os.path.splitext(fname)[1].lower()
+    lang = _EXT_TO_LANG.get(ext, "text")
+    if ext in (".md", ".markdown"):
+        file_type = "markdown"
+    elif ext == ".json":
+        file_type = "json"
+        if not truncated:
+            try:
+                parsed = json.loads(content)
+                pretty = json.dumps(parsed, ensure_ascii=False, indent=2)
+                if len(pretty) <= cap * 2:
+                    content = pretty
+            except ValueError:
+                pass
+    elif lang != "text":
+        file_type = "code"
+    else:
+        file_type = "text"
+
+    rel_path = os.path.relpath(target, cwd_real) if (cwd_real and target.startswith(cwd_real + os.sep)) else target
+    return {
+        "ok": True,
+        "name": fname,
+        "path": target,
+        "rel_path": rel_path,
+        "file_type": file_type,
+        "lang": lang,
+        "size": size,
+        "mtime": mtime,
+        "truncated": truncated,
+        "content": redact_secrets(content),
     }

@@ -380,7 +380,17 @@ async function submitDirMkdir() {
 
 function closeModals(){ document.querySelectorAll('.modal-bg').forEach(m=>m.classList.remove('open')); }
 function openNewModal(){ fetchNodes().then(()=>{document.getElementById('newModal').classList.add('open');document.getElementById('newName').focus();}); }
-function openSubwinModal(mode){ const p=currentPane(); if(!p)return; subwinMode=mode; document.getElementById('subwinTitle').textContent=mode==='split_h'?'左右分屏':mode==='split_v'?'上下分屏':'新建子窗口'; document.getElementById('swNameWrap').style.display=mode==='new_window'?'block':'none'; document.getElementById('swName').value=''; document.getElementById('swCwd').value=p.cwd||''; document.getElementById('subwinModal').classList.add('open'); }
+function openSubwinModal(mode){
+  const p=currentPane(); if(!p)return;
+  subwinMode=mode;
+  document.getElementById('subwinTitle').textContent=mode==='split_h'?'左右分屏':mode==='split_v'?'上下分屏':'同目录新建对话';
+  document.getElementById('swNameWrap').style.display=mode==='new_window'?'block':'none';
+  document.getElementById('swName').value='';
+  document.getElementById('swCwd').value=p.cwd||'';
+  const swTool=document.getElementById('swTool');
+  if(swTool && ['claude','codex','agy','agent','bash'].includes(p.tool)) swTool.value=p.tool;
+  document.getElementById('subwinModal').classList.add('open');
+}
 function openRenameModal(){ const p=currentPane(); if(!p)return; document.getElementById('renameInput').value=p.session; document.getElementById('renameModal').classList.add('open'); document.getElementById('renameInput').focus(); }
 function openKillModal(){ const p=currentPane(); if(!p)return; document.getElementById('killNode').textContent=p.node_id; document.getElementById('killName').textContent=p.session; document.getElementById('killModal').classList.add('open'); }
 async function submitNewSession(){ const node=document.getElementById('newNode').value||'local'; const d=await apiCmd('new_session',{name:document.getElementById('newName').value.trim(),tool:document.getElementById('newTool').value,cwd:document.getElementById('newCwd').value.trim()},node); if(d&&d.ok){closeModals();document.getElementById('newName').value='';setTimeout(fetchPanes,700);} }

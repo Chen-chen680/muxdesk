@@ -164,6 +164,7 @@ _ALLOWED_WEB_COMMANDS = {
     "rename_window",
     "list_dir",
     "mkdir",
+    "read_file",
     "switch_model",
     "switch_effort",
     "self_update",
@@ -190,6 +191,7 @@ _REMOTE_ALLOWED_COMMANDS = {
     "transcript",
     "list_dir",
     "mkdir",
+    "read_file",
     "models",
     "cli_status",
     "switch_model",
@@ -632,6 +634,20 @@ class WebConsoleServer:
                     else:
                         res = app.router.execute(
                             "artifact", {"kind": kind, "name": name, "conv_id": conv_id}, source="web:{}".format(user)
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/read_file":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    cwd = (qs.get("cwd", [""])[0] or "").strip()
+                    fpath = (qs.get("path", [""])[0] or "").strip()
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(node_id, "read_file", {"target": target, "cwd": cwd, "path": fpath})
+                    else:
+                        res = app.router.execute(
+                            "read_file", {"target": target, "cwd": cwd, "path": fpath}, source="web:{}".format(user)
                         )
                     self._send_json(200 if res.get("ok") else 400, res)
                     return

@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-AGENT_VERSION = "0.3.2"
+AGENT_VERSION = "0.3.3"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -1542,6 +1542,88 @@ class RemoteAgent:
             except OSError:
                 pass
             return {"ok": True, "name": fn, "path": dst, "size": len(raw_img)}
+
+        if cmd == "read_file":
+            raw_p = str(args.get("path") or "").strip()
+            cwd_r = os.path.expanduser(str(args.get("cwd") or "").strip())
+            tgt_r = str(args.get("target") or "").strip()
+            if tgt_r and not cwd_r:
+                for p in list_tmux_panes():
+                    if p["pane_id"] == tgt_r or p["session"] == tgt_r:
+                        cwd_r = str(p.get("cwd") or "")
+                        break
+            if raw_p.startswith("file://"):
+                raw_p = raw_p[7:]
+            raw_p = re.sub(r"#L?\d+(?:-L?\d+)?$", "", raw_p, flags=re.IGNORECASE).split("#", 1)[0].split("?", 1)[0].strip()
+            if not raw_p or "\x00" in raw_p:
+                return {"ok": False, "error": "invalid file path"}
+            cwd_real = os.path.realpath(cwd_r) if (cwd_r and os.path.isdir(cwd_r)) else ""
+            if os.path.isabs(os.path.expanduser(raw_p)):
+                cand = os.path.expanduser(raw_p)
+            elif cwd_real:
+                cand = os.path.join(cwd_real, raw_p)
+            else:
+                return {"ok": False, "error": "missing cwd"}
+            target_f = os.path.realpath(cand)
+            home = os.path.expanduser("~")
+            roots = []
+            if cwd_real:
+                roots.append(cwd_real)
+                rc_g, out_g, _ = run_cmd(["git", "-C", cwd_real, "rev-parse", "--show-toplevel"])
+                if rc_g == 0 and out_g.strip():
+                    gr = os.path.realpath(out_g.strip())
+                    if gr not in roots:
+                        roots.append(gr)
+                        if not os.path.isfile(target_f) and not os.path.isabs(raw_p):
+                            alt = os.path.realpath(os.path.join(gr, raw_p))
+                            if os.path.isfile(alt):
+                                target_f = alt
+            for extra in (os.path.join(home, ".gemini", "antigravity-cli", "brain"), os.path.join(home, ".claude", "plans")):
+                er = os.path.realpath(extra)
+                if os.path.isdir(er):
+                    roots.append(er)
+            if not any(target_f.startswith(r + os.sep) for r in roots):
+                return {"ok": False, "error": "path outside workspace"}
+            if set(target_f.split(os.sep)) & {".ssh", ".aws", ".gnupg", ".kube"}:
+                return {"ok": False, "error": "forbidden directory"}
+            fn = os.path.basename(target_f)
+            if re.search(r"(?:\.key$|\.pem$|^id_rsa|^id_ed25519|^credentials\.json$|^\.netrc$|^\.env(?:\.|$)|^auth\.json$|oauth-token|oneapi-key)", fn, re.I):
+                return {"ok": False, "error": "sensitive file blocked"}
+            if not os.path.isfile(target_f):
+                return {"ok": False, "error": "file not found: " + raw_p}
+            try:
+                st = os.stat(target_f)
+                cap = 131072
+                with open(target_f, "rb") as rf:
+                    raw_b = rf.read(cap)
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+            if b"\x00" in raw_b[:2048]:
+                return {"ok": False, "error": "binary file not supported"}
+            content = raw_b.decode("utf-8", errors="replace")
+            truncated = int(st.st_size) > cap
+            ext = os.path.splitext(fn)[1].lower()
+            ext_lang = {
+                ".py": "python", ".js": "javascript", ".ts": "typescript", ".json": "json", ".jsonl": "json",
+                ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".sh": "bash", ".sql": "sql",
+                ".cc": "cpp", ".cpp": "cpp", ".c": "c", ".h": "c", ".go": "go", ".rs": "rust",
+                ".css": "css", ".html": "html", ".md": "markdown", ".markdown": "markdown",
+            }
+            lang = ext_lang.get(ext, "text")
+            ftype = "markdown" if ext in (".md", ".markdown") else ("json" if ext == ".json" else ("code" if lang != "text" else "text"))
+            if ftype == "json" and not truncated:
+                try:
+                    pretty = json.dumps(json.loads(content), ensure_ascii=False, indent=2)
+                    if len(pretty) <= cap * 2:
+                        content = pretty
+                except ValueError:
+                    pass
+            rel_p = os.path.relpath(target_f, cwd_real) if (cwd_real and target_f.startswith(cwd_real + os.sep)) else target_f
+            return {
+                "ok": True, "name": fn, "path": target_f, "rel_path": rel_p,
+                "file_type": ftype, "lang": lang, "size": int(st.st_size), "mtime": float(st.st_mtime),
+                "truncated": truncated, "content": redact_preserving_ansi(content),
+            }
 
         if cmd == "mkdir":
             raw_parent = str(args.get("parent", "") or args.get("path", "")).strip()

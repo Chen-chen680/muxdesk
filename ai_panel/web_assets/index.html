@@ -108,7 +108,13 @@
     <div class="aside-prompts" id="asidePrompts" style="display:none">
       <div class="aside-prompts-hdr" onclick="togglePromptsPanel()" title="展开/收起当前会话提问记录">
         <span class="p-title"><span>提问记录</span><span class="aside-prompts-cnt" id="promptCount">0</span></span>
-        <span class="aside-prompts-chev" id="promptChev">▾</span>
+        <span class="row" style="gap:6px">
+          <button type="button" class="aside-new-conv-btn" onclick="startNewConvCurrent(event)" title="在当前工作目录开启新对话">+ 对话</button>
+          <span class="aside-prompts-chev" id="promptChev">▾</span>
+        </span>
+      </div>
+      <div class="aside-prompts-search" id="promptSearchWrap">
+        <input class="input" id="promptSearchInput" placeholder="筛选历史输入..." oninput="renderPromptOutline(true)">
       </div>
       <div class="aside-prompts-list" id="promptList"></div>
     </div>
@@ -137,6 +143,7 @@
           <button class="btn btn-sm btn-warn" onclick="sendApprove('n')" title="拒绝 (n)">拒绝</button>
           <button class="btn btn-sm" onclick="sendCancel()" title="中断 (Ctrl-C)">中断</button>
           <button class="btn btn-sm" id="keypadToggleBtn" onclick="toggleKeypad()" title="交互按键">按键</button>
+          <button class="btn btn-sm" id="rightPanelToggleBtn" onclick="toggleRightPanel()" title="右侧产物与子 Agent 面板">面板</button>
           <div class="menu-wrap">
             <button class="btn btn-sm" onclick="toggleMoreMenu(event)">更多</button>
             <div class="menu-pop" id="moreMenu">
@@ -272,6 +279,37 @@
       </div>
     </div>
   </section>
+
+  <!-- Docked right-side Inspector + Side-by-Side Reading Canvas (ChatGPT Canvas style) -->
+  <aside class="right-panel" id="rightPanel" aria-label="产物与阅读区">
+    <div class="rp-resize" id="rpResize" title="拖拽调整宽度"></div>
+    <div class="rp-hdr">
+      <div class="rp-tabs">
+        <button type="button" class="rp-tab active" id="rpTabOverview" onclick="switchRightTab('overview')">概览</button>
+        <button type="button" class="rp-tab" id="rpTabReader" onclick="switchRightTab('reader')">阅读</button>
+      </div>
+      <div class="row" style="gap:4px">
+        <button type="button" class="btn btn-sm btn-ghost" id="rpWideBtn" onclick="toggleRightWide()" title="加宽/还原阅读区">加宽</button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="closeRightPanel()" title="收起右侧面板">✕</button>
+      </div>
+    </div>
+    <div class="rp-body" id="rpOverviewBody"></div>
+    <div class="rp-reader" id="rpReaderBody" style="display:none">
+      <div class="rp-reader-hdr">
+        <div class="rp-reader-title" id="rpReaderTitle">未选择文件</div>
+        <div class="row" style="gap:4px;flex:0 0 auto">
+          <button type="button" class="btn btn-sm" id="rpRawBtn" onclick="toggleRightReaderRaw()">源码</button>
+          <button type="button" class="btn btn-sm" onclick="copyRightReader()">复制</button>
+        </div>
+      </div>
+      <div class="rp-reader-path" id="rpReaderPath" style="display:none"></div>
+      <div class="art-meta-bar" id="rpMetaBar" style="display:none;margin:0 12px 8px"></div>
+      <div class="rp-reader-content">
+        <div id="rpRendered" class="md-view"></div>
+        <pre id="rpRaw" class="term wrap" style="display:none"></pre>
+      </div>
+    </div>
+  </aside>
 </main>
 
 <!-- Modals -->

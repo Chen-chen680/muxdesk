@@ -27,7 +27,7 @@ WAITING_PATTERNS = [
     re.compile(r"\bask\s*[·•]\s*question\s+\d+", re.IGNORECASE),
     re.compile(r"[❯>]\s+submit\b", re.IGNORECASE),
     re.compile(r"do you trust the contents of this project|yes,\s*i trust this folder|enter confirm\b", re.IGNORECASE),
-    re.compile(r"(?:是否继续|确认执行|请确认|请输入你的选择|等待审批|等待确认|按回车继续)"),
+    re.compile(r"(?:是否继续|确认执行|请确认是否|请输入你的选择|等待审批|等待确认|按回车继续)"),
 ]
 
 INFO_OVERLAY_PATTERNS = [
@@ -66,7 +66,7 @@ def detect_tool(
         c = (comm or "").lower()
         a = (args or "").lower()
         if (
-            c in ("claude", "claude.exe", "claude-go")
+            c in ("claude", "claude.exe", "claude-go", "ducc")
             or "claude-code/bin/claude" in a
         ):
             return "claude"
@@ -78,7 +78,7 @@ def detect_tool(
             return "agent"
 
     # Fallback to pane current_command / title hints.
-    if cmd_l in ("claude", "claude.exe", "claude-go") or "claude code" in title_l:
+    if cmd_l in ("claude", "claude.exe", "claude-go", "ducc") or "claude code" in title_l:
         return "claude"
     if cmd_l == "codex":
         return "codex"
@@ -136,21 +136,65 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
     if _matches_any(INFO_OVERLAY_PATTERNS, tail_str):
         return None
 
-    # Only inspect the block after the last divider line (if within last 45 lines).
-    window = lines[-45:]
+    # Inspect bottom window; step back across inner dividers ONLY when the bottom block
+    # is actually a real menu continuation (e.g. Claude Code separates "Chat about this" /
+    # "Type something" with a horizontal rule below options 1..N) — never step back from a
+    # running composer footer like agy's "esc to cancel  ? for shortcuts".
+    window = lines[-75:]
+    div_idxs = [i for i, ln in enumerate(window) if len(ln.strip()) >= 20 and all(ch in "─━═-" for ch in ln.strip())]
     block = window
-    for i in range(len(window) - 1, -1, -1):
-        st = window[i].strip()
-        if len(st) >= 20 and all(ch in "─━═-" for ch in st):
-            block = window[i + 1 :]
-            break
+    unnum_line_re = re.compile(r"^\s*[❯>›]?\s*(?:Chat about this|Type something\.?|Other)\s*$", re.IGNORECASE | re.MULTILINE)
+    composer_footer_re = re.compile(r"\?\s+for\s+shortcuts|press\s+esc\s+again\s+to\s+rewind|esc\s+to\s+interrupt|auto\s*[·•]\s*gemini", re.IGNORECASE)
+    menu_nav_re = re.compile(
+        r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)|(?:enter|return)\s+to\s+(?:confirm|submit|select)|space\s+to\s+(?:select|toggle)",
+        re.IGNORECASE,
+    )
+    if div_idxs:
+        chosen = div_idxs[-1]
+        opt1_re = re.compile(r"^\s*[❯>›]?\s*1\.\s+")
+        hdr_re = re.compile(r"ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model|do you trust|do you want to|☐|←.*→", re.IGNORECASE)
+        stop_re = re.compile(r"^\s*(?:●\s|✻\s|✢\s|▸\s*Thought for\s|Thought for\s|›\s)", re.IGNORECASE)
+        block = window[chosen + 1 :]
+        bottom_txt = "\n".join(block)
+        is_menu_tail = bool(unnum_line_re.search(bottom_txt) or menu_nav_re.search(bottom_txt))
+        if composer_footer_re.search(bottom_txt) and not is_menu_tail and not any(opt1_re.match(ln) for ln in block):
+            return None
+        if is_menu_tail and not any(opt1_re.match(ln) for ln in block):
+            for prev_div in reversed(div_idxs[:-1][-4:]):
+                cand = window[prev_div + 1 :]
+                first_non = next((ln.strip() for ln in cand if ln.strip()), "")
+                if stop_re.match(first_non):
+                    break
+                if any(opt1_re.match(ln) or hdr_re.search(ln) for ln in cand):
+                    block = cand
+                    if any(opt1_re.match(ln) for ln in cand):
+                        break
+            if (
+                not any(opt1_re.match(ln) for ln in block)
+                and unnum_line_re.search(bottom_txt)
+                and any(opt1_re.match(ln) for ln in window)
+            ):
+                opt1_i = max(i for i, ln in enumerate(window) if opt1_re.match(ln))
+                start_i = opt1_i
+                for j in range(opt1_i - 1, max(-1, opt1_i - 10), -1):
+                    st_j = window[j].strip()
+                    if stop_re.match(st_j) or j in div_idxs:
+                        start_i = j + 1
+                        break
+                    if st_j:
+                        start_i = j
+                block = window[start_i:]
     if not block:
         return None
 
     block_text = "\n".join(block)
+    has_unnum_opt = bool(unnum_line_re.search(block_text))
+    has_menu_nav = bool(menu_nav_re.search(block_text))
     has_hint = bool(
-        re.search(
-            r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model",
+        has_menu_nav
+        or has_unnum_opt
+        or re.search(
+            r"(?:enter|return) to (?:continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model",
             block_text,
             re.IGNORECASE,
         )
@@ -168,10 +212,12 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
     cursor_idx = -1
 
     opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<num>\d+)\.\s*(?:(?P<chk>\[[\s✔✓xX]\])\s*)?(?P<text>.+)$")
+    unnum_opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Chat about this|Type something\.?|Other))\s*$", re.IGNORECASE)
     submit_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$", re.IGNORECASE)
     trust_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Yes,.*|No,.*))$", re.IGNORECASE)
     hint_re = re.compile(r"↑\s*/\s*↓|←\s*/\s*→|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
     title_re = re.compile(r"^\s*((?:Ask\s*[·•]\s*Question\s+\d+|Select\s+model|Choose\s+(?:the\s+)?(?:default\s+)?model).*?)\s*$", re.IGNORECASE)
+    div_line_re = re.compile(r"^[─━═\-]{12,}$")
 
     cur_opt_parts: List[str] = []
 
@@ -183,7 +229,7 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
 
     for ln in block:
         st = ln.strip()
-        if not st:
+        if not st or div_line_re.match(st):
             continue
         if hint_re.search(st):
             _flush_opt()
@@ -218,7 +264,21 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
             })
             cur_opt_parts = [mo.group("text").strip()]
             continue
-        if options and not has_submit and (ln.startswith("      ") or ln.startswith("\t") or re.match(r"^\s{3,}", ln)):
+        if options:
+            mu = unnum_opt_re.match(ln)
+            if mu:
+                _flush_opt()
+                is_cur = bool(mu.group("cur"))
+                if is_cur:
+                    cursor_idx = len(options)
+                options.append({
+                    "num": int(options[-1]["num"]) + 1,
+                    "label": mu.group("text").strip()[:120],
+                    "checked": False,
+                    "selected": is_cur,
+                })
+                continue
+        if options and not has_submit and (ln.startswith("  ") or ln.startswith("\t")):
             cur_opt_parts.append(st)
             continue
         if not options and not question:
@@ -267,6 +327,9 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
                 "hint": hint,
             }
         return None
+    # Guard against numbered prose lists matching alongside a bare footer like "esc to cancel".
+    if cursor_idx < 0 and not multi and not title and not has_submit and not has_menu_nav and not has_unnum_opt:
+        return None
     if not multi and ("多选" in question or "multiple" in question.lower()):
         multi = True
 
@@ -283,6 +346,22 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
     }
 
 
+def _active_waiting_text(raw_output: str, lines: List[str]) -> str:
+    """Extract only the active bottom prompt region, skipping assistant prose bullets."""
+    # Strip bullet/prose output lines (e.g. "• 补齐上述 请确认是否 ...") so replies never trigger waiting_input.
+    prose_re = re.compile(r"^\s*(?:[•●▸✻✢]|-\s+)")
+    div_re = re.compile(r"^[─━═\-]{20,}$")
+    tail = lines[-28:]
+    div_idxs = [i for i, ln in enumerate(tail) if div_re.match(ln.strip())]
+    cand = tail[div_idxs[-1] + 1 :] if div_idxs else tail[-10:]
+    # If the slice below the last divider is just a composer/status bar, only scan the very bottom lines.
+    cand_txt = "\n".join(cand)
+    if re.search(r"\?\s+for\s+shortcuts|press\s+esc\s+again\s+to\s+rewind|auto\s*[·•]\s*gemini", cand_txt, re.IGNORECASE):
+        cand = lines[-5:]
+    filtered = [ln for ln in cand if not prose_re.match(ln)]
+    return "\n".join(filtered[-14:])
+
+
 def infer_status(
     tool: str,
     title: str,
@@ -294,6 +373,7 @@ def infer_status(
     """Return (new_status, new_hash, error_hint)."""
     lines = [line for line in clean_lines(raw_output) if line.strip()]
     tail_text = "\n".join(lines[-28:])
+    wait_text = _active_waiting_text(raw_output, lines)
     bottom_text = "\n".join(lines[-5:])
     new_hash = output_hash(raw_output)
 
@@ -310,8 +390,8 @@ def infer_status(
     if _matches_any(INFO_OVERLAY_PATTERNS, tail_text):
         return "idle", new_hash, ""
 
-    # 1. Strong signal: waiting for user input / permission approval.
-    if _matches_any(WAITING_PATTERNS, tail_text):
+    # 1. Strong signal: structured interactive prompt OR waiting markers in active prompt region.
+    if parse_interactive_prompt(raw_output) is not None or _matches_any(WAITING_PATTERNS, wait_text):
         return "waiting_input", new_hash, ""
 
     # 2. Strong signal: spinner in title or bottom lines, or explicit active markers.
@@ -350,7 +430,10 @@ def infer_status(
             return "done", new_hash, ""
         return "running", new_hash, ""
 
-    if prev_status in ("done", "waiting_input", "error", "idle"):
+    # Do not stay stuck forever on a stale poll-based waiting_input once prompt evidence is gone.
+    if prev_status == "waiting_input":
+        return "idle", new_hash, ""
+    if prev_status in ("done", "error", "idle"):
         return prev_status, new_hash, str(prev_record.get("last_error", "") if prev_record else "")
 
     return "idle", new_hash, ""

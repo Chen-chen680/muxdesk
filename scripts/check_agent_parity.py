@@ -64,6 +64,18 @@ def main() -> int:
             "  We're changing auto mode billing behavior.",
             "  Enter to continue · Esc to cancel",
         ]),
+        "\n".join([
+            "● Working...",
+            "─" * 50,
+            "  Which approach do you prefer?",
+            "  ❯ 1. Option Alpha",
+            "       Fast and clean",
+            "    2. Option Beta",
+            "       More thorough",
+            "─" * 50,
+            "    Chat about this",
+            "  ↑/↓ to navigate · enter to select · esc to cancel",
+        ]),
     ]
     for idx, sample in enumerate(samples):
         h = detector.parse_interactive_prompt(sample)

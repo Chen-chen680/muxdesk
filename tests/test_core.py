@@ -1989,6 +1989,291 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertEqual(len(p2["options"]), 1)
         self.assertEqual(p2["options"][0]["key"], "enter")
 
+    def test_claude_chat_about_this_divider_and_ducc_and_ku_doc(self):
+        from ai_panel import cli_control, detector, ku_doc, web_static
+        from scripts import ai_panel_agent as agent
+
+        # 1. Divider right above unnumbered "Chat about this" must keep ALL options 1..N + Chat about this.
+        menu = "\n".join([
+            "● Done analyzing",
+            "─" * 50,
+            "  Which approach should we take?",
+            "  ❯ 1. Option Alpha",
+            "       Fast and clean",
+            "    2. Option Beta",
+            "       More thorough",
+            "─" * 50,
+            "    Chat about this",
+            "  ↑/↓ to navigate · enter to select · esc to cancel",
+        ])
+        hp = detector.parse_interactive_prompt(menu)
+        ap = agent.parse_interactive_prompt(menu)
+        self.assertIsNotNone(hp)
+        self.assertEqual(hp, ap)
+        self.assertEqual(len(hp["options"]), 3)
+        self.assertEqual(hp["options"][0]["label"], "Option Alpha Fast and clean")
+        self.assertEqual(hp["options"][1]["label"], "Option Beta More thorough")
+        self.assertEqual(hp["options"][2]["label"], "Chat about this")
+        self.assertEqual(hp["cursor_idx"], 0)
+
+        # Even if the top divider scrolled out of view, fallback must still keep options 1..N.
+        no_top_div = "\n".join([
+            "● Done analyzing",
+            "  Which approach should we take?",
+            "    1. Option One",
+            "    2. Option Two",
+            "─" * 50,
+            "  ❯ Chat about this",
+            "  ↑/↓ to navigate · enter to select · esc to cancel",
+        ])
+        hp2 = detector.parse_interactive_prompt(no_top_div)
+        ap2 = agent.parse_interactive_prompt(no_top_div)
+        self.assertIsNotNone(hp2)
+        self.assertEqual(hp2, ap2)
+        self.assertEqual([o["label"] for o in hp2["options"]], ["Option One", "Option Two", "Chat about this"])
+        self.assertEqual(hp2["cursor_idx"], 2)
+
+        # 2. ducc wrapper detection & non-secret model catalog discovery.
+        self.assertEqual(detector.detect_tool("ducc", "✳ Custom task title", []), "claude")
+        self.assertEqual(detector.detect_tool("bash", "", [(10, "ducc", "/usr/local/bin/ducc")]), "claude")
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin_dir = os.path.join(td, "pkg", "bin")
+            os.makedirs(fake_bin_dir, exist_ok=True)
+            fake_ducc = os.path.join(fake_bin_dir, "ducc")
+            with open(fake_ducc, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(fake_ducc, 0o755)
+            sess_cfg = os.path.join(td, "pkg", ".settings.session.123.json")
+            with open(sess_cfg, "w", encoding="utf-8") as f:
+                json.dump({
+                    "model": "auto-demo",
+                    "modelPicker": {
+                        "options": [
+                            {"model": "model-a", "label": "Model A"},
+                            {"model": "model-b", "label": "Model B"},
+                        ]
+                    },
+                    "apiKeyHelper": "should-never-be-read",
+                }, f)
+            fake_home = os.path.join(td, "home")
+            os.makedirs(fake_home, exist_ok=True)
+            with mock.patch("ai_panel.cli_control.shutil.which", side_effect=lambda c: fake_ducc if c == "ducc" else None), \
+                 mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home, 1) if p.startswith("~") else p):
+                cat = cli_control.get_models_catalog("ducc", cwd=td)
+            self.assertTrue(cat["ok"])
+            ids = [m["id"] for m in cat["models"]]
+            self.assertIn("auto-demo", ids)
+            self.assertIn("model-a", ids)
+            self.assertIn("model-b", ids)
+            self.assertNotIn("should-never-be-read", json.dumps(cat))
+
+        # 3. ku_doc URL parsing, status check, and graceful auth failure handling.
+        p_doc = ku_doc.parse_ku_url("https://docs.example.test/knowledge/team/repo123/doc456")
+        self.assertEqual(p_doc["kind"], "doc")
+        self.assertEqual(p_doc["repo_id"], "repo123")
+        self.assertEqual(p_doc["doc_id"], "doc456")
+        p_dst = ku_doc.parse_ku_url("https://docs.example.test/knowledge/team/repo123?tb=dst1_vw2&type=dst")
+        self.assertEqual(p_dst["kind"], "datasheet")
+        self.assertEqual(p_dst["dist_id"], "dst1")
+        self.assertEqual(p_dst["view_id"], "vw2")
+        p_repo = ku_doc.parse_ku_url("https://docs.example.test/knowledge/team/repo123")
+        self.assertEqual(p_repo["kind"], "repo")
+
+        with mock.patch("ai_panel.ku_doc.find_ku_bin", return_value="/usr/bin/ku-linux-amd64"):
+            st = ku_doc.get_status({})
+            self.assertTrue(st["ok"] and st["available"])
+            self.assertEqual(st["bin_name"], "ku-linux-amd64")
+            fake_proc = mock.Mock(returncode=1, stdout="", stderr="failed to get token: exit status 2 (unauthorized)")
+            with mock.patch("ai_panel.ku_doc.subprocess.run", return_value=fake_proc):
+                res = ku_doc.read_doc(url="https://docs.example.test/knowledge/team/repo123/doc456")
+                self.assertFalse(res["ok"])
+                self.assertTrue(res["auth_required"])
+
+        # 4. Right panel categorization, badges, collapsed code default, and ku-doc UI hooks.
+        html = web_static.load_app_html()
+        self.assertIn("function _classifyFileRef(", html)
+        self.assertIn("function openKuDoc(", html)
+        self.assertIn("rpCollapsedCats", html)
+        self.assertIn("ft-badge", html)
+        self.assertIn("ku-doc 知识库", html)
+        self.assertIn('{"code":true}', html)
+
+    def test_read_file_markdown_remote_and_local_edge_cases(self):
+        from ai_panel import fs_browser, web_static
+        from scripts import ai_panel_agent as agent
+
+        ra = agent.RemoteAgent("http://127.0.0.1:8455", "tok", "node-test")
+        with tempfile.TemporaryDirectory() as td:
+            cwd = os.path.join(td, "ws")
+            d = os.path.join(cwd, "sub", "docs")
+            os.makedirs(d)
+            md_plain = os.path.join(d, "report.md")
+            md_space = os.path.join(d, "my report.md")
+            with open(md_plain, "w", encoding="utf-8") as f:
+                f.write("# Plain Report\n")
+            with open(md_space, "w", encoding="utf-8") as f:
+                f.write("# Space Report\n")
+            ext_dir = os.path.join(td, "outside")
+            os.makedirs(ext_dir)
+            with open(os.path.join(ext_dir, "ext.md"), "w", encoding="utf-8") as f:
+                f.write("# Outside\n")
+            os.symlink(ext_dir, os.path.join(cwd, "ext_link"))
+
+            for p in (
+                "sub/docs/report.md",
+                "file://localhost" + md_plain,
+                "sub/docs/my%20report.md",
+            ):
+                rl = fs_browser.read_workspace_file(p, cwd=cwd)
+                rr = ra.exec_command("read_file", {"cwd": cwd, "path": p})
+                self.assertTrue(rl["ok"], (p, rl))
+                self.assertEqual(rl["file_type"], "markdown")
+                self.assertTrue(rr["ok"], (p, rr))
+                self.assertEqual(rr["file_type"], "markdown")
+
+            # Symlink escaping workspace remains blocked with clear diagnostic message.
+            sl_l = fs_browser.read_workspace_file("ext_link/ext.md", cwd=cwd)
+            sl_r = ra.exec_command("read_file", {"cwd": cwd, "path": "ext_link/ext.md"})
+            self.assertFalse(sl_l["ok"])
+            self.assertIn("符号链接", sl_l["error"])
+            self.assertFalse(sl_r["ok"])
+            self.assertIn("symlink", sl_r["error"])
+
+        html = web_static.load_app_html()
+        self.assertIn("_codeFileRe", html)
+        self.assertIn("_bareRefRe", html)
+
+    def test_agy_composer_footer_and_prose_do_not_trigger_prompt(self):
+        from ai_panel import detector, web_static
+        from scripts import ai_panel_agent as agent
+
+        agy_screen = "\n".join([
+            "▸ Thought for 6s, 466 tokens",
+            "1. 回复中的裸路径不可点击",
+            "2. 已更新并提及 Chat about this 菜单解析修复",
+            "下一步操作",
+            "1. 刷新网页，点击升级",
+            "2. 重新打开会话测试",
+            "─" * 60,
+            "press esc again to rewind",
+            "─" * 60,
+            "esc to cancel          ? for shortcuts          auto · Gemini · xhigh",
+        ])
+        self.assertIsNone(detector.parse_interactive_prompt(agy_screen))
+        self.assertIsNone(agent.parse_interactive_prompt(agy_screen))
+
+        # Dismiss button must exist in UI bundle.
+        html = web_static.load_app_html()
+        self.assertIn("function dismissInteractivePrompt(", html)
+        self.assertIn("dismissedPromptSigs", html)
+
+        # Conversational Chinese "请确认你希望..." must NOT falsely trigger waiting_input.
+        prose_cn = "方案已整理好。\n请确认你希望先落地的范围：\n- 先做 P0\n- P0 + P1\n"
+        self.assertNotEqual(detector.infer_status("agy", "", prose_cn, 100.0, 8.0, None)[0], "waiting_input")
+        # Real Chinese confirmation prompt still triggers waiting_input.
+        real_cn = "即将删除临时文件，请确认是否继续 [y/N]"
+        self.assertEqual(detector.infer_status("claude", "", real_cn, 100.0, 8.0, None)[0], "waiting_input")
+        # Bullet prose mentioning keywords like "请确认是否" above an idle composer must NOT trigger waiting_input.
+        bullet_prose = "\n".join([
+            "• 补齐上述 请确认是否 与 .card-qa-row 修复后测试通过",
+            "─" * 50,
+            "esc to cancel          ? for shortcuts          auto · Gemini · xhigh",
+        ])
+        self.assertNotEqual(
+            detector.infer_status("agy", "", bullet_prose, 100.0, 8.0, {"status": "waiting_input", "last_output_hash": detector.output_hash(bullet_prose), "source": "poll"})[0],
+            "waiting_input",
+        )
+
+    def test_sidebar_collapse_and_multi_session_layout_bundle(self):
+        from ai_panel import web_static
+
+        html = web_static.load_app_html()
+        for token in (
+            'id="sidebarToggleBtn"',
+            'id="multiLayoutBtn"',
+            'id="multiGridWrap"',
+            'id="mlGrid"',
+            'id="layoutModal"',
+            "function toggleLeftSidebar(",
+            "function openLayoutModal(",
+            "function createMultiLayoutFromModal(",
+            "function mlAssignSlot(",
+            "function mlSwapSlots(",
+            "split_2h",
+            "split_2v",
+            "split_3h",
+            "split_3l",
+            "split_4",
+            "body.left-collapsed aside:not(.right-panel)",
+        ):
+            self.assertIn(token, html)
+
+    def test_ducc_cjk_model_validation_and_right_panel_tabs(self):
+        from ai_panel import cli_control, web_static
+        from scripts import ai_panel_agent as agent
+
+        for valid_m in ("auto-内部", "ERNIE-5.5-Flash-Preview-内部", "DeepSeek-V4.1-Flash-1214", "自定义模型组", "Kimi K3.1 Pro"):
+            ok, msg = cli_control.validate_model_id(valid_m)
+            self.assertTrue(ok, (valid_m, msg))
+        for bad_m in ("", "foo;id", "$(whoami)", "a`b`", "a\nb"):
+            ok, _ = cli_control.validate_model_id(bad_m)
+            self.assertFalse(ok, bad_m)
+
+        ra = agent.RemoteAgent("http://127.0.0.1:8455", "tok", "node-test")
+        with mock.patch.object(agent, "run_cmd", return_value=(0, "", "")):
+            r_ok = ra.exec_command("switch_model", {"target": "%0", "model": "ERNIE-5.5-Flash-Preview-内部"})
+            self.assertTrue(r_ok["ok"], r_ok)
+            r_bad = ra.exec_command("switch_model", {"target": "%0", "model": "bad;id"})
+            self.assertFalse(r_bad["ok"], r_bad)
+
+        html = web_static.load_app_html()
+        for tok in (
+            'id="rpFileTabs"',
+            "function renderRightFileTabs(",
+            "function activateRightFileTab(",
+            "function closeRightFileTab(",
+            "function clearRightFileTabs(",
+            "function syncActiveRightTabView(",
+            ".mp-list { display: block;",
+            "mp-node-warn",
+            "expandedUserFolds",
+            "expandedToolFolds",
+            "function onToolFoldToggle(",
+            "data-uf-key",
+            "data-tf-key",
+            ".ml-msg .md-view",
+            "display: block; flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden;",
+            'id="wsTabBar"',
+            "function renderWsTabBar(",
+            "function ensureWsTab(",
+            "function activateWsSessionTab(",
+            "function closeWsSessionTab(",
+            "function quickSplitFromTabs(",
+            "function mlFillFromOpenTabs(",
+            'id="mlPickerPop"',
+            'id="mlImgInput"',
+            "function openMlPicker(",
+            "function mlOnPaste(",
+            "function mlOnFileDrop(",
+            "function _mlUpdateLiveBars(",
+            "function toggleMlCompact(",
+            "function mlToggleZoom(",
+            "function mlStartSplitDrag(",
+            "function toggleMlBroadcast(",
+            "function mlSendBroadcast(",
+            "function mlOpenHandoffMenu(",
+            "function showReloadBanner(",
+            "app_etag",
+            'id="reloadToastBar"',
+            'id="mlBroadcastBar"',
+            'id="mlSplitCol"',
+            'id="termToggleBtn"',
+            "function toggleTerminalView(",
+            "function openQuickNewTerminal(",
+            "card-term-btn",
+        ):
+            self.assertIn(tok, html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -46,7 +47,7 @@ def _list_agy_official_models(ttl_sec: float = 300.0) -> List[Dict[str, str]]:
         _AGY_MODELS_CACHE["models"] = parsed
     return list(_AGY_MODELS_CACHE["models"])
 
-_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9_.\-/: ]{1,80}$")
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9_.\-/: \u4e00-\u9fff\u3000-\u303f\uff00-\uffef]{1,80}$")
 _ALLOWED_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
 QUICK_NATIVE_COMMANDS: Dict[str, List[Dict[str, str]]] = {
@@ -530,16 +531,60 @@ def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0, pane_tail: s
                     )
         if current_model:
             add_model(current_model, current_model, "当前会话模型")
-    elif t == "claude":
+    elif t in ("claude", "ducc"):
+        t = "claude"
         stats = _read_claude_stats(cwd)
         current_model = stats.get("model", "")
-        # Read ONLY non-secret model keys from ~/.claude/settings.json.
-        cs = _safe_load_json(os.path.join(home, ".claude", "settings.json"))
-        if isinstance(cs, dict):
+        # Collect ONLY non-secret model keys from ~/.claude/settings*.json, active --settings argv,
+        # and active CLI wrapper session settings files (never reads apiKeyHelper/tokens/secrets).
+        settings_candidates: List[Tuple[str, str]] = []
+        seen_paths = set()
+
+        def _push_cfg(fp_c: str, tag: str) -> None:
+            if not fp_c or not os.path.isfile(fp_c):
+                return
+            rp_c = os.path.realpath(fp_c)
+            if rp_c in seen_paths:
+                return
+            seen_paths.add(rp_c)
+            settings_candidates.append((rp_c, tag))
+
+        # 1. Active process --settings <path> (highest fidelity for wrapped sessions)
+        if pane_pid and pane_pid > 0:
+            try:
+                from . import tmux_ctl
+                procs_m, children_m = tmux_ctl.list_process_tree()
+                for _dpid, _dcomm, dargs in tmux_ctl.get_descendants(pane_pid, procs_m, children_m):
+                    ms = re.search(r"--settings(?:=|\s+)([^\s'\"]+|'[^']+'|\"[^\"]+\")", dargs or "")
+                    if ms:
+                        sp = ms.group(1).strip("'\"")
+                        _push_cfg(os.path.expanduser(sp), "当前会话配置")
+            except Exception:
+                pass
+        # 2. Wrapper binary sibling .settings.session.*.json (discovers full wrapper model catalog portably)
+        for wrapper_cmd in ("ducc", "claude"):
+            wp = shutil.which(wrapper_cmd)
+            if wp:
+                wroot = os.path.dirname(os.path.dirname(os.path.realpath(wp)))
+                sess_cfgs = sorted(
+                    glob.glob(os.path.join(wroot, ".settings.session.*.json"))
+                    + glob.glob(os.path.join(wroot, "settings*.json")),
+                    key=lambda fp: os.path.getmtime(fp) if os.path.exists(fp) else 0.0,
+                    reverse=True,
+                )[:8]
+                for scfp in sess_cfgs:
+                    _push_cfg(scfp, "包装器会话模型")
+        # 3. Standard ~/.claude/settings.json
+        _push_cfg(os.path.join(home, ".claude", "settings.json"), "默认配置模型")
+
+        for cfg_fp, cfg_tag in settings_candidates:
+            cs = _safe_load_json(cfg_fp)
+            if not isinstance(cs, dict):
+                continue
             if not current_model and cs.get("model"):
                 current_model = str(cs["model"])
             if cs.get("model"):
-                add_model(str(cs["model"]), str(cs["model"]), "默认配置模型")
+                add_model(str(cs["model"]), str(cs["model"]), cfg_tag)
             mp = cs.get("modelPicker")
             if isinstance(mp, dict) and isinstance(mp.get("options"), list):
                 for opt in mp["options"]:

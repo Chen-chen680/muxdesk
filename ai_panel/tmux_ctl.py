@@ -80,7 +80,7 @@ def list_panes() -> List[Dict[str, object]]:
 
 def list_process_tree() -> Tuple[Dict[int, Tuple[str, str]], Dict[int, List[int]]]:
     """Return ({pid: (comm, args)}, {ppid: [child_pids]})."""
-    rc, out, _ = _run(["ps", "-eo", "pid=,ppid=,comm=,args="])
+    rc, out, _ = _run(["ps", "-eo", "pid,ppid,comm,args"])
     procs: Dict[int, Tuple[str, str]] = {}
     children: Dict[int, List[int]] = {}
     if rc != 0 or not out:

@@ -16,6 +16,7 @@ _JS_MODULES = (
     "04_prefs_and_features.js",
     "05_data_viewer.js",
     "06_mobile_ux.js",
+    "07_multi_layout.js",
 )
 
 

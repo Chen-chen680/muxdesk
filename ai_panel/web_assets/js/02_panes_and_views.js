@@ -274,6 +274,7 @@ async function fetchPanes() {
   if (wc + ec > 0) { ib.style.display = 'inline-block'; ib.textContent = wc + ec; } else ib.style.display = 'none';
   if (selectedKey && !currentPane()) selectedKey = null;
   renderList(); updateDetailHeader(); updateMobileBackBadge();
+  if (typeof syncMultiLayoutMeta === 'function') syncMultiLayoutMeta();
 }
 
 const _DRAFT_KEY = 'aip_drafts_v1';
@@ -565,6 +566,7 @@ function _createCardEl(rk) {
     <div class="card-top">
       <span class="sess-name-wrap"><span class="unread-glow" title="有新回复/状态更新" style="display:none"></span><span class="sess-name"></span></span>
       <span class="card-acts">
+        <button type="button" class="card-term-btn" title="直接打开终端视图">&gt;_</button>
         <button type="button" class="card-new-btn" title="同目录开启新对话">+</button>
         <button type="button" class="pin-btn"></button>
         <span class="badge"><span class="dot"></span><span class="badge-txt"></span></span>
@@ -578,10 +580,19 @@ function _createCardEl(rk) {
       <span class="age-txt"></span>
     </div>
     <div class="card-title" style="display:none"></div>
-    <div class="card-qa-row" style="display:none">
+    <div class="card-qa-row">
       <button type="button" class="card-qa-btn ok" data-qa="y">✓ 允许</button>
       <button type="button" class="card-qa-btn deny" data-qa="n">✗ 拒绝</button>
     </div>`;
+  const tb = el.querySelector('.card-term-btn');
+  if (tb) tb.onclick = (ev) => {
+    if (ev) ev.stopPropagation();
+    const inMl = (typeof multiLayoutActive !== 'undefined' && multiLayoutActive);
+    const slotBefore = inMl && typeof mlFocusedSlot !== 'undefined' ? mlFocusedSlot : -1;
+    selectPane(rk);
+    if (!inMl) switchTab('tail');
+    else if (slotBefore >= 0 && typeof mlSetSlotTab === 'function') mlSetSlotTab(slotBefore, 'tail');
+  };
   const nb = el.querySelector('.card-new-btn');
   if (nb) nb.onclick = (ev) => startNewConvSameDir(rk, ev);
   const pb = el.querySelector('.pin-btn');
@@ -663,7 +674,7 @@ function _updateCardEl(el, p, sibCount) {
   el.dataset.node = p.node_id || 'local';
   el.dataset.pane = p.pane_id || '';
   const qaRow = el.querySelector('.card-qa-row');
-  if (qaRow) qaRow.style.display = (st === 'waiting_input') ? 'flex' : 'none';
+  if (qaRow) qaRow.classList.toggle('is-open', st === 'waiting_input');
 }
 
 function renderList() {
@@ -736,6 +747,11 @@ window.addEventListener('resize', () => {
 });
 
 function selectPane(key) {
+  if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof mlAssignFocusedSlot === 'function') {
+    mlAssignFocusedSlot(key);
+    return;
+  }
+  if (typeof ensureWsTab === 'function') ensureWsTab(key);
   const prevKey = selectedKey;
   const changed = selectedKey !== key;
   if (changed && prevKey) {
@@ -760,6 +776,8 @@ function selectPane(key) {
     histIdx = -1; histDraft = ''; histItems = [];
     lastTranscriptPrompts = []; lastTranscriptAssistant = ''; activePromptIdx = -1; pendingJumpIdx = null; lastPromptsSig = '';
     lastTranscriptMsgCount = 0; lastLiveActivity = null; sessionFileRefs = []; activeDiffCount = 0;
+    sessionKuDocs = []; kuPanelResults = []; kuPanelMsg = ''; kuPanelMode = ''; kuPanelBusy = false;
+    expandedUserFolds.clear(); expandedToolFolds.clear();
     const _prevRead = readPosMap[key];
     pendingReadAnchor = (_prevRead && _prevRead.msgCount > 0) ? Number(_prevRead.msgCount) : 0;
     if (unreadPanesMap[key]) { delete unreadPanesMap[key]; sessionGraceActive.add(key); }
@@ -805,6 +823,11 @@ function renderSubwinBar() {
 function updateDetailHeader() {
   const p = currentPane();
   const empty = document.getElementById('noSelect'), wrap = document.getElementById('detailWrap');
+  if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive) {
+    if (empty) empty.style.display = 'none';
+    if (wrap) wrap.style.display = 'none';
+    return;
+  }
   if (!p) {
     empty.style.display = 'flex'; wrap.style.display = 'none';
     const ap = document.getElementById('asidePrompts'); if (ap) ap.style.display = 'none';
@@ -836,6 +859,8 @@ function switchTab(tab, fromSelect) {
   document.getElementById('queueBox').style.display = tab === 'queue' ? 'block' : 'none';
   if (typeof syncMobNavUI === 'function') syncMobNavUI();
   document.getElementById('termControls').style.display = tab === 'tail' ? 'flex' : 'none';
+  const ttBtn = document.getElementById('termToggleBtn');
+  if (ttBtn) ttBtn.classList.toggle('btn-active', tab === 'tail');
   const tsb = document.getElementById('termSearchBar');
   if (tsb && tab !== 'tail') tsb.classList.remove('open');
   else if (tsb && tab === 'tail' && termSearchOpen) tsb.classList.add('open');
@@ -1101,24 +1126,57 @@ async function fetchTranscript(manual) {
   lastTranscriptMsgCount = msgs.length;
   const _lastAsst = msgs.slice().reverse().find(m => m.role === 'assistant' && (m.text || '').trim());
   lastTranscriptAssistant = _lastAsst ? _lastAsst.text.trim() : '';
-  // Collect relative & file:// report/artifact links mentioned in assistant replies for the right inspector rail.
+  // Collect relative, file://, and bare/inline-code report/artifact paths mentioned in assistant replies.
   const _seenRef = new Set();
   const _refs = [];
+  const _pushRef = (label, rawPath) => {
+    let rp = String(rawPath || '').trim().replace(/^file:\/\/(?:localhost)?/i, '');
+    const norm = rp.replace(/#L?\d+(?:-L?\d+)?$/i, '').replace(/[.,;!?)]+$/, '');
+    if (!norm || /^https?:\/\//i.test(norm) || _seenRef.has(norm)) return;
+    _seenRef.add(norm);
+    const cleanLbl = String(label || '').replace(/#L\d+(?:-L?\d+)?$/i, '').trim() || norm.split('/').pop() || norm;
+    _refs.push({ label: cleanLbl, path: norm });
+  };
   const _refRe = /\[([^\]]{1,80})\]\((?!https?:\/\/|mailto:|#|data:|javascript:)([^\s)]+)\)/gi;
+  const _bareRefRe = /(?:^|[\s(:：,;'"`=（【])((?:\.\.?\/|\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-\u4e00-\u9fa5%]+)+\.(?:md|markdown|html|htm|svg|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?)(?![A-Za-z0-9_])/gi;
   msgs.forEach(m => {
     if (m.role !== 'assistant' || !m.text) return;
     let rm;
     _refRe.lastIndex = 0;
-    while ((rm = _refRe.exec(m.text)) !== null) {
-      let rp = rm[2].trim();
-      if (rp.startsWith('file://')) rp = rp.slice(7);
-      const norm = rp.replace(/#L?\d+(?:-L?\d+)?$/i, '');
-      if (!norm || _seenRef.has(norm)) continue;
-      _seenRef.add(norm);
-      _refs.push({ label: rm[1].replace(/#L\d+(?:-L?\d+)?$/i, '').trim() || norm, path: norm });
-    }
+    while ((rm = _refRe.exec(m.text)) !== null) _pushRef(rm[1], rm[2]);
+    // Strip markdown links & URLs before scanning bare doc/data paths.
+    const stripped = m.text
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/https?:\/\/[^\s)>"']+/gi, ' ')
+      .replace(/\[[^\]]+\]\([^)]+\)/g, ' ');
+    let bm;
+    _bareRefRe.lastIndex = 0;
+    while ((bm = _bareRefRe.exec(stripped)) !== null) _pushRef('', bm[1]);
   });
-  sessionFileRefs = _refs.reverse().slice(0, 30);
+  sessionFileRefs = _refs.reverse().slice(0, 40);
+  // Auto-extract wiki / ku-doc links (any https://.../knowledge/... URL or configured host) for the right panel.
+  const _seenKu = new Set();
+  const _kus = [];
+  const _kuMdRe = /\[([^\]]{1,90})\]\((https?:\/\/[^\s)]*\/knowledge\/[^\s)]*)\)/gi;
+  const _kuBareRe = /(?:^|[\s(>])(https?:\/\/[^\s<)]*\/knowledge\/[^\s<)]*)/gi;
+  const _pushKu = (url, label) => {
+    const cleanU = String(url || '').replace(/[.,;!?]+$/, '').trim();
+    if (!cleanU || _seenKu.has(cleanU)) return;
+    _seenKu.add(cleanU);
+    const kind = /[?&]type=dst\b/i.test(cleanU) && /[?&]tb=/i.test(cleanU) ? 'datasheet' : 'doc';
+    const fallbackTitle = cleanU.split('?')[0].split('/').filter(Boolean).pop() || cleanU;
+    _kus.push({ url: cleanU, title: String(label || fallbackTitle).trim().slice(0, 90), kind });
+  };
+  msgs.forEach(m => {
+    if (m.role !== 'assistant' || !m.text) return;
+    let km;
+    _kuMdRe.lastIndex = 0;
+    while ((km = _kuMdRe.exec(m.text)) !== null) _pushKu(km[2], km[1]);
+    _kuBareRe.lastIndex = 0;
+    while ((km = _kuBareRe.exec(m.text)) !== null) _pushKu(km[1], '');
+  });
+  sessionKuDocs = _kus.reverse().slice(0, 20);
+  if (rightPanelOpen && rightPanelTab === 'overview') renderRightOverview();
   renderPromptOutline();
   // Clear optimistic user bubble once the real message appears or after 30s.
   if (optimisticMsg && optimisticMsg.key === key && optimisticMsg.state !== 'error') {
@@ -1165,6 +1223,12 @@ async function fetchTranscript(manual) {
 
   const prevDet = box.querySelector('details.activity-line');
   if (prevDet) actDetailsOpen = !!prevDet.open;
+  box.querySelectorAll('details.tool-fold[data-tf-key]').forEach(el => {
+    const tk = el.getAttribute('data-tf-key') || '';
+    if (!tk) return;
+    if (el.open) expandedToolFolds.add(tk);
+    else expandedToolFolds.delete(tk);
+  });
   const wasNearBottom = isViewerNearBottom(), prevScrollTop = v.scrollTop;
   msgCopyStore = []; codeCopyStore = [];
   const metaParts = [`${data.message_count||msgs.length} 条`];
@@ -1183,19 +1247,25 @@ async function fetchTranscript(manual) {
     let toolHtml = '';
     if (m.tools && m.tools.length) {
       const tcnt = m.tool_count || m.tools.length;
-      toolHtml = `<details class="tool-fold"><summary>已调用 ${tcnt} 个工具</summary><div class="tool-list">${m.tools.map(t => `<div title="${esc(t)}">${esc(t)}</div>`).join('')}</div></details>`;
+      const tfKey = `${m.ts || idx}|${tcnt}|${String(m.tools[0] || '').slice(0, 40)}`;
+      const tfOpen = expandedToolFolds.has(tfKey) ? ' open' : '';
+      toolHtml = `<details class="tool-fold" data-tf-key="${esc(tfKey)}" ontoggle="onToolFoldToggle(this)"${tfOpen}><summary>已调用 ${tcnt} 个工具</summary><div class="tool-list">${m.tools.map(t => `<div title="${esc(t)}">${esc(t)}</div>`).join('')}</div></details>`;
     }
     const longUser = isUser && (m.text||'').length > 280;
     const bodyHtml = m.text ? renderMarkdownRich(m.text, true) : '';
     let foldPreview = '';
+    let ufKey = '';
+    let ufOpen = false;
     if (longUser) {
+      ufKey = `${m.ts || idx}|${(m.text || '').length}|${(m.text || '').slice(0, 40)}`;
+      ufOpen = expandedUserFolds.has(ufKey);
       foldPreview = m.text.slice(0, 220);
       const fenceCnt = (foldPreview.match(/```/g) || []).length;
       if (fenceCnt % 2 === 1) foldPreview += '\n```';
       else foldPreview += '…';
     }
     const wrappedBody = longUser
-      ? `<div id="um_s_${idx}" class="md-view">${renderMarkdownRich(foldPreview, true)}</div><div id="um_f_${idx}" class="md-view" style="display:none">${bodyHtml}</div><button class="user-fold-btn" onclick="toggleUserFold(${idx},this)">展开</button>`
+      ? `<div id="um_s_${idx}" class="md-view"${ufOpen ? ' style="display:none"' : ''}>${renderMarkdownRich(foldPreview, true)}</div><div id="um_f_${idx}" class="md-view"${ufOpen ? '' : ' style="display:none"'}>${bodyHtml}</div><button class="user-fold-btn" data-uf-key="${esc(ufKey)}" onclick="toggleUserFold(${idx},this)">${ufOpen ? '收起' : '展开'}</button>`
       : (bodyHtml ? `<div class="md-view">${bodyHtml}</div>` : '');
     const favActive = isBookmarked(p.remote_key, m.text || '');
     const favBtn = m.text ? `<button class="msg-copy msg-fav${favActive?' active':''}" onclick="toggleMsgBookmark(${mid},'${esc(m.role)}','${esc(m.ts||'')}',this)" title="${favActive?'取消收藏':'收藏此条消息'}">${favActive?'★ 已收藏':'☆ 收藏'}</button>` : '';
@@ -1395,11 +1465,26 @@ function syncActivePromptOnScroll() {
     }
   });
 }
+const expandedUserFolds = new Set();
+const expandedToolFolds = new Set();
+function onToolFoldToggle(el) {
+  if (!el) return;
+  const tk = el.getAttribute('data-tf-key') || '';
+  if (!tk) return;
+  if (el.open) expandedToolFolds.add(tk);
+  else expandedToolFolds.delete(tk);
+}
 function toggleUserFold(idx, btn) {
   const s = document.getElementById('um_s_'+idx), f = document.getElementById('um_f_'+idx);
+  if (!s || !f || !btn) return;
   const open = f.style.display === 'none';
   s.style.display = open ? 'none' : 'block'; f.style.display = open ? 'block' : 'none';
   btn.textContent = open ? '收起' : '展开';
+  const uk = btn.getAttribute('data-uf-key') || '';
+  if (uk) {
+    if (open) expandedUserFolds.add(uk);
+    else expandedUserFolds.delete(uk);
+  }
 }
 
 let lastGitDiffText = '';
@@ -1612,7 +1697,39 @@ function toggleRightReaderRaw() {
 function copyRightReader() {
   if (rpCurrentContent) copyText(rpCurrentContent, '已复制文件内容');
 }
-function _showInRightReader(opts) {
+let rpOpenTabs = [];
+let rpActiveTabKey = '';
+const _RP_MAX_TABS = 12;
+
+function _rpTabBadge(tab) {
+  if (tab.file_type === 'table' && tab.lang === 'ku-dst') return { tag: '表', cls: 'ft-xls' };
+  if (tab.path && /^https?:\/\//i.test(tab.path)) return { tag: 'KU', cls: 'ft-ku' };
+  if (tab.meta && Object.keys(tab.meta).length) return { tag: 'ART', cls: 'ft-md' };
+  if (typeof _classifyFileRef === 'function') {
+    const m = _classifyFileRef(tab.path || tab.title || '');
+    return { tag: m.tag, cls: m.cls };
+  }
+  return { tag: 'DOC', cls: 'ft-md' };
+}
+function renderRightFileTabs() {
+  const bar = document.getElementById('rpFileTabs');
+  if (!bar) return;
+  if (!rpOpenTabs.length) { bar.style.display = 'none'; bar.innerHTML = ''; return; }
+  bar.style.display = 'flex';
+  const tabsHtml = rpOpenTabs.map((t, i) => {
+    const b = _rpTabBadge(t);
+    const act = t.tabKey === rpActiveTabKey ? ' active' : '';
+    return `<div class="rp-ftab${act}" title="${esc(t.path || t.title)}">
+      <button type="button" class="rp-ftab-btn" onclick="activateRightFileTab(${i})"><span class="ft-badge ${b.cls}">${esc(b.tag)}</span><span class="rp-ftab-lbl">${esc(t.title)}</span></button>
+      <button type="button" class="rp-ftab-x" onclick="closeRightFileTab(${i},event)" title="关闭此标签">×</button>
+    </div>`;
+  }).join('');
+  const clr = rpOpenTabs.length >= 2 ? `<button type="button" class="rp-ftab-clr" onclick="clearRightFileTabs()" title="关闭全部文件标签">清空</button>` : '';
+  bar.innerHTML = tabsHtml + clr;
+  const actEl = bar.querySelector('.rp-ftab.active');
+  if (actEl) { try { actEl.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (_) {} }
+}
+function _renderRightReaderBody(opts) {
   rpCurrentTitle = opts.title || '文档预览';
   rpCurrentContent = opts.content || '';
   rpCurrentType = opts.file_type || 'markdown';
@@ -1645,6 +1762,7 @@ function _showInRightReader(opts) {
   if (rawBtn) rawBtn.style.display = 'none';
   if (typeof mountDataViewer === 'function') {
     mountDataViewer(opts);
+    if (opts.savedView && typeof dvSwitchView === 'function') dvSwitchView(opts.savedView);
   } else if (renEl) {
     if (rpCurrentType === 'markdown') {
       renEl.innerHTML = renderMarkdownRich(rpCurrentContent, true);
@@ -1657,8 +1775,75 @@ function _showInRightReader(opts) {
   }
   openRightPanel('reader');
 }
-async function openWorkspaceFile(rawPath) {
-  const p = currentPane();
+function _showInRightReader(opts) {
+  const tabKey = opts.tabKey || `${opts.file_type || 'doc'}|${opts.path || opts.title || ''}`;
+  const entry = {
+    tabKey,
+    title: opts.title || '文档预览',
+    path: opts.path || '',
+    content: opts.content || '',
+    file_type: opts.file_type || 'markdown',
+    lang: opts.lang || 'text',
+    size: opts.size || 0,
+    truncated: !!opts.truncated,
+    meta: opts.meta || {},
+    table: opts.table || null,
+    json_meta: opts.json_meta || null,
+    jsonl_items: opts.jsonl_items || null,
+    lineStart: Number(opts.lineStart) || 0,
+    lineEnd: Number(opts.lineEnd) || 0,
+    savedView: opts.savedView || '',
+  };
+  const exIdx = rpOpenTabs.findIndex(x => x.tabKey === tabKey);
+  if (exIdx >= 0) {
+    rpOpenTabs[exIdx] = Object.assign({}, rpOpenTabs[exIdx], entry);
+  } else {
+    if (rpOpenTabs.length >= _RP_MAX_TABS) rpOpenTabs.shift();
+    rpOpenTabs.push(entry);
+  }
+  rpActiveTabKey = tabKey;
+  renderRightFileTabs();
+  _renderRightReaderBody(entry);
+}
+function activateRightFileTab(idx) {
+  const tab = rpOpenTabs[idx];
+  if (!tab) return;
+  rpActiveTabKey = tab.tabKey;
+  renderRightFileTabs();
+  _renderRightReaderBody(tab);
+}
+function closeRightFileTab(idx, ev) {
+  if (ev) ev.stopPropagation();
+  const rem = rpOpenTabs[idx];
+  if (!rem) return;
+  const wasActive = rem.tabKey === rpActiveTabKey;
+  rpOpenTabs.splice(idx, 1);
+  if (!rpOpenTabs.length) {
+    rpActiveTabKey = '';
+    renderRightFileTabs();
+    switchRightTab('overview');
+    return;
+  }
+  if (wasActive) {
+    const nextIdx = Math.min(idx, rpOpenTabs.length - 1);
+    activateRightFileTab(nextIdx);
+  } else {
+    renderRightFileTabs();
+  }
+}
+function clearRightFileTabs() {
+  rpOpenTabs = [];
+  rpActiveTabKey = '';
+  renderRightFileTabs();
+  switchRightTab('overview');
+}
+function syncActiveRightTabView(viewId) {
+  if (!rpActiveTabKey) return;
+  const t = rpOpenTabs.find(x => x.tabKey === rpActiveTabKey);
+  if (t) t.savedView = viewId || '';
+}
+async function openWorkspaceFile(rawPath, paneOverride) {
+  const p = paneOverride || ((typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof mlGetFocusedPane === 'function') ? mlGetFocusedPane() : null) || currentPane();
   if (!p) { toast('请先选择一个会话', true); return; }
   const clean = String(rawPath || '').trim();
   if (!clean) return;
@@ -1679,8 +1864,11 @@ async function openWorkspaceFile(rawPath) {
   const url = `/api/read_file?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd || '')}&path=${encodeURIComponent(clean)}`;
   const d = await apiGet(url);
   if (!d || !d.ok) {
-    if (renEl) renEl.innerHTML = `<div class="empty" style="padding:24px">${esc((d && d.error) || '读取文件失败')}</div>`;
-    toast((d && d.error) || '读取文件失败', true);
+    const errMsg = (d && d.error) || '读取文件失败';
+    if (renEl) {
+      renEl.innerHTML = `<div class="dv-wrap" style="padding:12px 0"><div class="dv-notice warn">${esc(errMsg)}</div><div style="font-size:11.5px;color:var(--muted);word-break:break-all;padding:0 2px"><div>节点: <code>${esc(p.node_id)}</code></div><div>路径: <code>${esc(clean)}</code></div>${p.cwd ? `<div>工作目录: <code>${esc(p.cwd)}</code></div>` : ''}</div></div>`;
+    }
+    toast(errMsg, true);
     return;
   }
   _showInRightReader({
@@ -1698,11 +1886,151 @@ async function openWorkspaceFile(rawPath) {
     lineEnd,
   });
 }
+let sessionKuDocs = [];
+let kuPanelResults = [];
+let kuPanelMsg = '';
+let kuPanelMode = ''; // '' | 'recent' | 'search' | 'add'
+let kuPanelBusy = false;
+let rpCollapsedCats = (function(){
+  try {
+    const o = JSON.parse(localStorage.getItem('aip_rp_cats_v1') || '{"code":true}');
+    return (o && typeof o === 'object') ? o : { code: true };
+  } catch (_) { return { code: true }; }
+})();
+let kuPinnedMap = (function(){
+  try {
+    const o = JSON.parse(localStorage.getItem('aip_ku_docs_v1') || '{}');
+    return (o && typeof o === 'object') ? o : {};
+  } catch (_) { return {}; }
+})();
+
+function _saveKuPinned() { try { localStorage.setItem('aip_ku_docs_v1', JSON.stringify(kuPinnedMap)); } catch (_) {} }
+function toggleRpCat(cat) {
+  if (rpCollapsedCats[cat]) delete rpCollapsedCats[cat];
+  else rpCollapsedCats[cat] = true;
+  try { localStorage.setItem('aip_rp_cats_v1', JSON.stringify(rpCollapsedCats)); } catch (_) {}
+  renderRightOverview();
+}
+function _classifyFileRef(pathStr) {
+  const fn = String(pathStr || '').split('/').pop() || '';
+  const low = fn.toLowerCase();
+  const dot = low.lastIndexOf('.');
+  const ext = dot >= 0 ? low.slice(dot) : '';
+  if (ext === '.md' || ext === '.markdown') return { cat: 'docs', tag: 'MD', cls: 'ft-md' };
+  if (ext === '.html' || ext === '.htm' || ext === '.xhtml') return { cat: 'docs', tag: 'HTML', cls: 'ft-html' };
+  if (ext === '.pdf') return { cat: 'docs', tag: 'PDF', cls: 'ft-pdf' };
+  if (ext === '.doc' || ext === '.docx' || ext === '.ppt' || ext === '.pptx') return { cat: 'docs', tag: 'DOC', cls: 'ft-md' };
+  if (ext === '.txt' || ext === '.rst') return { cat: 'docs', tag: 'TXT', cls: 'ft-txt' };
+  if (ext === '.xlsx' || ext === '.xlsm' || ext === '.xls') return { cat: 'data', tag: 'XLS', cls: 'ft-xls' };
+  if (ext === '.csv') return { cat: 'data', tag: 'CSV', cls: 'ft-csv' };
+  if (ext === '.tsv' || ext === '.tab') return { cat: 'data', tag: 'TSV', cls: 'ft-tsv' };
+  if (ext === '.json') return { cat: 'data', tag: 'JSON', cls: 'ft-json' };
+  if (ext === '.jsonl' || ext === '.ndjson') return { cat: 'data', tag: 'JSONL', cls: 'ft-json' };
+  if (ext === '.svg') return { cat: 'media', tag: 'SVG', cls: 'ft-svg' };
+  if (ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp' || ext === '.gif') return { cat: 'media', tag: 'IMG', cls: 'ft-img' };
+  const codeTag = {
+    '.py': 'PY', '.js': 'JS', '.mjs': 'JS', '.cjs': 'JS', '.ts': 'TS', '.tsx': 'TS', '.jsx': 'JS',
+    '.cc': 'C++', '.cpp': 'C++', '.cxx': 'C++', '.c': 'C', '.h': 'H', '.hpp': 'H++',
+    '.go': 'GO', '.rs': 'RS', '.java': 'JAVA', '.kt': 'KT', '.rb': 'RB', '.php': 'PHP',
+    '.sh': 'SH', '.bash': 'SH', '.sql': 'SQL', '.yaml': 'YAML', '.yml': 'YAML',
+    '.toml': 'TOML', '.ini': 'INI', '.cfg': 'CFG', '.conf': 'CFG', '.xml': 'XML',
+    '.css': 'CSS', '.scss': 'CSS', '.proto': 'PROTO', '.diff': 'DIFF', '.patch': 'DIFF',
+  }[ext] || (low === 'makefile' || low === 'dockerfile' ? 'BLD' : (ext === '.log' ? 'LOG' : 'FILE'));
+  if (ext === '.log') return { cat: 'docs', tag: 'LOG', cls: 'ft-txt' };
+  return { cat: 'code', tag: codeTag, cls: 'ft-code' };
+}
+
+function toggleKuPanelMode(mode) {
+  kuPanelMode = kuPanelMode === mode ? '' : mode;
+  kuPanelMsg = '';
+  if (kuPanelMode === 'recent') { loadKuRecent(); return; }
+  renderRightOverview();
+}
+async function loadKuRecent() {
+  kuPanelMode = 'recent'; kuPanelBusy = true; kuPanelMsg = ''; kuPanelResults = [];
+  renderRightOverview();
+  const d = await apiGet('/api/ku_doc?action=recent');
+  kuPanelBusy = false;
+  if (!d || !d.ok) { kuPanelMsg = (d && d.error) || '加载最近知识库文档失败'; }
+  else { kuPanelResults = d.items || []; if (!kuPanelResults.length) kuPanelMsg = '暂无最近浏览记录'; }
+  renderRightOverview();
+}
+async function searchKuDocs() {
+  const inp = document.getElementById('kuSearchInput');
+  const q = inp ? inp.value.trim() : '';
+  if (!q) { toast('请输入搜索关键词', true); return; }
+  kuPanelMode = 'search'; kuPanelBusy = true; kuPanelMsg = ''; kuPanelResults = [];
+  renderRightOverview();
+  const d = await apiGet(`/api/ku_doc?action=search&q=${encodeURIComponent(q)}`);
+  kuPanelBusy = false;
+  if (!d || !d.ok) { kuPanelMsg = (d && d.error) || '搜索失败'; }
+  else { kuPanelResults = d.items || []; if (!kuPanelResults.length) kuPanelMsg = '未找到匹配文档'; }
+  renderRightOverview();
+}
+function addPinnedKuDoc() {
+  const p = currentPane();
+  if (!p) return;
+  const uInp = document.getElementById('kuUrlInput');
+  const tInp = document.getElementById('kuTitleInput');
+  const url = uInp ? uInp.value.trim() : '';
+  if (!/^https?:\/\//i.test(url)) { toast('请输入有效的 http(s) 链接', true); return; }
+  const title = (tInp && tInp.value.trim()) || url.split('?')[0].split('/').filter(Boolean).pop() || url;
+  const kind = /[?&]type=dst\b/i.test(url) && /[?&]tb=/i.test(url) ? 'datasheet' : 'doc';
+  const list = Array.isArray(kuPinnedMap[p.remote_key]) ? kuPinnedMap[p.remote_key] : [];
+  if (!list.some(x => x.url === url)) {
+    list.unshift({ url, title: title.slice(0, 90), kind });
+    kuPinnedMap[p.remote_key] = list.slice(0, 20);
+    _saveKuPinned();
+  }
+  kuPanelMode = '';
+  renderRightOverview();
+  toast('已挂载到当前会话');
+}
+function removePinnedKuDoc(url) {
+  const p = currentPane();
+  if (!p || !Array.isArray(kuPinnedMap[p.remote_key])) return;
+  kuPinnedMap[p.remote_key] = kuPinnedMap[p.remote_key].filter(x => x.url !== url);
+  _saveKuPinned();
+  renderRightOverview();
+}
+async function openKuDoc(url, title) {
+  const cleanU = String(url || '').trim();
+  if (!cleanU) return;
+  openRightPanel('reader');
+  const tEl = document.getElementById('rpReaderTitle');
+  const pEl = document.getElementById('rpReaderPath');
+  const mEl = document.getElementById('rpMetaBar');
+  const renEl = document.getElementById('rpRendered');
+  const modeBar = document.getElementById('rpModeBar');
+  if (modeBar) modeBar.style.display = 'none';
+  if (tEl) tEl.textContent = title || '知识库文档';
+  if (pEl) { pEl.style.display = 'block'; pEl.textContent = cleanU; }
+  if (mEl) { mEl.style.display = 'none'; }
+  if (renEl) { renEl.style.display = 'block'; renEl.innerHTML = '<div style="color:var(--muted);padding:16px">正在读取 ku-doc 内容...</div>'; }
+  const d = await apiGet(`/api/ku_doc?action=read&url=${encodeURIComponent(cleanU)}`);
+  if (!d || !d.ok) {
+    const errMsg = (d && d.error) || '读取失败';
+    if (renEl) {
+      renEl.innerHTML = `<div class="dv-wrap" style="padding:10px 0"><div class="dv-notice warn">${esc(errMsg)}</div><div><a class="btn btn-sm btn-primary" href="${esc(cleanU)}" target="_blank" rel="noopener noreferrer">↗ 在浏览器中打开</a></div></div>`;
+    }
+    return;
+  }
+  _showInRightReader({
+    title: d.name || title || '知识库文档',
+    path: cleanU,
+    content: d.content || '',
+    file_type: d.file_type || 'markdown',
+    lang: d.lang || 'markdown',
+    truncated: !!d.truncated,
+    table: d.table || null,
+  });
+}
+
 function renderRightOverview() {
   const box = document.getElementById('rpOverviewBody');
   const p = currentPane();
   if (!box) return;
-  if (!p) { box.innerHTML = '<div class="rp-empty">请选择一个会话以查看产物与子 Agent 状态</div>'; return; }
+  if (!p) { box.innerHTML = '<div class="rp-empty">请选择一个会话以查看产物与知识库</div>'; return; }
   const parts = [];
 
   // 1) Live activity & subagents
@@ -1720,15 +2048,33 @@ function renderRightOverview() {
   actHtml += '</div>';
   parts.push(actHtml);
 
-  // 2) Files / reports referenced in current conversation replies (e.g. ./P0.md, ./inventory.json)
-  let refHtml = `<div class="rp-sec"><div class="rp-sec-title"><span>对话引用文件 (${sessionFileRefs.length})</span><button type="button" class="btn btn-sm btn-ghost" style="height:20px;padding:0 6px;font-size:10.5px" onclick="switchTab('git_diff')">改动</button></div>`;
-  if (sessionFileRefs.length) {
-    refHtml += sessionFileRefs.map(rf => {
-      const safeP = rf.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-      return `<button type="button" class="rp-item" onclick="openWorkspaceFile('${esc(safeP)}')"><div class="rp-item-title">${esc(rf.label)}</div><div class="rp-item-sub">${esc(rf.path)}</div></button>`;
-    }).join('');
+  // 2) Categorized workspace artifacts (docs / data / media expanded; code collapsed by default!)
+  const buckets = { docs: [], data: [], media: [], code: [] };
+  sessionFileRefs.forEach(rf => {
+    const meta = _classifyFileRef(rf.path);
+    buckets[meta.cat].push({ label: rf.label, path: rf.path, tag: meta.tag, cls: meta.cls });
+  });
+  const catDefs = [
+    { key: 'docs', label: '文档与报告', empty: '' },
+    { key: 'data', label: '数据与表格', empty: '' },
+    { key: 'media', label: '图片与图表', empty: '' },
+    { key: 'code', label: '代码文件', empty: '' },
+  ];
+  let refHtml = `<div class="rp-sec"><div class="rp-sec-title"><span>会话文件 (${sessionFileRefs.length})</span><button type="button" class="btn btn-sm btn-ghost" style="height:20px;padding:0 6px;font-size:10.5px" onclick="switchTab('git_diff')">改动</button></div>`;
+  if (!sessionFileRefs.length) {
+    refHtml += '<div class="rp-empty">回复中引用的文档、表格、JSON、HTML、代码会自动分类汇总到这里</div>';
   } else {
-    refHtml += '<div class="rp-empty">回复中出现的 Markdown / JSON / Excel / CSV / TSV / 代码链接会自动出现在这里</div>';
+    catDefs.forEach(cd => {
+      const list = buckets[cd.key];
+      if (!list.length) return;
+      const collapsed = !!rpCollapsedCats[cd.key];
+      refHtml += `<button type="button" class="rp-cat-hdr" onclick="toggleRpCat('${cd.key}')"><span>${cd.label} <span class="lg-cnt">${list.length}</span></span><span class="lg-chev">${collapsed ? '▸' : '▾'}</span></button>`;
+      if (collapsed) return;
+      refHtml += list.map(it => {
+        const safeP = it.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        return `<button type="button" class="rp-item" onclick="openWorkspaceFile('${esc(safeP)}')"><div class="rp-item-row"><span class="ft-badge ${it.cls}">${esc(it.tag)}</span><span class="rp-item-title">${esc(it.label)}</span></div><div class="rp-item-sub">${esc(it.path)}</div></button>`;
+      }).join('');
+    });
   }
   refHtml += '</div>';
   parts.push(refHtml);
@@ -1741,15 +2087,72 @@ function renderRightOverview() {
   if (p.tool === 'agy' || p.tool === 'claude') {
     let aHtml = `<div class="rp-sec"><div class="rp-sec-title"><span>${p.tool === 'claude' ? 'Plans' : '会话产物'}</span><button type="button" class="btn btn-sm btn-ghost" style="height:20px;padding:0 6px;font-size:10.5px" onclick="openArtifactBrowser()">全部</button></div>`;
     if (p.tool === 'agy' && agyArts.length) {
-      aHtml += agyArts.map(a => `<button type="button" class="rp-item" onclick="openArtifact('agy_artifact','${esc(a.name)}','${esc(curConv.id)}')"><div class="rp-item-title">${esc(a.name)}${a.request_feedback?' · 待确认':''}</div>${a.summary?`<div class="rp-item-sub" style="font-family:inherit">${esc(a.summary)}</div>`:''}</button>`).join('');
+      aHtml += agyArts.map(a => {
+        const m = _classifyFileRef(a.name);
+        return `<button type="button" class="rp-item" onclick="openArtifact('agy_artifact','${esc(a.name)}','${esc(curConv.id)}')"><div class="rp-item-row"><span class="ft-badge ${m.cls}">${esc(m.tag)}</span><span class="rp-item-title">${esc(a.name)}${a.request_feedback?' · 待确认':''}</span></div>${a.summary?`<div class="rp-item-sub" style="font-family:inherit">${esc(a.summary)}</div>`:''}</button>`;
+      }).join('');
     } else if (p.tool === 'claude' && plans.length) {
-      aHtml += plans.slice(0, 8).map(pl => `<button type="button" class="rp-item" onclick="openArtifact('claude_plan','${esc(pl.name)}','')"><div class="rp-item-title">${esc(pl.name)}</div><div class="rp-item-sub" style="font-family:inherit">${esc(pl.preview||'')}</div></button>`).join('');
+      aHtml += plans.slice(0, 8).map(pl => `<button type="button" class="rp-item" onclick="openArtifact('claude_plan','${esc(pl.name)}','')"><div class="rp-item-row"><span class="ft-badge ft-md">PLAN</span><span class="rp-item-title">${esc(pl.name)}</span></div>${pl.preview?`<div class="rp-item-sub" style="font-family:inherit">${esc(pl.preview)}</div>`:''}</button>`).join('');
     } else {
       aHtml += '<div class="rp-empty">暂无独立产物（点「全部」浏览历史对话产物）</div>';
     }
     aHtml += '</div>';
     parts.push(aHtml);
   }
+
+  // 4) Mounted ku-doc knowledge base section
+  const pinnedKu = Array.isArray(kuPinnedMap[p.remote_key]) ? kuPinnedMap[p.remote_key] : [];
+  const mergedKu = [];
+  const seenKuU = new Set();
+  pinnedKu.forEach(x => { if (x && x.url && !seenKuU.has(x.url)) { seenKuU.add(x.url); mergedKu.push({ ...x, pinned: true }); } });
+  sessionKuDocs.forEach(x => { if (x && x.url && !seenKuU.has(x.url)) { seenKuU.add(x.url); mergedKu.push({ ...x, pinned: false }); } });
+  const renderKuItem = (it, canDel) => {
+    const rawU = String(it.url || '').trim();
+    const safeHref = /^https?:\/\//i.test(rawU) ? rawU : '';
+    const safeU = rawU.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const safeT = String(it.title || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const badge = it.kind === 'datasheet' ? '<span class="ft-badge ft-xls">表</span>' : '<span class="ft-badge ft-ku">KU</span>';
+    return `<div class="rp-item rp-ku-item">
+      <button type="button" class="rp-ku-main" onclick="openKuDoc('${esc(safeU)}','${esc(safeT)}')">
+        <div class="rp-item-row">${badge}<span class="rp-item-title">${esc(it.title || rawU)}</span></div>
+        <div class="rp-item-sub">${esc(it.updated || rawU)}</div>
+      </button>
+      <div class="rp-ku-acts">
+        ${safeHref ? `<a class="rp-icon-btn" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" title="新标签打开">↗</a>` : ''}
+        ${canDel ? `<button type="button" class="rp-icon-btn" onclick="removePinnedKuDoc('${esc(safeU)}')" title="移除挂载">×</button>` : ''}
+      </div>
+    </div>`;
+  };
+  let kuHtml = `<div class="rp-sec">
+    <div class="rp-sec-title">
+      <span>ku-doc 知识库${mergedKu.length ? ` (${mergedKu.length})` : ''}</span>
+      <span class="row" style="gap:2px">
+        <button type="button" class="btn btn-sm btn-ghost${kuPanelMode==='recent'?' btn-active':''}" style="height:20px;padding:0 5px;font-size:10.5px" onclick="toggleKuPanelMode('recent')">最近</button>
+        <button type="button" class="btn btn-sm btn-ghost${kuPanelMode==='search'?' btn-active':''}" style="height:20px;padding:0 5px;font-size:10.5px" onclick="toggleKuPanelMode('search')">搜索</button>
+        <button type="button" class="btn btn-sm btn-ghost${kuPanelMode==='add'?' btn-active':''}" style="height:20px;padding:0 5px;font-size:10.5px" onclick="toggleKuPanelMode('add')">+ 挂载</button>
+      </span>
+    </div>`;
+  if (kuPanelMode === 'add') {
+    kuHtml += `<div class="ku-form">
+      <input class="input" id="kuUrlInput" placeholder="粘贴 ku-doc 链接 (https://...)">
+      <input class="input" id="kuTitleInput" placeholder="标题（可选）" onkeydown="if(event.key==='Enter')addPinnedKuDoc()">
+      <button type="button" class="btn btn-sm btn-primary" onclick="addPinnedKuDoc()">挂载到会话</button>
+    </div>`;
+  } else if (kuPanelMode === 'search') {
+    kuHtml += `<div class="ku-form row" style="gap:4px">
+      <input class="input" id="kuSearchInput" placeholder="搜索知识库关键词..." onkeydown="if(event.key==='Enter')searchKuDocs()">
+      <button type="button" class="btn btn-sm btn-primary" style="flex:0 0 auto" onclick="searchKuDocs()">搜</button>
+    </div>`;
+  }
+  if (kuPanelMode === 'recent' || kuPanelMode === 'search') {
+    if (kuPanelBusy) kuHtml += '<div class="rp-empty">正在查询 ku-doc...</div>';
+    else if (kuPanelMsg) kuHtml += `<div class="dv-notice warn" style="margin-bottom:6px">${esc(kuPanelMsg)}</div>`;
+    else if (kuPanelResults.length) kuHtml += kuPanelResults.map(it => renderKuItem(it, false)).join('');
+  }
+  if (mergedKu.length) kuHtml += mergedKu.map(it => renderKuItem(it, !!it.pinned)).join('');
+  else if (!kuPanelMode) kuHtml += '<div class="rp-empty">点「+ 挂载」固定常用文档，或直接检索对话中的知识库链接</div>';
+  kuHtml += '</div>';
+  parts.push(kuHtml);
 
   box.innerHTML = parts.join('');
 }
@@ -1972,12 +2375,14 @@ function positionModelPop() {
   const btn = document.getElementById('modelPickBtn');
   if (!pop || !btn || window.innerWidth <= 860) return;
   const r = btn.getBoundingClientRect();
-  const pw = Math.min(396, window.innerWidth - 20);
+  const pw = Math.min(436, window.innerWidth - 20);
   let left = r.left;
   if (left + pw > window.innerWidth - 10) left = Math.max(10, window.innerWidth - pw - 10);
   const bottom = Math.max(10, window.innerHeight - r.top + 8);
+  const availH = Math.max(240, window.innerHeight - bottom - 16);
   pop.style.left = left + 'px';
   pop.style.bottom = bottom + 'px';
+  pop.style.maxHeight = availH + 'px';
   pop.style.top = 'auto';
   pop.style.right = 'auto';
 }
@@ -2122,6 +2527,14 @@ function renderModelPop(data) {
   const groups = buildModelGroups(data, search ? search.value : '');
   modelFlatItems = [];
   let h = '';
+  const curP = currentPane();
+  const nodeObj = curP && curP.node_id !== 'local' ? nodes.find(n => n.node_id === curP.node_id) : null;
+  if (nodeObj && latestAgentVer && nodeObj.version && nodeObj.version !== latestAgentVer) {
+    const upAct = nodeObj.version === '0.1.0'
+      ? `<button type="button" class="btn btn-sm btn-warn" onclick="copyUpgradeCmd()">复制升级命令</button>`
+      : `<button type="button" class="btn btn-sm btn-primary" onclick="closeModelPop();upgradeRemoteNode('${esc(nodeObj.node_id)}')">升级到 v${esc(latestAgentVer)}</button>`;
+    h += `<div class="mp-node-warn"><div>节点 <b>${esc(nodeObj.node_id)}</b> 当前为 v${esc(nodeObj.version)}（最新 v${esc(latestAgentVer)}），升级后才能同步完整 Claude/ducc 模型列表与中文模型切换。</div><div class="row" style="gap:6px">${upAct}<button type="button" class="btn btn-sm" onclick="openNativeSlashInTerm('/model')">打开原生 /model</button></div></div>`;
+  }
   const realCount = (data.models || []).filter(m => m && m.id && !/^<.*>$/.test(String(m.id).trim())).length;
   if (t === 'claude' && realCount <= 5) {
     h += `<div style="padding:8px 10px 6px"><button type="button" class="btn btn-primary" style="width:100%;justify-content:center" onclick="openNativeSlashInTerm('/model')">打开原生 /model 菜单</button><div style="font-size:11px;color:var(--muted);margin-top:4px;text-align:center">当前节点未配置完整列表，点击直接唤起原生选择</div></div>`;

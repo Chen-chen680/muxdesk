@@ -139,8 +139,8 @@ function isBookmarked(rKey, txt) {
   const k = _bmKey(rKey, txt);
   return bookmarks.some(b => b.sig === k);
 }
-function addBookmarkRecord(text, role, ts, isSnippet) {
-  const p = currentPane(); if (!p) return false;
+function addBookmarkRecord(text, role, ts, isSnippet, paneOverride) {
+  const p = paneOverride || currentPane(); if (!p) return false;
   const raw = String(text || '').trim();
   if (!raw) return false;
   const sig = _bmKey(p.remote_key, raw);
@@ -363,6 +363,8 @@ function buildCmdItems(qRaw) {
 
   const actions = [
     { group: '快捷操作', label: '新建会话', sub: 'New Session', kw: 'new create session', run: () => openNewModal() },
+    { group: '快捷操作', label: '新建多窗布局 (2/3/4 窗)', sub: 'Split Layout', kw: 'layout split grid multi tile 分屏 布局 并列 四格', run: () => openLayoutModal() },
+    { group: '快捷操作', label: '折叠/展开左侧边栏', sub: 'Ctrl/Cmd+\\', kw: 'sidebar collapse toggle 侧边栏 折叠 展开', run: () => toggleLeftSidebar() },
     { group: '快捷操作', label: '浏览产物 (/artifact)', sub: 'Artifacts / Plans', kw: 'artifact artifacts plan walkthrough agy claude', run: () => openArtifactBrowser(), needPane: true },
     { group: '快捷操作', label: '交接摘要（跨会话/跨节点）', sub: 'Handoff', kw: 'handoff summary export send', run: () => openHandoffModal(), needPane: true },
     { group: '快捷操作', label: '打开用量与额度', sub: 'Usage', kw: 'usage quota status weekly', run: () => openStatusModal(), needPane: true },
@@ -592,6 +594,24 @@ function onPageResume() {
   else if (selectedKey && activeTab === 'tail') fetchTail(true);
   else if (activeTab === 'events') fetchEvents();
 }
+let _loadedAppEtag = '';
+let _reloadBannerDismissed = '';
+function showReloadBanner(nextTag) {
+  if (!nextTag || _reloadBannerDismissed === nextTag) return;
+  const el = document.getElementById('reloadToastBar');
+  if (!el) return;
+  el.setAttribute('data-etag', nextTag);
+  el.classList.add('show');
+}
+function dismissReloadBanner() {
+  const el = document.getElementById('reloadToastBar');
+  if (!el) return;
+  _reloadBannerDismissed = el.getAttribute('data-etag') || '';
+  el.classList.remove('show');
+}
+function reloadForNewVersion() {
+  try { window.location.reload(); } catch (_) {}
+}
 function connectEventStream() {
   if (typeof EventSource === 'undefined') { setSseState('warn'); return; }
   try {
@@ -607,6 +627,10 @@ function connectEventStream() {
       let sigChanged = true;
       try {
         const d = JSON.parse((ev && ev.data) || '{}');
+        if (d.app_etag) {
+          if (!_loadedAppEtag) _loadedAppEtag = d.app_etag;
+          else if (d.app_etag !== _loadedAppEtag) showReloadBanner(d.app_etag);
+        }
         if (d.counts) {
           const c = d.counts, wc = c.waiting_input || 0, ec = c.error || 0;
           const cw = document.getElementById('cWait'); if (cw) cw.textContent = wc;
@@ -652,7 +676,9 @@ function scheduleNextPoll() {
   pollTimer = setTimeout(async () => {
     if (!document.hidden) {
       const fast = currentPollInterval() < 1200;
-      if (selectedKey && activeTab === 'transcript') fetchTranscript(false);
+      if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof refreshMultiLayoutSlots === 'function') {
+        refreshMultiLayoutSlots(false);
+      } else if (selectedKey && activeTab === 'transcript') fetchTranscript(false);
       else if (selectedKey && activeTab === 'tail') fetchTail(true);
       else if (activeTab === 'events') fetchEvents();
       if (!fast || (Math.floor(Date.now() / 800) % 2 === 0)) {

@@ -185,8 +185,9 @@ def read_workspace_file(path: str, cwd: str = "", max_bytes: int = _MAX_READ_BYT
     if not raw or "\x00" in raw:
         return {"ok": False, "error": "无效的文件路径"}
     # Strip optional line/fragment suffixes (e.g. ./P0.md#L10-L20 or file:///...)
-    if raw.startswith("file://"):
-        raw = unquote(raw[7:])
+    is_file_uri = bool(re.match(r"^file://", raw, re.IGNORECASE))
+    if is_file_uri:
+        raw = unquote(re.sub(r"^file://(?:localhost)?", "", raw, flags=re.IGNORECASE))
     raw = re.sub(r"#L?\d+(?:-L?\d+)?$", "", raw, flags=re.IGNORECASE)
     raw = raw.split("#", 1)[0].split("?", 1)[0].strip()
     if not raw or "\x00" in raw:
@@ -194,15 +195,29 @@ def read_workspace_file(path: str, cwd: str = "", max_bytes: int = _MAX_READ_BYT
 
     home = os.path.expanduser("~")
     cwd_exp = os.path.expanduser((cwd or "").strip())
+    cwd_abs = os.path.abspath(cwd_exp) if cwd_exp else ""
     cwd_real = os.path.realpath(cwd_exp) if (cwd_exp and os.path.isdir(cwd_exp)) else ""
 
-    if os.path.isabs(os.path.expanduser(raw)):
-        cand = os.path.expanduser(raw)
-    elif cwd_real:
-        cand = os.path.join(cwd_real, raw)
-    else:
-        return {"ok": False, "error": "缺少会话工作目录，无法解析相对路径"}
+    def _resolve_cand(p_str: str) -> str:
+        exp = os.path.expanduser(p_str)
+        if os.path.isabs(exp):
+            return exp
+        return os.path.join(cwd_real, exp) if cwd_real else ""
 
+    if not os.path.isabs(os.path.expanduser(raw)) and not cwd_real:
+        return {"ok": False, "error": "缺少会话工作目录，无法解析相对路径"}
+    cand = _resolve_cand(raw)
+    # Handle URL-encoded relative/absolute markdown paths (e.g. %20 or CJK) if literal path is missing.
+    if not is_file_uri and "%" in raw and not os.path.isfile(cand):
+        decoded = unquote(raw)
+        if "\x00" in decoded:
+            return {"ok": False, "error": "无效的文件路径"}
+        dec_cand = _resolve_cand(decoded)
+        if dec_cand and os.path.exists(dec_cand):
+            raw = decoded
+            cand = dec_cand
+
+    logical_cand = os.path.abspath(os.path.normpath(cand))
     target = os.path.realpath(cand)
     roots: List[str] = []
     if cwd_real:
@@ -224,6 +239,10 @@ def read_workspace_file(path: str, cwd: str = "", max_bytes: int = _MAX_READ_BYT
             roots.append(er)
 
     if not any(target.startswith(r + os.sep) for r in roots):
+        if cwd_abs and logical_cand.startswith(cwd_abs + os.sep) and os.path.islink(cand):
+            return {"ok": False, "error": "符号链接目标位于工作区之外: {} -> {}".format(raw, target)}
+        if cwd_abs and logical_cand.startswith(cwd_abs + os.sep) and target != logical_cand:
+            return {"ok": False, "error": "路径经符号链接指向工作区之外: {} -> {}".format(raw, target)}
         return {"ok": False, "error": "拒绝访问工作区与产物目录之外的文件"}
 
     parts = set(target.split(os.sep))

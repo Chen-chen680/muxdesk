@@ -379,7 +379,12 @@ async function submitDirMkdir() {
 }
 
 function closeModals(){ document.querySelectorAll('.modal-bg').forEach(m=>m.classList.remove('open')); }
-function openNewModal(){ fetchNodes().then(()=>{document.getElementById('newModal').classList.add('open');document.getElementById('newName').focus();}); }
+function toggleTerminalView() {
+  if (!currentPane()) { toast('请先选择一个会话', true); return; }
+  switchTab(activeTab === 'tail' ? 'transcript' : 'tail');
+}
+function openQuickNewTerminal() { openNewModal('bash'); }
+function openNewModal(defaultTool){ fetchNodes().then(()=>{ const nt=document.getElementById('newTool'); if(nt && defaultTool) nt.value=defaultTool; document.getElementById('newModal').classList.add('open');document.getElementById('newName').focus();}); }
 function openSubwinModal(mode){
   const p=currentPane(); if(!p)return;
   subwinMode=mode;
@@ -430,22 +435,66 @@ function parseInteractivePromptClient(rawText) {
   if (!nonEmpty.length) return null;
   const tailStr = nonEmpty.slice(-36).join('\n');
   if (/>\s*_?\s*Session status\b|←\/→\s*tabs\b.*esc\s+close|Context window:\s*\[|Weekly limit:\s*\[/i.test(tailStr)) return null;
-  const win = lines.slice(-45);
-  let block = win;
-  for (let i = win.length - 1; i >= 0; i--) {
+  const win = lines.slice(-75);
+  const divIdxs = [];
+  for (let i = 0; i < win.length; i++) {
     const st = win[i].trim();
-    if (st.length >= 20 && /^[─━═\-]+$/.test(st)) { block = win.slice(i + 1); break; }
+    if (st.length >= 20 && /^[─━═\-]+$/.test(st)) divIdxs.push(i);
+  }
+  const unnumLineRe = /^\s*[❯>›]?\s*(?:Chat about this|Type something\.?|Other)\s*$/im;
+  const composerFooterRe = /\?\s+for\s+shortcuts|press\s+esc\s+again\s+to\s+rewind|esc\s+to\s+interrupt|auto\s*[·•]\s*gemini/i;
+  const menuNavRe = /↑\s*\/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*\/\s*→\s+to\s+(?:adjust|change|select|cycle)|(?:enter|return)\s+to\s+(?:confirm|submit|select)|space\s+to\s+(?:select|toggle)/i;
+  let block = win;
+  if (divIdxs.length) {
+    const opt1Re = /^\s*[❯>›]?\s*1\.\s+/;
+    const hdrRe = /ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model|do you trust|do you want to|☐|←.*→/i;
+    const stopRe = /^\s*(?:●\s|✻\s|✢\s|▸\s*Thought for\s|Thought for\s|›\s)/i;
+    block = win.slice(divIdxs[divIdxs.length - 1] + 1);
+    const bottomTxt = block.join('\n');
+    const isMenuTail = unnumLineRe.test(bottomTxt) || menuNavRe.test(bottomTxt);
+    if (composerFooterRe.test(bottomTxt) && !isMenuTail && !block.some(ln => opt1Re.test(ln))) return null;
+    if (isMenuTail && !block.some(ln => opt1Re.test(ln))) {
+      const prevs = divIdxs.slice(0, -1).slice(-4).reverse();
+      for (const pd of prevs) {
+        const cand = win.slice(pd + 1);
+        const firstNon = (cand.find(l => l.trim()) || '').trim();
+        if (stopRe.test(firstNon)) break;
+        if (cand.some(ln => opt1Re.test(ln) || hdrRe.test(ln))) {
+          block = cand;
+          if (cand.some(ln => opt1Re.test(ln))) break;
+        }
+      }
+      if (
+        !block.some(ln => opt1Re.test(ln))
+        && unnumLineRe.test(bottomTxt)
+        && win.some(ln => opt1Re.test(ln))
+      ) {
+        let opt1I = -1;
+        for (let i = win.length - 1; i >= 0; i--) { if (opt1Re.test(win[i])) { opt1I = i; break; } }
+        let startI = opt1I;
+        for (let j = opt1I - 1; j >= Math.max(0, opt1I - 10); j--) {
+          const stJ = win[j].trim();
+          if (stopRe.test(stJ) || divIdxs.includes(j)) { startI = j + 1; break; }
+          if (stJ) startI = j;
+        }
+        block = win.slice(startI);
+      }
+    }
   }
   const blockText = block.join('\n');
-  const hasHint = /↑\s*\/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*\/\s*→\s+to\s+(?:adjust|change|select|cycle)|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model/i.test(blockText);
+  const hasUnnumOpt = unnumLineRe.test(blockText);
+  const hasMenuNav = menuNavRe.test(blockText);
+  const hasHint = hasMenuNav || hasUnnumOpt || /(?:enter|return) to (?:continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model/i.test(blockText);
   if (!hasHint && !/do you trust the contents of this project|do you want to (?:proceed|continue|run|allow)/i.test(blockText)) return null;
   let title = '', question = '', hint = '', hasSubmit = false, hasLr = /←\s*\/\s*→|left\/right/i.test(blockText), multi = false, cursorIdx = -1;
   const options = [];
   const optRe = /^\s*([❯>›])?\s*(\d+)\.\s*(\[[\s✔✓xX]\])?\s*(.+)$/;
+  const unnumOptRe = /^\s*([❯>›])?\s*((?:Chat about this|Type something\.?|Other))\s*$/i;
   const submitRe = /^\s*([❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$/i;
   const trustRe = /^\s*([❯>›])?\s*((?:Yes,.*|No,.*))$/i;
   const hintRe = /↑\s*\/\s*↓|←\s*\/\s*→|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm/i;
   const titleRe = /^\s*((?:Ask\s*[·•]\s*Question\s+\d+|Select\s+model|Choose\s+(?:the\s+)?(?:default\s+)?model).*?)\s*$/i;
+  const divLineRe = /^[─━═\-]{12,}$/;
   let curParts = [];
   const flush = () => {
     if (options.length && curParts.length) options[options.length - 1].label = dedupeRepeatedTextClient(curParts).slice(0, 240);
@@ -453,7 +502,7 @@ function parseInteractivePromptClient(rawText) {
   };
   for (const ln of block) {
     const st = ln.trim();
-    if (!st) continue;
+    if (!st || divLineRe.test(st)) continue;
     if (hintRe.test(st)) { flush(); hint = st.slice(0, 160); continue; }
     const mt = st.match(titleRe);
     if (mt && !options.length) { title = mt[1].trim(); continue; }
@@ -471,7 +520,17 @@ function parseInteractivePromptClient(rawText) {
       curParts = [mo[4].trim()];
       continue;
     }
-    if (options.length && !hasSubmit && /^\s{3,}|\t/.test(ln)) { curParts.push(st); continue; }
+    if (options.length) {
+      const mu = ln.match(unnumOptRe);
+      if (mu) {
+        flush();
+        const isCur = !!mu[1];
+        if (isCur) cursorIdx = options.length;
+        options.push({ num: options[options.length - 1].num + 1, label: mu[2].trim().slice(0, 120), checked: false, selected: isCur });
+        continue;
+      }
+    }
+    if (options.length && !hasSubmit && (/^  |\t/.test(ln))) { curParts.push(st); continue; }
     if (!options.length && !question) question = st.slice(0, 200);
     else if (!options.length && question && st !== title) question = (question + ' ' + st).slice(0, 240);
   }
@@ -497,8 +556,16 @@ function parseInteractivePromptClient(rawText) {
     }
     return null;
   }
+  if (cursorIdx < 0 && !multi && !title && !hasSubmit && !hasMenuNav && !hasUnnumOpt) return null;
   if (!multi && /多选|multiple/i.test(question)) multi = true;
   return { kind: /model/i.test(title) ? 'model_picker' : ((title || hasSubmit || multi) ? 'ask_question' : 'choice'), title: title || '等待选择', question, multi, has_submit: hasSubmit, has_lr: hasLr, cursor_idx: cursorIdx, options, hint };
+}
+const dismissedPromptSigs = {};
+function dismissInteractivePrompt(ownerKey) {
+  const k = ownerKey || currentInteractiveKey || selectedKey || '';
+  if (k && lastInteractiveSig) dismissedPromptSigs[k] = lastInteractiveSig;
+  const card = document.getElementById('interactivePromptCard');
+  if (card) card.classList.remove('open');
 }
 async function probeInteractivePromptFromTail(p) {
   if (!p) return;
@@ -521,6 +588,7 @@ function renderInteractivePrompt(ip, ownerKey) {
   if (!ip || !ip.options || !ip.options.length || !boundKey) {
     currentInteractivePrompt = null;
     currentInteractiveKey = '';
+    if (boundKey) delete dismissedPromptSigs[boundKey];
     if (lastInteractiveSig !== '') { card.classList.remove('open'); card.innerHTML = ''; card.removeAttribute('data-owner-key'); lastInteractiveSig = ''; }
     return;
   }
@@ -529,6 +597,7 @@ function renderInteractivePrompt(ip, ownerKey) {
   card.setAttribute('data-owner-key', boundKey);
   const canShow = activeTab === 'transcript' || activeTab === 'tail';
   const sig = JSON.stringify([boundKey, ip.title, ip.question, ip.cursor_idx, ip.has_submit, ip.options.map(o => [o.num, o.checked, o.selected, o.label.slice(0, 60)])]);
+  if (dismissedPromptSigs[boundKey] === sig) { lastInteractiveSig = sig; card.classList.remove('open'); return; }
   if (sig === lastInteractiveSig) { card.classList.toggle('open', canShow); return; }
   lastInteractiveSig = sig;
   const escKey = esc(boundKey);
@@ -543,8 +612,8 @@ function renderInteractivePrompt(ip, ownerKey) {
     ? `<button type="button" class="btn btn-sm btn-primary" onclick="submitInteractivePrompt('${escKey}')">${ip.cursor_idx === ip.options.length ? '❯ ' : ''}提交 Submit</button>`
     : '';
   const navKeyBtns = isAck
-    ? `<button type="button" class="kbtn" onclick="sendInteractiveKey('enter','${escKey}')" title="回车继续">Enter</button><button type="button" class="kbtn" onclick="sendInteractiveKey('esc','${escKey}')" title="取消">Esc</button>`
-    : `<button type="button" class="kbtn" onclick="sendInteractiveKey('up','${escKey}')" title="上移">↑</button><button type="button" class="kbtn" onclick="sendInteractiveKey('down','${escKey}')" title="下移">↓</button>${ip.has_lr ? `<button type="button" class="kbtn" onclick="sendInteractiveKey('left','${escKey}')" title="左/降低强度">←</button><button type="button" class="kbtn" onclick="sendInteractiveKey('right','${escKey}')" title="右/提高强度">→</button>` : ''}<button type="button" class="kbtn" onclick="sendInteractiveKey('space','${escKey}')" title="空格切换">Space</button><button type="button" class="kbtn" onclick="sendInteractiveKey('enter','${escKey}')" title="回车确认">Enter</button><button type="button" class="kbtn" onclick="sendInteractiveKey('esc','${escKey}')" title="取消">Esc</button>`;
+    ? `<button type="button" class="kbtn" onclick="sendInteractiveKey('enter','${escKey}')" title="回车继续">Enter</button><button type="button" class="kbtn" onclick="sendInteractiveKey('esc','${escKey}')" title="取消">Esc</button><button type="button" class="kbtn" onclick="dismissInteractivePrompt('${escKey}')" title="仅在面板隐藏此卡片（不向终端按键）">×</button>`
+    : `<button type="button" class="kbtn" onclick="sendInteractiveKey('up','${escKey}')" title="上移">↑</button><button type="button" class="kbtn" onclick="sendInteractiveKey('down','${escKey}')" title="下移">↓</button>${ip.has_lr ? `<button type="button" class="kbtn" onclick="sendInteractiveKey('left','${escKey}')" title="左/降低强度">←</button><button type="button" class="kbtn" onclick="sendInteractiveKey('right','${escKey}')" title="右/提高强度">→</button>` : ''}<button type="button" class="kbtn" onclick="sendInteractiveKey('space','${escKey}')" title="空格切换">Space</button><button type="button" class="kbtn" onclick="sendInteractiveKey('enter','${escKey}')" title="回车确认">Enter</button><button type="button" class="kbtn" onclick="sendInteractiveKey('esc','${escKey}')" title="取消">Esc</button><button type="button" class="kbtn" onclick="dismissInteractivePrompt('${escKey}')" title="仅在面板隐藏此卡片（不向终端按键）">×</button>`;
   card.innerHTML = `<div class="ip-inner">
     <div class="ip-head">
       <span class="ip-title"><span class="dot waiting_input"></span>${esc(ip.title || '等待选择')}${ip.multi?' · 可多选':''}</span>
@@ -1205,9 +1274,23 @@ document.addEventListener('keydown', (e) => {
   if (mod && !e.altKey && !e.shiftKey && !e.isComposing) {
     const k = String(e.key || '').toLowerCase();
     if (k === 'k') { e.preventDefault(); openCmdPalette(); return; }
+    if (e.key === '\\' && typeof toggleLeftSidebar === 'function') { e.preventDefault(); toggleLeftSidebar(); return; }
     if (k === 'f' && activeTab === 'tail' && selectedKey) { e.preventDefault(); openTermSearch(); return; }
   }
+  if (mod && e.shiftKey && !e.altKey && !e.isComposing && String(e.key || '').toLowerCase() === 'z') {
+    if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof mlToggleZoom === 'function') {
+      e.preventDefault(); mlToggleZoom(mlFocusedSlot); return;
+    }
+  }
+  if (e.altKey && e.shiftKey && !mod && !e.isComposing) {
+    if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof mlNavSlotKey === 'function') {
+      if (mlNavSlotKey(e.key)) { e.preventDefault(); return; }
+    }
+  }
   if (e.altKey && !mod && !e.shiftKey && !e.isComposing) {
+    if (e.key === '[' || e.key === ']') {
+      if (typeof wsStepTab === 'function') { e.preventDefault(); wsStepTab(e.key === ']' ? 1 : -1); return; }
+    }
     if (e.key === 'ArrowDown') { e.preventDefault(); stepSession(1); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); stepSession(-1); return; }
     if (String(e.key || '').toLowerCase() === 'i') { e.preventDefault(); openInboxModal(); return; }
@@ -1229,6 +1312,8 @@ document.addEventListener('keydown', (e) => {
     if (document.getElementById('fontMenu') && document.getElementById('fontMenu').classList.contains('open')) { closeFontMenu(); return; }
     if (document.getElementById('themeMenu') && document.getElementById('themeMenu').classList.contains('open')) { closeThemeMenu(); return; }
     if (document.getElementById('modelPop').classList.contains('open')) { closeModelPop(); return; }
+    if (document.getElementById('mlPickerPop') && document.getElementById('mlPickerPop').classList.contains('open')) { closeMlPicker(); return; }
+    if (document.getElementById('mlHandoffPop') && document.getElementById('mlHandoffPop').classList.contains('open')) { closeMlHandoffPop(); return; }
     if (document.getElementById('dirModal').classList.contains('open')) { closeDirPicker(); return; }
     if (termSearchOpen && activeTab === 'tail') { closeTermSearch(); return; }
     closeModals(); closeMoreMenu(); closeAc();

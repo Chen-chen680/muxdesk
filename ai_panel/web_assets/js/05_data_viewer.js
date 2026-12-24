@@ -141,6 +141,7 @@ function _dvRenderModeBar() {
 function dvSwitchView(viewId) {
   dvState.view = viewId;
   dvState.selectedCell = null;
+  if (typeof syncActiveRightTabView === 'function') syncActiveRightTabView(viewId);
   _dvRenderModeBar();
   dvRenderActive();
 }

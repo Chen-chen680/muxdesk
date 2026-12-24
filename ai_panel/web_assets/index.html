@@ -16,6 +16,9 @@
 <body>
 <header>
   <div class="h-left">
+    <button type="button" class="btn btn-ghost sidebar-toggle-btn" id="sidebarToggleBtn" onclick="toggleLeftSidebar()" title="折叠/展开左侧边栏 (Ctrl/Cmd+\)">
+      <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+    </button>
     <div class="logo">MX</div>
     <span class="brand-title">MuxDesk</span>
     <span class="sse-dot" id="sseDot" title="正在建立实时推送..."></span>
@@ -74,6 +77,10 @@
       <div class="theme-pop" id="themeMenu" role="menu"></div>
     </div>
     <span class="h-sep hide-sm"></span>
+    <button type="button" class="btn hide-sm" id="multiLayoutBtn" onclick="openMultiLayoutEntry()" title="多会话分屏布局（左右 / 上下 / 三列 / 四宫格）">
+      <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>
+      <span class="lbl-md">分屏</span>
+    </button>
     <button class="btn btn-primary" onclick="openNewModal()">
       <svg class="ico" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
       新建
@@ -128,12 +135,54 @@
   </aside>
 
   <section class="detail">
+    <div class="ws-tabbar" id="wsTabBar" style="display:none" role="tablist" aria-label="已打开会话与分屏布局">
+      <div class="ws-tabbar-scroll" id="wsTabScroll"></div>
+      <div class="ws-tabbar-acts">
+        <button type="button" class="wt-qbtn" onclick="quickSplitFromTabs('split_2h')" title="用已打开标签一键左右分屏">左右</button>
+        <button type="button" class="wt-qbtn" onclick="quickSplitFromTabs('split_3h')" title="用已打开标签一键三列分屏">三列</button>
+        <button type="button" class="wt-qbtn" onclick="quickSplitFromTabs('split_4')" title="用已打开标签一键四窗宫格">四格</button>
+        <button type="button" class="wt-qbtn" onclick="openQuickNewTerminal()" title="新建普通 Shell 终端窗口">+ 终端</button>
+        <button type="button" class="wt-qbtn wt-add" onclick="openLayoutModal()" title="新建自定义命名布局">+ 布局</button>
+      </div>
+    </div>
     <div id="noSelect" class="empty" style="flex-direction:column;gap:12px">
       <div style="font-size:14px;color:var(--text-soft)">选择一个会话开始查看</div>
       <div style="font-size:12.5px;color:var(--muted)">或直接新建会话启动 Claude Code、Codex、agy</div>
       <button class="btn btn-primary" onclick="openNewModal()">新建会话</button>
     </div>
-    <div id="detailWrap" style="display:none;flex-direction:column;height:100%;min-height:0;overflow:hidden">
+    <div id="multiGridWrap" class="ml-wrap" style="display:none">
+      <div class="ml-toolbar" id="mlToolbar">
+        <div class="ml-tb-left">
+          <span class="ml-cur-name" id="mlCurName">分屏布局</span>
+          <div class="ml-preset-bar" id="mlPresetBar"></div>
+        </div>
+        <div class="ml-tb-right">
+          <button type="button" class="btn btn-sm" id="mlBroadcastBtn" onclick="toggleMlBroadcast()" title="开启群发模式：一条指令或截图同时发给多个选定窗格">群发</button>
+          <button type="button" class="btn btn-sm" id="mlCompactBtn" onclick="toggleMlCompact()" title="紧凑沉浸模式：压缩顶栏释放更多对话高度">紧凑</button>
+          <button type="button" class="btn btn-sm" onclick="mlFillFromOpenTabs()" title="自动把上方已打开的会话标签依次填入当前分屏">填入已开标签</button>
+          <button type="button" class="btn btn-sm" onclick="refreshMultiLayoutSlots(true)" title="刷新全部窗格">刷新全部</button>
+          <button type="button" class="btn btn-sm" onclick="exitMultiLayout()" title="返回单窗模式">单窗</button>
+        </div>
+      </div>
+      <div class="ml-broadcast-bar" id="mlBroadcastBar" style="display:none">
+        <div class="ml-bc-targets" id="mlBcTargets"></div>
+        <div class="ml-img-strip" id="mlBcImgStrip"></div>
+        <div class="ml-comp-row">
+          <button type="button" class="ml-img-btn" onclick="mlPickBcImage()" title="添加/粘贴群发图片">
+            <svg class="ico" viewBox="0 0 24 24" style="width:14px;height:14px"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          </button>
+          <textarea class="ml-input" id="mlBcInput" rows="1" placeholder="向已勾选窗格同时发送指令（Enter 群发，支持 Ctrl+V 粘贴图片）" onkeydown="mlOnBcKey(event)" onpaste="mlOnBcPaste(event)"></textarea>
+          <button type="button" class="btn btn-sm btn-primary ml-send-btn" onclick="mlSendBroadcast()">群发发送</button>
+          <button type="button" class="btn btn-sm btn-ghost" onclick="toggleMlBroadcast()" title="收起群发栏">✕</button>
+        </div>
+      </div>
+      <div class="ml-grid-host" id="mlGridHost">
+        <div id="mlGrid" class="ml-grid ml-p-2h"></div>
+        <div class="ml-split-col" id="mlSplitCol" style="display:none" title="拖动调整列宽比例（双击恢复均分）" onmousedown="mlStartSplitDrag(event,'col')" ondblclick="mlResetSplitRatio('col')"></div>
+        <div class="ml-split-row" id="mlSplitRow" style="display:none" title="拖动调整行高比例（双击恢复均分）" onmousedown="mlStartSplitDrag(event,'row')" ondblclick="mlResetSplitRatio('row')"></div>
+      </div>
+    </div>
+    <div id="detailWrap" style="display:none;flex-direction:column;flex:1 1 auto;min-height:0;overflow:hidden">
 
       <!-- Single compact header bar -->
       <div class="ws-bar">
@@ -149,6 +198,7 @@
           <button class="btn btn-sm btn-ok" onclick="sendApprove('y')" title="批准 (y)">批准</button>
           <button class="btn btn-sm btn-warn" onclick="sendApprove('n')" title="拒绝 (n)">拒绝</button>
           <button class="btn btn-sm" onclick="sendCancel()" title="中断 (Ctrl-C)">中断</button>
+          <button class="btn btn-sm" id="termToggleBtn" onclick="toggleTerminalView()" title="切换对话 / 终端视图">终端</button>
           <button class="btn btn-sm" id="keypadToggleBtn" onclick="toggleKeypad()" title="交互按键">按键</button>
           <button class="btn btn-sm" id="rightPanelToggleBtn" onclick="toggleRightPanel()" title="右侧产物与子 Agent 面板">面板</button>
           <div class="menu-wrap">
@@ -324,6 +374,7 @@
         <button type="button" class="btn btn-sm btn-ghost" onclick="closeRightPanel()" title="收起右侧面板">✕</button>
       </div>
     </div>
+    <div class="rp-file-tabs" id="rpFileTabs" style="display:none" role="tablist" aria-label="已打开文件标签"></div>
     <div class="rp-body" id="rpOverviewBody"></div>
     <div class="rp-reader" id="rpReaderBody" style="display:none">
       <div class="rp-reader-hdr">
@@ -624,6 +675,43 @@
     <div class="mob-sheet-hdr"><span>更多操作</span><button type="button" class="btn btn-sm btn-ghost" onclick="closeMobSheet('mobMoreSheet')">✕</button></div>
     <div id="mobMoreSheetBody" class="mob-sheet-body"></div>
   </div>
+</div>
+
+<div class="modal-bg" id="layoutModal"><div class="modal" style="max-width:540px">
+  <h3><span>新建窗口布局</span><button type="button" class="btn btn-sm btn-ghost" onclick="closeModals()">关闭</button></h3>
+  <div class="form-grid" style="gap:12px">
+    <label class="field"><span>布局名称</span><input class="input" id="lmName" placeholder="例如：四窗联调 / 训练监控" onkeydown="if(event.key==='Enter')createMultiLayoutFromModal()"></label>
+    <div class="field">
+      <span>选择排列方式</span>
+      <div class="lm-preset-grid" id="lmPresetGrid"></div>
+    </div>
+    <label class="chk"><input type="checkbox" id="lmAutoFill" checked> 自动填入当前打开及活跃的会话（创建后可在每个窗口自由下拉替换或拖拽交换）</label>
+  </div>
+  <div class="row" style="justify-content:flex-end;gap:8px;margin-top:14px">
+    <button type="button" class="btn" onclick="closeModals()">取消</button>
+    <button type="button" class="btn btn-primary" onclick="createMultiLayoutFromModal()">创建布局</button>
+  </div>
+</div></div>
+
+<div class="ml-pick-backdrop" id="mlPickerBackdrop" onclick="closeMlPicker()"></div>
+<div class="ml-pick-pop" id="mlPickerPop" role="dialog" aria-label="选择会话或子窗口">
+  <div class="ml-pick-hdr">
+    <input class="input ml-pick-search" id="mlPickSearch" placeholder="搜索会话 / 节点 / 工具 / 状态..." oninput="renderMlPickerList()" autocomplete="off" spellcheck="false">
+    <button type="button" class="btn btn-sm ml-pick-shell-btn" id="mlPickShellBtn" onclick="toggleMlPickerShells()">含 Shell</button>
+    <button type="button" class="btn btn-sm btn-ghost" onclick="closeMlPicker()" title="关闭">✕</button>
+  </div>
+  <div class="ml-pick-list" id="mlPickList"></div>
+  <div class="ml-pick-foot">
+    <span id="mlPickHint">点击即可放入当前槽位</span>
+    <button type="button" class="btn btn-sm btn-ghost" onclick="mlClearPickerSlot()">清空槽位</button>
+  </div>
+</div>
+<input type="file" id="mlImgInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" onchange="onMlImgPicked(event)">
+<div class="ml-handoff-pop" id="mlHandoffPop" role="menu"></div>
+<div class="reload-toast-bar" id="reloadToastBar" role="status">
+  <span>检测到新版本已部署</span>
+  <button type="button" class="btn btn-sm btn-primary" onclick="reloadForNewVersion()">点击刷新</button>
+  <button type="button" class="btn btn-sm btn-ghost" onclick="dismissReloadBanner()" title="稍后">✕</button>
 </div>
 
 <div class="toast" id="toast"></div>

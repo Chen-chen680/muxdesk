@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from . import a2a
-from . import uploads
+from . import ku_doc, uploads
 from .config import PROJECT_ROOT
 from .hub import NodeHub
 from .router import CommandRouter
@@ -261,7 +261,7 @@ class WebConsoleServer:
             ))
         parts.sort()
         sig = hashlib.sha1("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
-        snap = {"ts": now, "sig": sig, "counts": counts}
+        snap = {"ts": now, "sig": sig, "counts": counts, "app_etag": self._app_etag}
         with self._sse_lock:
             self._sse_cache = snap
         return snap
@@ -650,6 +650,27 @@ class WebConsoleServer:
                             "read_file", {"target": target, "cwd": cwd, "path": fpath}, source="web:{}".format(user)
                         )
                     self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/ku_doc":
+                    action = (qs.get("action", ["status"])[0] or "status").strip().lower()
+                    if action == "status":
+                        res = ku_doc.get_status(app.router.cfg)
+                        self._send_json(200, res)
+                    elif action == "recent":
+                        res = ku_doc.list_recent(app.router.cfg, limit=12)
+                        self._send_json(200 if res.get("ok") else 400, res)
+                    elif action == "search":
+                        q = (qs.get("q", [""])[0] or "").strip()
+                        res = ku_doc.search_docs(q, app.router.cfg, limit=12)
+                        self._send_json(200 if res.get("ok") else 400, res)
+                    elif action == "read":
+                        u = (qs.get("url", [""])[0] or "").strip()
+                        did = (qs.get("doc_id", [""])[0] or "").strip()
+                        res = ku_doc.read_doc(url=u, doc_id=did, cfg=app.router.cfg)
+                        self._send_json(200 if res.get("ok") else 400, res)
+                    else:
+                        self._send_json(400, {"ok": False, "error": "unsupported ku_doc action"})
                     return
 
                 if path == "/api/transcript":

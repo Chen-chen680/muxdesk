@@ -468,15 +468,24 @@ function renderMarkdownRich(src, collectCopy) {
       protectedSpans.push(html);
       return '\x00ST' + id + '\x00';
     };
-    // 1. Protect inline code spans first.
-    let t = s.replace(/`([^`]+)`/g, (_, c) => stash('<code>' + esc(c) + '</code>'));
+    // 1. Protect inline code spans first (make workspace doc/data paths directly clickable).
+    const _codeFileRe = /^(?:file:\/\/(?:localhost)?|\.\.?\/|\/|[A-Za-z0-9_.\-]+\/)[A-Za-z0-9_.\-\/\u4e00-\u9fa5%]+\.(?:md|markdown|html|htm|svg|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?$/i;
+    let t = s.replace(/`([^`]+)`/g, (_, c) => {
+      const ct = c.trim();
+      if (_codeFileRe.test(ct) && !/^https?:\/\//i.test(ct)) {
+        const cleanC = ct.replace(/^file:\/\/(?:localhost)?/i, '');
+        const safeArg = cleanC.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        return stash(`<button type="button" class="file-ref" title="点击在右侧阅读: ${esc(cleanC)}" onclick="openWorkspaceFile('${esc(safeArg)}')"><code>${esc(c)}</code></button>`);
+      }
+      return stash('<code>' + esc(c) + '</code>');
+    });
     // 2. Protect inline LaTeX \( ... \)
     t = t.replace(/\\\((.+?)\\\)/g, (_, tex) => stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
     // 3. Protect inline single $...$ (strict: no leading/trailing space, not purely digits/currency)
     t = t.replace(/(^|[^\w\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (_, pre, tex) => pre + stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
     // 3b. Protect markdown file:// links as clickable file-ref buttons (open in right reading canvas)
-    t = t.replace(/\[([^\]]+)\]\((file:\/\/[^\s)]+)\)/g, (_, label, furl) => {
-      const cleanPath = furl.replace(/^file:\/\//, '');
+    t = t.replace(/\[([^\]]+)\]\((file:\/\/(?:localhost)?[^\s)]+)\)/gi, (_, label, furl) => {
+      const cleanPath = furl.replace(/^file:\/\/(?:localhost)?/i, '');
       const disp = label.replace(/#L\d+(?:-L?\d+)?$/i, '');
       const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
       return stash(`<button type="button" class="file-ref" title="${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
@@ -490,12 +499,18 @@ function renderMarkdownRich(src, collectCopy) {
       const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
       return stash(`<button type="button" class="file-ref" title="点击在右侧阅读: ${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
     });
+    // 3e. Protect bare http(s) URLs before bare workspace file-path matching
+    t = t.replace(/(^|[\s(>：,;])(https?:\/\/[^\s<)]+)/g, (_, pre, url) => pre + stash(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`));
+    // 3f. Make bare workspace doc/data paths clickable (e.g. docs/report.md, ./a.json)
+    t = t.replace(/(^|[\s(:：,;'"=（【])((?:\.\.?\/|\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-\u4e00-\u9fa5%]+)+\.(?:md|markdown|html|htm|svg|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?)(?![A-Za-z0-9_])/gi, (_, pre, fp) => {
+      const cleanPath = fp.trim();
+      const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      return pre + stash(`<button type="button" class="file-ref" title="点击在右侧阅读: ${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(cleanPath)}</button>`);
+    });
     t = esc(t);
     t = t.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
     t = t.replace(/~~([^~]+)~~/g, '<del>$1</del>');
     t = t.replace(/(^|[^\*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-    // Auto-link bare URLs outside tags and protected spans
-    t = t.replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
     t = t.replace(/([✓✔])/g, '<span class="sg-ok">$1</span>');
     t = t.replace(/([✗✘])/g, '<span class="sg-err">$1</span>');
     t = t.replace(/(⚠)/g, '<span class="sg-warn">$1</span>');

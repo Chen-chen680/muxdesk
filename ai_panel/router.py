@@ -18,6 +18,7 @@ _ALLOWED_TOOLS = {
     "": None,
     "bash": None,
     "claude": "claude",
+    "ducc": "ducc",
     "codex": "codex",
     "agy": "agy",
     "agent": "agent",
@@ -438,6 +439,8 @@ class CommandRouter:
 
     def _cmd_hook(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
         tool = str(args.get("tool", "claude")).strip().lower()
+        if tool == "ducc":
+            tool = "claude"
         event_name = str(args.get("event", "")).strip()
         payload = args.get("payload") if isinstance(args.get("payload"), dict) else {}
         pane_id = str(args.get("pane_id", "")).strip()

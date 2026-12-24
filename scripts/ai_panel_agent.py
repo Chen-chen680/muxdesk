@@ -33,7 +33,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.4"
+AGENT_VERSION = "0.3.5"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -63,9 +63,9 @@ WAITING_PATTERNS = [
     re.compile(r"\bask\s*[·•]\s*question\s+\d+", re.IGNORECASE),
     re.compile(r"[❯>]\s+submit\b", re.IGNORECASE),
     re.compile(r"do you trust the contents of this project|yes,\s*i trust this folder|enter confirm\b", re.IGNORECASE),
-    re.compile(r"(?:是否继续|确认执行|请确认|请输入你的选择|等待审批|等待确认|按回车继续)"),
+    re.compile(r"(?:是否继续|确认执行|请确认是否|请输入你的选择|等待审批|等待确认|按回车继续)"),
 ]
-ALLOWED_TOOLS = {"": None, "bash": None, "claude": "claude", "codex": "codex", "agy": "agy", "agent": "agent"}
+ALLOWED_TOOLS = {"": None, "bash": None, "claude": "claude", "ducc": "ducc", "codex": "codex", "agy": "agy", "agent": "agent"}
 BUILTIN_CMDS = {
     "claude": [
         {"cmd": "/model", "desc": "查看或切换模型与推理强度", "cat": "view", "mode": "web", "usage": "[model]"},
@@ -261,7 +261,7 @@ def list_tmux_panes():
 
 
 def proc_tree():
-    rc, out, _ = run_cmd(["ps", "-eo", "pid=,ppid=,comm=,args="])
+    rc, out, _ = run_cmd(["ps", "-eo", "pid,ppid,comm,args"])
     procs, children = {}, {}
     if rc != 0:
         return procs, children
@@ -295,7 +295,7 @@ def detect_tool(root_pid, current_cmd, title, procs, children):
                     q.append((cpid, d + 1))
     for comm, args in desc:
         c, a = comm.lower(), args.lower()
-        if c in ("claude", "claude.exe", "claude-go") or "claude-code/bin/claude" in a:
+        if c in ("claude", "claude.exe", "claude-go", "ducc") or "claude-code/bin/claude" in a:
             return "claude"
         if c == "codex" or "openai-codex-" in a or "codex-code-mode" in a:
             return "codex"
@@ -304,7 +304,7 @@ def detect_tool(root_pid, current_cmd, title, procs, children):
         if c in ("cursor-agent", "agent") or "cursor-agent/versions/" in a:
             return "agent"
     cl, tl = current_cmd.lower(), title.lower()
-    if cl in ("claude", "claude.exe", "claude-go") or "claude code" in tl:
+    if cl in ("claude", "claude.exe", "claude-go", "ducc") or "claude code" in tl:
         return "claude"
     if cl in ("codex", "agy", "agent", "cursor-agent"):
         return "agent" if cl == "cursor-agent" else cl
@@ -859,30 +859,74 @@ def parse_interactive_prompt(raw_output):
     tail_str = "\n".join(non_empty[-36:])
     if any(pt.search(tail_str) for pt in INFO_OVERLAY_PATTERNS):
         return None
-    window = lines[-45:]
+    window = lines[-75:]
+    div_idxs = [i for i, ln in enumerate(window) if len(ln.strip()) >= 20 and all(ch in "─━═-" for ch in ln.strip())]
     block = window
-    for i in range(len(window) - 1, -1, -1):
-        st = window[i].strip()
-        if len(st) >= 20 and all(ch in "─━═-" for ch in st):
-            block = window[i + 1 :]
-            break
+    unnum_line_re = re.compile(r"^\s*[❯>›]?\s*(?:Chat about this|Type something\.?|Other)\s*$", re.IGNORECASE | re.MULTILINE)
+    composer_footer_re = re.compile(r"\?\s+for\s+shortcuts|press\s+esc\s+again\s+to\s+rewind|esc\s+to\s+interrupt|auto\s*[·•]\s*gemini", re.IGNORECASE)
+    menu_nav_re = re.compile(
+        r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)|(?:enter|return)\s+to\s+(?:confirm|submit|select)|space\s+to\s+(?:select|toggle)",
+        re.IGNORECASE,
+    )
+    if div_idxs:
+        opt1_re = re.compile(r"^\s*[❯>›]?\s*1\.\s+")
+        hdr_re = re.compile(r"ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model|do you trust|do you want to|☐|←.*→", re.IGNORECASE)
+        stop_re = re.compile(r"^\s*(?:●\s|✻\s|✢\s|▸\s*Thought for\s|Thought for\s|›\s)", re.IGNORECASE)
+        block = window[div_idxs[-1] + 1 :]
+        bottom_txt = "\n".join(block)
+        is_menu_tail = bool(unnum_line_re.search(bottom_txt) or menu_nav_re.search(bottom_txt))
+        if composer_footer_re.search(bottom_txt) and not is_menu_tail and not any(opt1_re.match(ln) for ln in block):
+            return None
+        if is_menu_tail and not any(opt1_re.match(ln) for ln in block):
+            for prev_div in reversed(div_idxs[:-1][-4:]):
+                cand = window[prev_div + 1 :]
+                first_non = next((ln.strip() for ln in cand if ln.strip()), "")
+                if stop_re.match(first_non):
+                    break
+                if any(opt1_re.match(ln) or hdr_re.search(ln) for ln in cand):
+                    block = cand
+                    if any(opt1_re.match(ln) for ln in cand):
+                        break
+            if (
+                not any(opt1_re.match(ln) for ln in block)
+                and unnum_line_re.search(bottom_txt)
+                and any(opt1_re.match(ln) for ln in window)
+            ):
+                opt1_i = max(i for i, ln in enumerate(window) if opt1_re.match(ln))
+                start_i = opt1_i
+                for j in range(opt1_i - 1, max(-1, opt1_i - 10), -1):
+                    st_j = window[j].strip()
+                    if stop_re.match(st_j) or j in div_idxs:
+                        start_i = j + 1
+                        break
+                    if st_j:
+                        start_i = j
+                block = window[start_i:]
     if not block:
         return None
     block_text = "\n".join(block)
-    has_hint = bool(re.search(
-        r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model",
-        block_text, re.IGNORECASE,
-    ))
+    has_unnum_opt = bool(unnum_line_re.search(block_text))
+    has_menu_nav = bool(menu_nav_re.search(block_text))
+    has_hint = bool(
+        has_menu_nav
+        or has_unnum_opt
+        or re.search(
+            r"(?:enter|return) to (?:continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model",
+            block_text, re.IGNORECASE,
+        )
+    )
     if not has_hint and not re.search(r"do you trust the contents of this project|do you want to (?:proceed|continue|run|allow)", block_text, re.IGNORECASE):
         return None
     title, question, hint = "", "", ""
     options, has_submit, multi, cursor_idx = [], False, False, -1
     has_lr = bool(re.search(r"←\s*/\s*→|left/right", block_text, re.IGNORECASE))
     opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<num>\d+)\.\s*(?:(?P<chk>\[[\s✔✓xX]\])\s*)?(?P<text>.+)$")
+    unnum_opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Chat about this|Type something\.?|Other))\s*$", re.IGNORECASE)
     submit_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$", re.IGNORECASE)
     trust_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Yes,.*|No,.*))$", re.IGNORECASE)
     hint_re = re.compile(r"↑\s*/\s*↓|←\s*/\s*→|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
     title_re = re.compile(r"^\s*((?:Ask\s*[·•]\s*Question\s+\d+|Select\s+model|Choose\s+(?:the\s+)?(?:default\s+)?model).*?)\s*$", re.IGNORECASE)
+    div_line_re = re.compile(r"^[─━═\-]{12,}$")
     cur_opt_parts = []
 
     def _flush():
@@ -892,7 +936,7 @@ def parse_interactive_prompt(raw_output):
 
     for ln in block:
         st = ln.strip()
-        if not st:
+        if not st or div_line_re.match(st):
             continue
         if hint_re.search(st):
             _flush()
@@ -922,7 +966,16 @@ def parse_interactive_prompt(raw_output):
             options.append({"num": int(mo.group("num")), "label": "", "checked": is_checked, "selected": is_cur})
             cur_opt_parts[:] = [mo.group("text").strip()]
             continue
-        if options and not has_submit and (ln.startswith("      ") or ln.startswith("\t") or re.match(r"^\s{3,}", ln)):
+        if options:
+            mu = unnum_opt_re.match(ln)
+            if mu:
+                _flush()
+                is_cur = bool(mu.group("cur"))
+                if is_cur:
+                    cursor_idx = len(options)
+                options.append({"num": int(options[-1]["num"]) + 1, "label": mu.group("text").strip()[:120], "checked": False, "selected": is_cur})
+                continue
+        if options and not has_submit and (ln.startswith("  ") or ln.startswith("\t")):
             cur_opt_parts.append(st)
             continue
         if not options and not question:
@@ -949,6 +1002,8 @@ def parse_interactive_prompt(raw_output):
                 "kind": "ack", "title": "等待确认继续", "question": ack_q, "multi": False,
                 "has_submit": False, "has_lr": False, "cursor_idx": -1, "options": ack_opts, "hint": hint,
             }
+        return None
+    if cursor_idx < 0 and not multi and not title and not has_submit and not has_menu_nav and not has_unnum_opt:
         return None
     if not multi and ("多选" in question or "multiple" in question.lower()):
         multi = True
@@ -1568,9 +1623,18 @@ class RemoteAgent:
                 old_status = prev["status"] if prev else "idle"
                 status_since = prev["status_since"] if prev else now
 
+            tail_lines = [ANSI_RE.sub("", ln) for ln in tail.splitlines() if ANSI_RE.sub("", ln).strip()]
+            div_re_w = re.compile(r"^[─━═\-]{20,}$")
+            prose_re_w = re.compile(r"^\s*(?:[•●▸✻✢]|-\s+)")
+            div_idxs_w = [i for i, ln in enumerate(tail_lines) if div_re_w.match(ln.strip())]
+            cand_w = tail_lines[div_idxs_w[-1] + 1 :] if div_idxs_w else tail_lines[-10:]
+            if re.search(r"\?\s+for\s+shortcuts|press\s+esc\s+again\s+to\s+rewind|auto\s*[·•]\s*gemini", "\n".join(cand_w), re.IGNORECASE):
+                cand_w = tail_lines[-5:]
+            wait_txt = "\n".join([ln for ln in cand_w if not prose_re_w.match(ln)][-14:])
+
             if any(pt.search(tail) for pt in INFO_OVERLAY_PATTERNS):
                 st = "idle"
-            elif any(pt.search(tail) for pt in WAITING_PATTERNS):
+            elif parse_interactive_prompt(tail) is not None or any(pt.search(wait_txt) for pt in WAITING_PATTERNS):
                 st = "waiting_input"
             elif BRAILLE_RE.search(p["title"] or "") or BRAILLE_RE.search(bottom):
                 st = "running"
@@ -1579,7 +1643,7 @@ class RemoteAgent:
             elif old_status == "running" and (now - last_change) >= 8.0:
                 st = "done"
             else:
-                st = old_status if old_status in ("running", "done", "waiting_input") else "idle"
+                st = old_status if old_status in ("running", "done") else "idle"
 
             if st != old_status:
                 status_since = now
@@ -2069,42 +2133,66 @@ class RemoteAgent:
             raw_p = str(args.get("path") or "").strip()
             cwd_r = os.path.expanduser(str(args.get("cwd") or "").strip())
             tgt_r = str(args.get("target") or "").strip()
-            if tgt_r and not cwd_r:
+            pane_cwd = ""
+            if tgt_r:
                 for p in list_tmux_panes():
                     if p["pane_id"] == tgt_r or p["session"] == tgt_r:
-                        cwd_r = str(p.get("cwd") or "")
+                        pane_cwd = os.path.expanduser(str(p.get("cwd") or "").strip())
                         break
-            if raw_p.startswith("file://"):
-                raw_p = urllib.parse.unquote(raw_p[7:])
+            if not cwd_r:
+                cwd_r = pane_cwd
+            is_file_uri = bool(re.match(r"^file://", raw_p, re.IGNORECASE))
+            if is_file_uri:
+                raw_p = urllib.parse.unquote(re.sub(r"^file://(?:localhost)?", "", raw_p, flags=re.IGNORECASE))
             raw_p = re.sub(r"#L?\d+(?:-L?\d+)?$", "", raw_p, flags=re.IGNORECASE).split("#", 1)[0].split("?", 1)[0].strip()
             if not raw_p or "\x00" in raw_p:
                 return {"ok": False, "error": "invalid file path"}
+            cwd_abs = os.path.abspath(cwd_r) if cwd_r else ""
             cwd_real = os.path.realpath(cwd_r) if (cwd_r and os.path.isdir(cwd_r)) else ""
+            if not cwd_real and pane_cwd and os.path.isdir(pane_cwd):
+                cwd_abs = os.path.abspath(pane_cwd)
+                cwd_real = os.path.realpath(pane_cwd)
             if os.path.isabs(os.path.expanduser(raw_p)):
                 cand = os.path.expanduser(raw_p)
             elif cwd_real:
                 cand = os.path.join(cwd_real, raw_p)
             else:
                 return {"ok": False, "error": "missing cwd"}
+            if not is_file_uri and "%" in raw_p and not os.path.isfile(cand):
+                dec_p = urllib.parse.unquote(raw_p)
+                if "\x00" in dec_p:
+                    return {"ok": False, "error": "invalid file path"}
+                dec_cand = os.path.expanduser(dec_p) if os.path.isabs(os.path.expanduser(dec_p)) else os.path.join(cwd_real, dec_p)
+                if os.path.exists(dec_cand):
+                    raw_p = dec_p
+                    cand = dec_cand
+            logical_cand = os.path.abspath(os.path.normpath(cand))
             target_f = os.path.realpath(cand)
             home = os.path.expanduser("~")
             roots = []
-            if cwd_real:
-                roots.append(cwd_real)
-                rc_g, out_g, _ = run_cmd(["git", "-C", cwd_real, "rev-parse", "--show-toplevel"])
-                if rc_g == 0 and out_g.strip():
-                    gr = os.path.realpath(out_g.strip())
-                    if gr not in roots:
-                        roots.append(gr)
-                        if not os.path.isfile(target_f) and not os.path.isabs(raw_p):
-                            alt = os.path.realpath(os.path.join(gr, raw_p))
-                            if os.path.isfile(alt):
-                                target_f = alt
+            for base_r in (cwd_real, os.path.realpath(pane_cwd) if (pane_cwd and os.path.isdir(pane_cwd)) else ""):
+                if base_r and base_r not in roots:
+                    roots.append(base_r)
+                    if not os.path.isfile(target_f) and not os.path.isabs(raw_p):
+                        alt_b = os.path.realpath(os.path.join(base_r, raw_p))
+                        if os.path.isfile(alt_b):
+                            target_f = alt_b
+                    rc_g, out_g, _ = run_cmd(["git", "-C", base_r, "rev-parse", "--show-toplevel"])
+                    if rc_g == 0 and out_g.strip():
+                        gr = os.path.realpath(out_g.strip())
+                        if gr not in roots:
+                            roots.append(gr)
+                            if not os.path.isfile(target_f) and not os.path.isabs(raw_p):
+                                alt = os.path.realpath(os.path.join(gr, raw_p))
+                                if os.path.isfile(alt):
+                                    target_f = alt
             for extra in (os.path.join(home, ".gemini", "antigravity-cli", "brain"), os.path.join(home, ".claude", "plans")):
                 er = os.path.realpath(extra)
                 if os.path.isdir(er):
                     roots.append(er)
             if not any(target_f.startswith(r + os.sep) for r in roots):
+                if cwd_abs and logical_cand.startswith(cwd_abs + os.sep) and target_f != logical_cand:
+                    return {"ok": False, "error": "symlink target outside workspace: {} -> {}".format(raw_p, target_f)}
                 return {"ok": False, "error": "path outside workspace"}
             if set(target_f.split(os.sep)) & {".ssh", ".aws", ".gnupg", ".kube"}:
                 return {"ok": False, "error": "forbidden directory"}
@@ -2250,17 +2338,53 @@ class RemoteAgent:
                             add_m(it["slug"], it.get("display_name") or it["slug"], it.get("description") or "", effs)
                 except Exception:
                     pass
-            elif t == "claude":
-                try:
-                    cs = json.load(open(os.path.join(home, ".claude", "settings.json"), "r", encoding="utf-8", errors="replace"))
-                    if cs.get("model"):
-                        cur_model = cur_model or str(cs["model"])
-                        add_m(cs["model"], cs["model"], "默认配置模型")
-                    for opt in ((cs.get("modelPicker") or {}).get("options") or []):
-                        if isinstance(opt, dict) and opt.get("model"):
-                            add_m(opt["model"], opt.get("label") or opt["model"], opt.get("description") or "")
-                except Exception:
-                    pass
+            elif t in ("claude", "ducc"):
+                t = "claude"
+                c_cfgs = []
+                if pane_pid_q and pane_pid_q > 0:
+                    try:
+                        procs_m, ch_m = proc_tree()
+                        q_m = [(pane_pid_q, 0)]
+                        seen_m = {pane_pid_q}
+                        while q_m:
+                            cp_m, d_m = q_m.pop(0)
+                            if cp_m in procs_m:
+                                ms_m = re.search(r"--settings(?:=|\s+)([^\s'\"]+|'[^']+'|\"[^\"]+\")", procs_m[cp_m][1] or "")
+                                if ms_m:
+                                    sp_m = os.path.expanduser(ms_m.group(1).strip("'\""))
+                                    if os.path.isfile(sp_m) and sp_m not in c_cfgs:
+                                        c_cfgs.append(sp_m)
+                            if d_m < 5:
+                                for np_m in ch_m.get(cp_m, []):
+                                    if np_m not in seen_m:
+                                        seen_m.add(np_m)
+                                        q_m.append((np_m, d_m + 1))
+                    except Exception:
+                        pass
+                for wcmd in ("ducc", "claude"):
+                    wp_c = shutil.which(wcmd)
+                    if wp_c:
+                        wroot_c = os.path.dirname(os.path.dirname(os.path.realpath(wp_c)))
+                        c_cfgs.extend(sorted(
+                            glob.glob(os.path.join(wroot_c, ".settings.session.*.json"))
+                            + glob.glob(os.path.join(wroot_c, "settings*.json")),
+                            key=lambda fp: os.path.getmtime(fp) if os.path.exists(fp) else 0.0,
+                            reverse=True,
+                        )[:8])
+                c_cfgs.append(os.path.join(home, ".claude", "settings.json"))
+                for cfp in c_cfgs:
+                    try:
+                        cs = json.load(open(cfp, "r", encoding="utf-8", errors="replace"))
+                        if not isinstance(cs, dict):
+                            continue
+                        if cs.get("model"):
+                            cur_model = cur_model or str(cs["model"])
+                            add_m(cs["model"], cs["model"], "默认配置模型")
+                        for opt in ((cs.get("modelPicker") or {}).get("options") or []):
+                            if isinstance(opt, dict) and opt.get("model"):
+                                add_m(opt["model"], opt.get("label") or opt["model"], opt.get("description") or "")
+                    except Exception:
+                        pass
                 for al in ("sonnet", "opus", "haiku"):
                     add_m(al, al, "Claude 别名")
                 for fp in sorted(glob.glob(os.path.join(home, ".claude", "projects", "*", "*.jsonl")), key=os.path.getmtime, reverse=True)[:8]:
@@ -2406,7 +2530,7 @@ class RemoteAgent:
         if cmd == "switch_model":
             target_q = str(args.get("target", "")).strip()
             mid = str(args.get("model", "")).strip()
-            if not mid or not re.match(r"^[A-Za-z0-9_.\-/: ]{1,80}$", mid):
+            if not mid or not re.match(r"^[A-Za-z0-9_.\-/: \u4e00-\u9fff\u3000-\u303f\uff00-\uffef]{1,80}$", mid):
                 return {"ok": False, "error": "模型名称无效"}
             cmd_txt = "/model " + mid
             rc1, _, err1 = run_cmd(["tmux", "send-keys", "-t", target_q, "-l", "--", cmd_txt])

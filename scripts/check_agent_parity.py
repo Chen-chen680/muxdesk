@@ -58,6 +58,12 @@ def main() -> int:
             "  ↑/↓ to navigate · ←/→ to adjust effort · enter to confirm · esc to exit",
         ]),
         ">_ Session status\nContext window: [====    ] 40%\n←/→ tabs · esc close",
+        "\n".join([
+            "Output line",
+            "─" * 50,
+            "  We're changing auto mode billing behavior.",
+            "  Enter to continue · Esc to cancel",
+        ]),
     ]
     for idx, sample in enumerate(samples):
         h = detector.parse_interactive_prompt(sample)

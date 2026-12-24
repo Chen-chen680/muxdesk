@@ -16,6 +16,7 @@ WAITING_PATTERNS = [
     re.compile(r"\ballow once\b|\ballow always\b|\ballow\s*\?\s*", re.IGNORECASE),
     re.compile(r"approve this|approve\s*\?|waiting for (?:approval|confirmation|input|response)", re.IGNORECASE),
     re.compile(r"press enter to continue|press any key", re.IGNORECASE),
+    re.compile(r"\b(?:enter|return)\s+to\s+(?:continue|proceed|acknowledge|dismiss)\b", re.IGNORECASE),
     re.compile(r"select an option|enter your choice|choose an option", re.IGNORECASE),
     re.compile(r"select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model", re.IGNORECASE),
     re.compile(r"esc to (?:cancel|exit|go back).*enter to (?:confirm|submit|select)|use arrow keys to (?:select|choose)", re.IGNORECASE),
@@ -149,7 +150,7 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
     block_text = "\n".join(block)
     has_hint = bool(
         re.search(
-            r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)|enter to (?:confirm|submit|select)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model",
+            r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model",
             block_text,
             re.IGNORECASE,
         )
@@ -169,7 +170,7 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
     opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<num>\d+)\.\s*(?:(?P<chk>\[[\s✔✓xX]\])\s*)?(?P<text>.+)$")
     submit_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$", re.IGNORECASE)
     trust_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Yes,.*|No,.*))$", re.IGNORECASE)
-    hint_re = re.compile(r"↑\s*/\s*↓|←\s*/\s*→|enter to (?:confirm|submit|select)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
+    hint_re = re.compile(r"↑\s*/\s*↓|←\s*/\s*→|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
     title_re = re.compile(r"^\s*((?:Ask\s*[·•]\s*Question\s+\d+|Select\s+model|Choose\s+(?:the\s+)?(?:default\s+)?model).*?)\s*$", re.IGNORECASE)
 
     cur_opt_parts: List[str] = []
@@ -244,6 +245,27 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
                 })
 
     if not options:
+        if hint and re.search(r"\b(?:enter|return)\s+to\s+(?:continue|proceed|confirm|acknowledge|dismiss)\b", hint, re.IGNORECASE) and not re.search(r"esc to interrupt", block_text, re.IGNORECASE):
+            msg_lines = [ln.strip() for ln in block if ln.strip() and not hint_re.search(ln.strip())]
+            ack_q = " ".join(msg_lines)[:640]
+            ack_opts: List[Dict[str, object]] = [
+                {"num": 1, "label": "继续 (Enter)", "key": "enter", "checked": False, "selected": True}
+            ]
+            if re.search(r"\besc\s+to\s+(?:cancel|exit|dismiss|go back)\b", hint, re.IGNORECASE):
+                ack_opts.append(
+                    {"num": 2, "label": "取消 (Esc)", "key": "esc", "checked": False, "selected": False}
+                )
+            return {
+                "kind": "ack",
+                "title": "等待确认继续",
+                "question": ack_q,
+                "multi": False,
+                "has_submit": False,
+                "has_lr": False,
+                "cursor_idx": -1,
+                "options": ack_opts,
+                "hint": hint,
+            }
         return None
     if not multi and ("多选" in question or "multiple" in question.lower()):
         multi = True

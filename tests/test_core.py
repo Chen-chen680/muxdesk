@@ -1932,6 +1932,13 @@ class TestAnsiSkillsHub(unittest.TestCase):
             self.assertIn("function comparePanesBase(", html)
             self.assertIn("panesReqSeq", html)
             self.assertIn('id="sortMode"', html)
+            self.assertIn('id="mobNavBar"', html)
+            self.assertIn('id="mobQuickSheet"', html)
+            self.assertIn('id="mobCardSheet"', html)
+            self.assertIn('id="ptrBanner"', html)
+            self.assertIn("window.visualViewport", html)
+            self.assertIn("function approveFromCard(", html)
+            self.assertIn("function isTouchPhone(", html)
             for tid in (
                 "vscode-dark-modern",
                 "vscode-dark-plus",
@@ -1948,6 +1955,39 @@ class TestAnsiSkillsHub(unittest.TestCase):
             ):
                 self.assertIn('[data-theme="{}"]'.format(tid), html)
                 self.assertIn("id: '{}'".format(tid), html)
+
+    def test_claude_ack_enter_to_continue_prompt(self):
+        from ai_panel import detector
+        from scripts import ai_panel_agent as agent
+
+        sample = "\n".join([
+            "● Done step 1",
+            "─" * 60,
+            "  We're changing auto mode to no longer charge for classifier requests.",
+            "",
+            "  Auto mode works for now. An upcoming release removes this fallback.",
+            "",
+            "  Enter to continue · Esc to cancel",
+        ])
+        st, _, _ = detector.infer_status("claude", "✳ Claude Code", sample, now=100.0, idle_done_sec=8.0, prev_record=None)
+        self.assertEqual(st, "waiting_input")
+
+        hp = detector.parse_interactive_prompt(sample)
+        ap = agent.parse_interactive_prompt(sample)
+        self.assertIsNotNone(hp)
+        self.assertEqual(hp, ap)
+        self.assertEqual(hp["kind"], "ack")
+        self.assertEqual(hp["options"][0]["key"], "enter")
+        self.assertEqual(hp["options"][1]["key"], "esc")
+        self.assertIn("changing auto mode", hp["question"])
+
+        # Enter-only gate returns single continue option without Esc.
+        only_enter = "─" * 40 + "\nNotice text\n\nEnter to continue\n"
+        p2 = detector.parse_interactive_prompt(only_enter)
+        self.assertIsNotNone(p2)
+        self.assertEqual(p2["kind"], "ack")
+        self.assertEqual(len(p2["options"]), 1)
+        self.assertEqual(p2["options"][0]["key"], "enter")
 
 
 if __name__ == "__main__":

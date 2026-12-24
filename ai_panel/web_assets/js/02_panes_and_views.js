@@ -354,6 +354,7 @@ let pinnedKeys = [];
 function isPanePinned(key) { return pinnedKeys.indexOf(key) >= 0; }
 function togglePinPane(key, ev) {
   if (ev) ev.stopPropagation();
+  if (typeof haptic === 'function') haptic(10);
   const idx = pinnedKeys.indexOf(key);
   if (idx >= 0) pinnedKeys.splice(idx, 1);
   else pinnedKeys.unshift(key);
@@ -559,7 +560,7 @@ function _createCardEl(rk) {
   const el = document.createElement('div');
   el.className = 'card';
   el.dataset.key = rk;
-  el.onclick = () => selectPane(rk);
+  el.onclick = () => { if (typeof _mobCardSuppressClick !== 'undefined' && _mobCardSuppressClick) return; selectPane(rk); };
   el.innerHTML = `
     <div class="card-top">
       <span class="sess-name-wrap"><span class="unread-glow" title="有新回复/状态更新" style="display:none"></span><span class="sess-name"></span></span>
@@ -576,11 +577,21 @@ function _createCardEl(rk) {
       <span class="draft-tag" style="display:none">草稿</span>
       <span class="age-txt"></span>
     </div>
-    <div class="card-title" style="display:none"></div>`;
+    <div class="card-title" style="display:none"></div>
+    <div class="card-qa-row" style="display:none">
+      <button type="button" class="card-qa-btn ok" data-qa="y">✓ 允许</button>
+      <button type="button" class="card-qa-btn deny" data-qa="n">✗ 拒绝</button>
+    </div>`;
   const nb = el.querySelector('.card-new-btn');
   if (nb) nb.onclick = (ev) => startNewConvSameDir(rk, ev);
   const pb = el.querySelector('.pin-btn');
   if (pb) pb.onclick = (ev) => togglePinPane(rk, ev);
+  el.querySelectorAll('.card-qa-btn').forEach(qb => {
+    qb.onclick = (ev) => {
+      if (typeof approveFromCard === 'function') approveFromCard(el.dataset.node || 'local', el.dataset.pane || '', qb.dataset.qa, ev);
+    };
+  });
+  if (typeof bindMobCardLongPress === 'function') bindMobCardLongPress(el, rk);
   return el;
 }
 function _updateCardEl(el, p, sibCount) {
@@ -649,6 +660,10 @@ function _updateCardEl(el, p, sibCount) {
       if (tl.textContent !== p.title) tl.textContent = p.title;
     } else tl.style.display = 'none';
   }
+  el.dataset.node = p.node_id || 'local';
+  el.dataset.pane = p.pane_id || '';
+  const qaRow = el.querySelector('.card-qa-row');
+  if (qaRow) qaRow.style.display = (st === 'waiting_input') ? 'flex' : 'none';
 }
 
 function renderList() {
@@ -710,6 +725,10 @@ function renderList() {
 }
 
 function mobileBackToList() {
+  if (typeof haptic === 'function') haptic(8);
+  if (typeof isMobileUI === 'function' && isMobileUI() && typeof _mobInPopstate !== 'undefined' && !_mobInPopstate && history.state && history.state.muxLayer === 'detail') {
+    try { history.back(); return; } catch (_) {}
+  }
   document.body.classList.remove('mobile-detail');
 }
 window.addEventListener('resize', () => {
@@ -724,7 +743,11 @@ function selectPane(key) {
     if (ta) saveComposerDraft(prevKey, ta.value);
   }
   selectedKey = key;
-  if (window.innerWidth <= 860) document.body.classList.add('mobile-detail');
+  if (window.innerWidth <= 860) {
+    const wasDetail = document.body.classList.contains('mobile-detail');
+    document.body.classList.add('mobile-detail');
+    if (!wasDetail && typeof mobPushLayer === 'function') mobPushLayer('detail');
+  }
   const p = currentPane();
   if (changed && p) {
     // Invalidate all in-flight requests from the previous session so zero stale data bleeds across panes.
@@ -771,11 +794,12 @@ function selectPane(key) {
 
 function renderSubwinBar() {
   const p = currentPane(), box = document.getElementById('subwinTabs');
-  if (!p) { setHtmlIfChanged(box, ''); return; }
+  if (!p) { setHtmlIfChanged(box, ''); if (typeof syncMobNavUI === 'function') syncMobNavUI(); return; }
   const sibs = allSessionPanes.filter(x => x.node_id === p.node_id && x.session === p.session)
     .sort((a,b) => (a.window_index||0)-(b.window_index||0) || (a.pane_index||0)-(b.pane_index||0));
-  if (sibs.length <= 1) { setHtmlIfChanged(box, ''); return; }
+  if (sibs.length <= 1) { setHtmlIfChanged(box, ''); if (typeof syncMobNavUI === 'function') syncMobNavUI(); return; }
   setHtmlIfChanged(box, sibs.map(s => `<div class="sw-tab${s.remote_key===selectedKey?' active':''}" onclick="selectPane('${esc(s.remote_key)}')"><span class="dot ${esc(s.status)}"></span>w${s.window_index||1}.p${s.pane_index||1} ${esc(s.tool)}</div>`).join(''));
+  if (typeof syncMobNavUI === 'function') syncMobNavUI();
 }
 
 function updateDetailHeader() {
@@ -810,6 +834,7 @@ function switchTab(tab, fromSelect) {
   document.getElementById('toolInfoBox').style.display = tab === 'tool_info' ? 'block' : 'none';
   document.getElementById('eventsBox').style.display = tab === 'events' ? 'block' : 'none';
   document.getElementById('queueBox').style.display = tab === 'queue' ? 'block' : 'none';
+  if (typeof syncMobNavUI === 'function') syncMobNavUI();
   document.getElementById('termControls').style.display = tab === 'tail' ? 'flex' : 'none';
   const tsb = document.getElementById('termSearchBar');
   if (tsb && tab !== 'tail') tsb.classList.remove('open');
@@ -1539,16 +1564,24 @@ function _syncRightPanelClasses() {
   if (wb) wb.textContent = rightPanelWide ? '还原' : '加宽';
 }
 function openRightPanel(tab) {
+  const wasOpen = rightPanelOpen;
   rightPanelOpen = true;
   if (tab === 'overview' || tab === 'reader') rightPanelTab = tab;
   try { localStorage.setItem('aip_rp_open', '1'); } catch (_) {}
   _syncRightPanelClasses();
+  if (!wasOpen && typeof mobPushLayer === 'function') mobPushLayer('reader');
+  if (typeof syncMobNavUI === 'function') syncMobNavUI();
   if (rightPanelTab === 'overview') renderRightOverview();
 }
 function closeRightPanel() {
+  const wasOpen = rightPanelOpen;
   rightPanelOpen = false;
   try { localStorage.setItem('aip_rp_open', '0'); } catch (_) {}
   _syncRightPanelClasses();
+  if (typeof syncMobNavUI === 'function') syncMobNavUI();
+  if (wasOpen && typeof isMobileUI === 'function' && isMobileUI() && typeof _mobInPopstate !== 'undefined' && !_mobInPopstate && history.state && history.state.muxLayer === 'reader') {
+    try { history.back(); } catch (_) {}
+  }
 }
 function toggleRightPanel() {
   if (rightPanelOpen) closeRightPanel();

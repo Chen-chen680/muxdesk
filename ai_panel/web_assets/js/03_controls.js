@@ -237,8 +237,8 @@ function dismissOptimisticMsg() {
   lastTranscriptSig = '';
   if (activeTab === 'transcript') fetchTranscript(true);
 }
-async function sendApprove(dec){ const p=currentPane(); if(!p)return; await apiCmd('approve',{target:p.pane_id,decision:dec}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
-async function sendCancel(){ const p=currentPane(); if(!p)return; await apiCmd('cancel',{target:p.pane_id}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
+async function sendApprove(dec){ const p=currentPane(); if(!p)return; if(typeof haptic==='function')haptic(12); await apiCmd('approve',{target:p.pane_id,decision:dec}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
+async function sendCancel(){ const p=currentPane(); if(!p)return; if(typeof haptic==='function')haptic(12); await apiCmd('cancel',{target:p.pane_id}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
 async function sendKey(k, silent){ const p=currentPane(); if(!p)return; await apiCmd('send_key',{target:p.pane_id,key:k},null,!!silent); setTimeout(()=>fetchTail(false),180); }
 async function toggleMute(){ const p=currentPane(); if(!p)return; await apiCmd(p.muted?'unmute':'mute',{target:p.session}); fetchPanes(); }
 let editingQueueId = 0;
@@ -437,14 +437,14 @@ function parseInteractivePromptClient(rawText) {
     if (st.length >= 20 && /^[─━═\-]+$/.test(st)) { block = win.slice(i + 1); break; }
   }
   const blockText = block.join('\n');
-  const hasHint = /↑\s*\/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*\/\s*→\s+to\s+(?:adjust|change|select|cycle)|enter to (?:confirm|submit|select)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model/i.test(blockText);
+  const hasHint = /↑\s*\/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*\/\s*→\s+to\s+(?:adjust|change|select|cycle)|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model/i.test(blockText);
   if (!hasHint && !/do you trust the contents of this project|do you want to (?:proceed|continue|run|allow)/i.test(blockText)) return null;
   let title = '', question = '', hint = '', hasSubmit = false, hasLr = /←\s*\/\s*→|left\/right/i.test(blockText), multi = false, cursorIdx = -1;
   const options = [];
   const optRe = /^\s*([❯>›])?\s*(\d+)\.\s*(\[[\s✔✓xX]\])?\s*(.+)$/;
   const submitRe = /^\s*([❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$/i;
   const trustRe = /^\s*([❯>›])?\s*((?:Yes,.*|No,.*))$/i;
-  const hintRe = /↑\s*\/\s*↓|←\s*\/\s*→|enter to (?:confirm|submit|select)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm/i;
+  const hintRe = /↑\s*\/\s*↓|←\s*\/\s*→|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm/i;
   const titleRe = /^\s*((?:Ask\s*[·•]\s*Question\s+\d+|Select\s+model|Choose\s+(?:the\s+)?(?:default\s+)?model).*?)\s*$/i;
   let curParts = [];
   const flush = () => {
@@ -486,7 +486,17 @@ function parseInteractivePromptClient(rawText) {
       }
     }
   }
-  if (!options.length) return null;
+  if (!options.length) {
+    if (hint && /\b(?:enter|return)\s+to\s+(?:continue|proceed|confirm|acknowledge|dismiss)\b/i.test(hint) && !/esc to interrupt/i.test(blockText)) {
+      const msgLines = block.map(l => l.trim()).filter(l => l && !hintRe.test(l));
+      const ackOpts = [{ num: 1, label: '继续 (Enter)', key: 'enter', checked: false, selected: true }];
+      if (/\besc\s+to\s+(?:cancel|exit|dismiss|go back)\b/i.test(hint)) {
+        ackOpts.push({ num: 2, label: '取消 (Esc)', key: 'esc', checked: false, selected: false });
+      }
+      return { kind: 'ack', title: '等待确认继续', question: msgLines.join(' ').slice(0, 640), multi: false, has_submit: false, has_lr: false, cursor_idx: -1, options: ackOpts, hint };
+    }
+    return null;
+  }
   if (!multi && /多选|multiple/i.test(question)) multi = true;
   return { kind: /model/i.test(title) ? 'model_picker' : ((title || hasSubmit || multi) ? 'ask_question' : 'choice'), title: title || '等待选择', question, multi, has_submit: hasSubmit, has_lr: hasLr, cursor_idx: cursorIdx, options, hint };
 }
@@ -522,25 +532,23 @@ function renderInteractivePrompt(ip, ownerKey) {
   if (sig === lastInteractiveSig) { card.classList.toggle('open', canShow); return; }
   lastInteractiveSig = sig;
   const escKey = esc(boundKey);
+  const isAck = ip.kind === 'ack';
   const optsHtml = ip.options.map((o, i) => {
     const isFocused = ip.cursor_idx === i || o.selected;
-    const mark = ip.multi ? (o.checked ? '[✓]' : '[ ]') : `${o.num}.`;
-    return `<button type="button" class="ip-opt${o.checked?' checked':''}${isFocused?' focused':''}" onclick="chooseInteractiveOption(${i},'${escKey}')" title="点击选中/切换第 ${o.num} 项"><span class="ip-opt-mark">${isFocused?'❯ ':'  '}${esc(mark)}</span><span class="ip-opt-text">${esc(o.label)}</span></button>`;
+    const mark = isAck ? (o.key === 'esc' ? '⎋' : '↵') : (ip.multi ? (o.checked ? '[✓]' : '[ ]') : `${o.num}.`);
+    const tip = o.key ? `点击发送 ${o.key.toUpperCase()}` : `点击选中/切换第 ${o.num} 项`;
+    return `<button type="button" class="ip-opt${o.checked?' checked':''}${isFocused?' focused':''}" onclick="chooseInteractiveOption(${i},'${escKey}')" title="${esc(tip)}"><span class="ip-opt-mark">${isFocused&&!isAck?'❯ ':''}${esc(mark)}</span><span class="ip-opt-text">${esc(o.label)}</span></button>`;
   }).join('');
   const subBtn = ip.has_submit
     ? `<button type="button" class="btn btn-sm btn-primary" onclick="submitInteractivePrompt('${escKey}')">${ip.cursor_idx === ip.options.length ? '❯ ' : ''}提交 Submit</button>`
     : '';
+  const navKeyBtns = isAck
+    ? `<button type="button" class="kbtn" onclick="sendInteractiveKey('enter','${escKey}')" title="回车继续">Enter</button><button type="button" class="kbtn" onclick="sendInteractiveKey('esc','${escKey}')" title="取消">Esc</button>`
+    : `<button type="button" class="kbtn" onclick="sendInteractiveKey('up','${escKey}')" title="上移">↑</button><button type="button" class="kbtn" onclick="sendInteractiveKey('down','${escKey}')" title="下移">↓</button>${ip.has_lr ? `<button type="button" class="kbtn" onclick="sendInteractiveKey('left','${escKey}')" title="左/降低强度">←</button><button type="button" class="kbtn" onclick="sendInteractiveKey('right','${escKey}')" title="右/提高强度">→</button>` : ''}<button type="button" class="kbtn" onclick="sendInteractiveKey('space','${escKey}')" title="空格切换">Space</button><button type="button" class="kbtn" onclick="sendInteractiveKey('enter','${escKey}')" title="回车确认">Enter</button><button type="button" class="kbtn" onclick="sendInteractiveKey('esc','${escKey}')" title="取消">Esc</button>`;
   card.innerHTML = `<div class="ip-inner">
     <div class="ip-head">
       <span class="ip-title"><span class="dot waiting_input"></span>${esc(ip.title || '等待选择')}${ip.multi?' · 可多选':''}</span>
-      <div class="row" style="gap:4px">
-        <button type="button" class="kbtn" onclick="sendInteractiveKey('up','${escKey}')" title="上移">↑</button>
-        <button type="button" class="kbtn" onclick="sendInteractiveKey('down','${escKey}')" title="下移">↓</button>
-        ${ip.has_lr ? `<button type="button" class="kbtn" onclick="sendInteractiveKey('left','${escKey}')" title="左/降低强度">←</button><button type="button" class="kbtn" onclick="sendInteractiveKey('right','${escKey}')" title="右/提高强度">→</button>` : ''}
-        <button type="button" class="kbtn" onclick="sendInteractiveKey('space','${escKey}')" title="空格切换">Space</button>
-        <button type="button" class="kbtn" onclick="sendInteractiveKey('enter','${escKey}')" title="回车确认">Enter</button>
-        <button type="button" class="kbtn" onclick="sendInteractiveKey('esc','${escKey}')" title="取消">Esc</button>
-      </div>
+      <div class="row" style="gap:4px">${navKeyBtns}</div>
     </div>
     ${ip.question ? `<div class="ip-q">${esc(ip.question)}</div>` : ''}
     <div class="ip-opts">${optsHtml}</div>
@@ -591,6 +599,11 @@ async function chooseInteractiveOption(idx, ownerKey) {
   if (ownerKey && ownerKey !== p.remote_key) return;
   const ip = currentInteractivePrompt;
   if (!ip.options || idx < 0 || idx >= ip.options.length) return;
+  if (ip.options[idx].key) {
+    if (typeof haptic === 'function') haptic(12);
+    await sendKeySeq([String(ip.options[idx].key)], p.remote_key);
+    return;
+  }
   if (ip.cursor_idx >= 0) {
     const delta = idx - ip.cursor_idx;
     const keys = [];
@@ -1108,6 +1121,7 @@ sendTa.addEventListener('keydown', (e) => {
     }
   }
   if (e.key === 'Enter' && !e.shiftKey) {
+    if (typeof isTouchPhone === 'function' && isTouchPhone()) return;
     e.preventDefault();
     sendPrompt();
   }

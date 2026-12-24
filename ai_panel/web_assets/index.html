@@ -110,6 +110,7 @@
       </div>
       <label class="chk"><input type="checkbox" id="includeAll" onchange="fetchPanes()"> 显示普通 tmux shell</label>
     </div>
+    <div class="ptr-banner" id="ptrBanner" aria-hidden="true">下拉刷新</div>
     <div class="list" id="sessionList"></div>
     <div class="aside-prompts" id="asidePrompts" style="display:none">
       <div class="aside-prompts-hdr" onclick="togglePromptsPanel()" title="展开/收起当前会话提问记录">
@@ -260,6 +261,7 @@
           </div>
           <div class="img-attach-strip" id="imgAttachStrip"></div>
           <div class="composer-row">
+            <button type="button" class="btn mob-quick-btn" id="mobQuickBtn" onclick="openMobQuickSheet()" title="快捷指令与按键">/</button>
             <textarea id="sendText" placeholder="支持 Markdown、粘贴/拖入图片（/、$ 调用命令）" title="Enter 发送，Shift+Enter 换行（自动续写列表），粘贴或拖入截图自动上传，Ctrl/Cmd+B/I/E/K 快捷排版，↑/↓ 召回历史"></textarea>
             <div class="composer-preview md-view" id="sendPreview" style="display:none" onclick="setMdPreview(false)" title="点击返回编辑"></div>
             <button class="btn btn-primary" onclick="sendPrompt()">发送</button>
@@ -283,6 +285,29 @@
           </div>
         </div>
       </div>
+      <!-- Mobile thumb-zone bottom navigation (hidden on desktop & while soft keyboard is open) -->
+      <nav class="mob-nav-bar" id="mobNavBar" aria-label="移动端视图切换">
+        <button type="button" class="mob-nav-btn active" data-mob-tab="transcript" onclick="mobNavGo('transcript')">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>对话</span>
+        </button>
+        <button type="button" class="mob-nav-btn" data-mob-tab="tail" onclick="mobNavGo('tail')">
+          <svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span>终端</span>
+        </button>
+        <button type="button" class="mob-nav-btn" data-mob-tab="git_diff" onclick="mobNavGo('git_diff')">
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
+          <span>改动</span>
+        </button>
+        <button type="button" class="mob-nav-btn" data-mob-tab="panel" onclick="mobNavGo('panel')">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="14" y1="3" x2="14" y2="21"/></svg>
+          <span>面板</span>
+        </button>
+        <button type="button" class="mob-nav-btn" data-mob-tab="more" onclick="mobNavGo('more')">
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
+          <span>更多</span>
+        </button>
+      </nav>
     </div>
   </section>
 
@@ -576,6 +601,30 @@
   <div class="img-lightbox-wrap"><img id="imgLightboxImg" alt="preview"></div>
   <div class="img-lightbox-path" id="imgLightboxPath"></div>
 </div></div>
+
+<div class="mob-sheet-bg" id="mobQuickSheet" onclick="onMobSheetBackdropClick(event,'mobQuickSheet')">
+  <div class="mob-sheet" role="dialog" aria-label="快捷指令与按键">
+    <div class="mp-handle"></div>
+    <div class="mob-sheet-hdr"><span>快捷指令与按键</span><button type="button" class="btn btn-sm btn-ghost" onclick="closeMobSheet('mobQuickSheet')">✕</button></div>
+    <div id="mobQuickSheetBody" class="mob-sheet-body"></div>
+  </div>
+</div>
+
+<div class="mob-sheet-bg" id="mobCardSheet" onclick="onMobSheetBackdropClick(event,'mobCardSheet')">
+  <div class="mob-sheet" role="dialog" aria-label="会话快捷操作">
+    <div class="mp-handle"></div>
+    <div class="mob-sheet-hdr"><span id="mobCardSheetTitle">会话操作</span><button type="button" class="btn btn-sm btn-ghost" onclick="closeMobSheet('mobCardSheet')">✕</button></div>
+    <div id="mobCardSheetBody" class="mob-sheet-body"></div>
+  </div>
+</div>
+
+<div class="mob-sheet-bg" id="mobMoreSheet" onclick="onMobSheetBackdropClick(event,'mobMoreSheet')">
+  <div class="mob-sheet" role="dialog" aria-label="更多操作">
+    <div class="mp-handle"></div>
+    <div class="mob-sheet-hdr"><span>更多操作</span><button type="button" class="btn btn-sm btn-ghost" onclick="closeMobSheet('mobMoreSheet')">✕</button></div>
+    <div id="mobMoreSheetBody" class="mob-sheet-body"></div>
+  </div>
+</div>
 
 <div class="toast" id="toast"></div>
 

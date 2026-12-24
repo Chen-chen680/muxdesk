@@ -1669,3 +1669,52 @@
   .sk-mode-tag.term { color: var(--wait); border-color: rgba(217, 119, 6, .32); background: rgba(217, 119, 6, .09); }
   .sk-mode-tag.send { color: var(--accent); border-color: rgba(122, 162, 247, .32); background: var(--accent-soft); }
   .sk-usage { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); margin-left: 5px; }
+
+  /* ---- Composer image paste / drop / attach strip & lightbox ---- */
+  .composer-box.drag-over {
+    border-color: var(--accent) !important;
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  .img-attach-strip {
+    display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 10px 2px; border-bottom: 1px solid var(--border);
+  }
+  .img-attach-strip.open { display: flex; }
+  .img-chip {
+    position: relative; width: 68px; height: 68px; border-radius: 8px;
+    border: 1px solid var(--border-strong); background: var(--term-bg);
+    overflow: hidden; flex: 0 0 auto; cursor: zoom-in;
+  }
+  .img-chip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .img-chip.uploading img { opacity: .45; }
+  .img-chip.is-err { border-color: var(--err); }
+  .img-chip-state {
+    position: absolute; inset: auto 0 0 0; font-size: 9.5px; text-align: center;
+    background: rgba(0, 0, 0, .68); color: #f4f4f5; padding: 1px 2px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .img-chip-acts {
+    position: absolute; top: 3px; right: 3px; display: flex; gap: 3px;
+  }
+  .img-chip-btn {
+    width: 18px; height: 18px; border: none; border-radius: 50%;
+    background: rgba(0, 0, 0, .72); color: #fff; font-size: 11px; line-height: 1;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    padding: 0;
+  }
+  .img-chip-btn:hover { background: rgba(0, 0, 0, .92); }
+  .msg-imgs-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .msg-img-thumb {
+    width: 110px; max-height: 110px; border-radius: 8px; object-fit: cover;
+    border: 1px solid var(--border-strong); cursor: zoom-in; background: var(--term-bg);
+  }
+  .img-lightbox-wrap {
+    display: flex; align-items: center; justify-content: center;
+    max-height: 68vh; overflow: auto; background: var(--term-bg);
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px;
+  }
+  .img-lightbox-wrap img { max-width: 100%; max-height: 64vh; object-fit: contain; border-radius: 6px; }
+  .img-lightbox-path {
+    margin-top: 8px; font-size: 11.5px; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all;
+  }

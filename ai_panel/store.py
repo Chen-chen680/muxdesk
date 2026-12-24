@@ -433,6 +433,12 @@ class StateStore:
             )
             self._conn.commit()
 
+    def delete_node(self, node_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM nodes WHERE node_id = ?", (node_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def list_nodes_meta(self) -> List[Dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM nodes ORDER BY node_id ASC").fetchall()

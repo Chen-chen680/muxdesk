@@ -9,6 +9,8 @@ central ai-panel Web console (outbound HTTP only — no open ports needed):
 """
 
 import argparse
+import base64
+import binascii
 import glob
 import hashlib
 import json
@@ -25,7 +27,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-AGENT_VERSION = "0.3.1"
+AGENT_VERSION = "0.3.2"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -1490,6 +1492,56 @@ class RemoteAgent:
                 "dir_count": len(dirs), "file_count": len(files),
                 "truncated": (len(dirs) > 300 or len(files) > 150),
             }
+
+        if cmd == "save_image":
+            b64 = str(args.get("data_b64") or "").strip()
+            req_name = str(args.get("name") or "").strip()
+            if not b64 or len(b64) > (8 * 1024 * 1024 * 4 // 3) + 1024:
+                return {"ok": False, "error": "invalid or oversized image payload"}
+            try:
+                raw_img = base64.b64decode(b64, validate=True)
+            except (binascii.Error, ValueError):
+                return {"ok": False, "error": "invalid base64 image"}
+            if not raw_img or len(raw_img) > 8 * 1024 * 1024:
+                return {"ok": False, "error": "image empty or exceeds 8MB"}
+            ext = ""
+            if raw_img.startswith(b"\x89PNG\r\n\x1a\n"):
+                ext = "png"
+            elif raw_img.startswith(b"\xff\xd8\xff"):
+                ext = "jpg"
+            elif raw_img.startswith(b"GIF87a") or raw_img.startswith(b"GIF89a"):
+                ext = "gif"
+            elif raw_img.startswith(b"RIFF") and len(raw_img) >= 12 and raw_img[8:12] == b"WEBP":
+                ext = "webp"
+            if not ext:
+                return {"ok": False, "error": "unsupported image magic bytes"}
+            up_dir = os.path.join(os.path.expanduser("~"), ".cache", "muxdesk", "uploads")
+            os.makedirs(up_dir, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(up_dir, 0o700)
+            except OSError:
+                pass
+            safe_re = re.compile(r"^img_[0-9]+_[0-9a-f]{8,16}\.(png|jpg|webp|gif)$")
+            if req_name and safe_re.match(req_name) and req_name.endswith("." + ext):
+                fn = req_name
+            else:
+                fn = "img_{}_{}.{}".format(int(time.time() * 1000), uuid.uuid4().hex[:12], ext)
+            dst = os.path.join(up_dir, fn)
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw_img)
+            # Prune files older than 7 days
+            now_t = time.time()
+            try:
+                for old_nm in os.listdir(up_dir):
+                    if not safe_re.match(old_nm):
+                        continue
+                    old_fp = os.path.join(up_dir, old_nm)
+                    if now_t - os.path.getmtime(old_fp) > 7 * 86400:
+                        os.unlink(old_fp)
+            except OSError:
+                pass
+            return {"ok": True, "name": fn, "path": dst, "size": len(raw_img)}
 
         if cmd == "mkdir":
             raw_parent = str(args.get("parent", "") or args.get("path", "")).strip()

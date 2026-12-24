@@ -130,9 +130,12 @@ function openNodesModal() {
             ? `<button class="btn btn-sm btn-warn" style="margin-left:8px" onclick="copyUpgradeCmd()">复制升级命令</button>`
             : `<button class="btn btn-sm" style="margin-left:8px" onclick="upgradeRemoteNode('${esc(n.node_id)}')">升级到 v${esc(latestAgentVer)}</button>`)
         : '';
+      const delBtn = n.node_id !== 'local'
+        ? `<button type="button" class="btn btn-sm btn-danger" style="margin-left:6px" onclick="deleteRemoteNode('${esc(n.node_id)}',${n.online?'true':'false'})">删除</button>`
+        : '';
       return `<div class="node-row">
       <div><span class="dot ${n.online?'online':'offline'}"></span> <b>${esc(n.node_id)}</b> <span style="color:var(--muted);margin-left:6px">${esc(n.hostname)} (${esc(n.ip||'-')})${verTag}</span></div>
-      <div class="row" style="color:var(--muted)">pane: ${n.pane_count||0} · ${n.online?'在线':'离线'}${esc(seenAge)}${actBtn}</div></div>`;
+      <div class="row" style="color:var(--muted);gap:4px">pane: ${n.pane_count||0} · ${n.online?'在线':'离线'}${esc(seenAge)}${actBtn}${delBtn}</div></div>`;
     }).join('');
     document.getElementById('agentCmdBox').textContent =
       `curl -sS ${hubUrl}/agent/ai_panel_agent.py -o ai_panel_agent.py\nnohup python3 ai_panel_agent.py --hub ${hubUrl} --token ${agentToken} --node "$(hostname -s)" > agent.log 2>&1 &`;
@@ -160,6 +163,24 @@ function copyUpgradeCmd() {
 async function upgradeRemoteNode(nodeId) {
   const d = await apiCmd('self_update', {}, nodeId);
   if (d && d.ok) { toast(`已触发 ${nodeId} 自动升级，约 3 秒后重连`); setTimeout(() => { fetchNodes(); openNodesModal(); }, 3500); }
+}
+async function deleteRemoteNode(nodeId, isOnline) {
+  if (!nodeId || nodeId === 'local') return;
+  const tip = isOnline
+    ? `确定删除在线节点「${nodeId}」？\n（提示：若该机器上的 ai_panel_agent.py 仍在运行，下次心跳会自动重新上线。）`
+    : `确定从节点列表永久删除离线节点「${nodeId}」？`;
+  if (!confirm(tip)) return;
+  const res = await apiPostJson('/api/nodes/delete', { node_id: nodeId });
+  if (res && res.ok) {
+    toast(res.message || `已删除节点 ${nodeId}`);
+    const nf = document.getElementById('nodeFilter');
+    if (nf && nf.value === nodeId) nf.value = 'all';
+    if (selectedKey && selectedKey.startsWith(nodeId + '::')) selectedKey = null;
+    await Promise.all([fetchNodes(), fetchPanes()]);
+    openNodesModal();
+  } else {
+    toast((res && res.error) || '删除节点失败', true);
+  }
 }
 function copyA2aCmd() { copyText(document.getElementById('a2aCmdBox').textContent, '已复制 A2A 示例'); }
 
@@ -371,6 +392,7 @@ function selectPane(key) {
     }
     const artBtn = document.getElementById('artifactBtn');
     if (artBtn) artBtn.style.display = (p.tool === 'agy' || p.tool === 'claude') ? 'inline-flex' : 'none';
+    if (typeof renderImgAttachStrip === 'function') renderImgAttachStrip();
     // Smart unified default view: reading-first Markdown chat for Codex, Claude, AND agy on ALL nodes!
     // Auto-open terminal when waiting for approval / trust prompt so user can confirm immediately.
     const preferChat = ['codex', 'claude', 'agy'].includes(p.tool) && p.status !== 'waiting_input';
@@ -770,15 +792,34 @@ async function fetchTranscript(manual) {
     const favBtn = m.text ? `<button class="msg-copy msg-fav${favActive?' active':''}" onclick="toggleMsgBookmark(${mid},'${esc(m.role)}','${esc(m.ts||'')}',this)" title="${favActive?'取消收藏':'收藏此条消息'}">${favActive?'★ 已收藏':'☆ 收藏'}</button>` : '';
     const footHtml = m.text ? `<div class="msg-foot">${ts ? `<span>${esc(ts)}</span>` : ''}${favBtn}<button class="msg-copy" onclick="copyText(msgCopyStore[${mid}],'已复制')">复制</button></div>` : '';
     const msgIdAttr = isUser ? ` id="umsg_${idx}" data-msg-idx="${idx}"` : '';
-    return `<div${msgIdAttr} class="msg-card${isUser?' user':''}">${toolHtml}${wrappedBody}${footHtml}</div>`;
+    let userImgsHtml = '';
+    if (isUser && m.text) {
+      const seenImgs = new Set();
+      const imgRe = /(?:\/[^\s'"]+\/)?(img_[0-9]+_[0-9a-f]{8,16}\.(?:png|jpg|webp|gif))/gi;
+      let im;
+      const thumbs = [];
+      while ((im = imgRe.exec(m.text)) !== null) {
+        const fn = im[1];
+        if (seenImgs.has(fn)) continue;
+        seenImgs.add(fn);
+        const fullP = im[0];
+        const mime = fn.endsWith('.jpg') ? 'image/jpeg' : (fn.endsWith('.webp') ? 'image/webp' : (fn.endsWith('.gif') ? 'image/gif' : 'image/png'));
+        thumbs.push(`<img class="msg-img-thumb" src="/api/uploads/${esc(fn)}" alt="${esc(fn)}" loading="lazy" onclick="openImgLightbox('/api/uploads/${esc(fn)}','${esc(fn)}','${esc(fullP)}','${mime}')" onerror="this.style.display='none'">`);
+      }
+      if (thumbs.length) userImgsHtml = `<div class="msg-imgs-row">${thumbs.join('')}</div>`;
+    }
+    return `<div${msgIdAttr} class="msg-card${isUser?' user':''}">${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`;
   }).join('');
 
   let optHtml = '';
   if (optActive) {
     const isOptErr = optimisticMsg.state === 'error';
+    const optImgs = Array.isArray(optimisticMsg.images) && optimisticMsg.images.length
+      ? `<div class="msg-imgs-row">${optimisticMsg.images.map(im => `<img class="msg-img-thumb" src="${esc(im.url)}" alt="${esc(im.name||'image')}" onclick="openImgLightbox('${esc(im.url)}','${esc(im.name||'image')}','${esc(im.path||'')}','${esc(im.mime||'image/png')}')">`).join('')}</div>`
+      : '';
     optHtml = isOptErr
-      ? `<div class="msg-card user optimistic is-err"><div class="md-view">${renderMarkdownRich(optimisticMsg.text, true)}</div><div class="msg-opt-row"><span class="msg-opt-tag">发送失败：${esc(optimisticMsg.errMsg || '请检查网络或会话状态')}</span><button type="button" class="btn btn-sm" onclick="retryOptimisticSend()">重试</button><button type="button" class="btn btn-sm btn-ghost" onclick="dismissOptimisticMsg()">忽略</button></div></div>`
-      : `<div class="msg-card user optimistic"><div class="md-view">${renderMarkdownRich(optimisticMsg.text, true)}</div><div class="msg-opt-tag">${esc(optimisticMsg.state || '已发送，等待响应…')}</div></div>`;
+      ? `<div class="msg-card user optimistic is-err">${optImgs}<div class="md-view">${renderMarkdownRich(optimisticMsg.text, true)}</div><div class="msg-opt-row"><span class="msg-opt-tag">发送失败：${esc(optimisticMsg.errMsg || '请检查网络或会话状态')}</span><button type="button" class="btn btn-sm" onclick="retryOptimisticSend()">重试</button><button type="button" class="btn btn-sm btn-ghost" onclick="dismissOptimisticMsg()">忽略</button></div></div>`
+      : `<div class="msg-card user optimistic">${optImgs}<div class="md-view">${renderMarkdownRich(optimisticMsg.text, true)}</div><div class="msg-opt-tag">${esc(optimisticMsg.state || '已发送，等待响应…')}</div></div>`;
   }
 
   let actHtml = '';

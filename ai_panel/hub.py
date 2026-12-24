@@ -156,6 +156,32 @@ class NodeHub:
             return {"ok": False, "error": "remote node '{}' timed out on '{}'".format(node_id, cmd)}
         return rpc.result or {"ok": False, "error": "empty remote result"}
 
+    def delete_node(self, node_id: str) -> Dict[str, Any]:
+        nid = str(node_id or "").strip()
+        if not nid or nid == "local":
+            return {"ok": False, "error": "不能删除 local 或空节点"}
+        existed = False
+        with self._lock:
+            if nid in self._nodes:
+                self._nodes.pop(nid, None)
+                existed = True
+            q = self._queues.pop(nid, None)
+            if q:
+                while q:
+                    rpc = q.popleft()
+                    rpc.result = {"ok": False, "error": "node '{}' deleted".format(nid)}
+                    rpc.event.set()
+            cond = self._conds.pop(nid, None)
+            if cond is not None:
+                cond.notify_all()
+        db_deleted = False
+        if self.store is not None and hasattr(self.store, "delete_node"):
+            db_deleted = bool(self.store.delete_node(nid))
+        deleted = existed or db_deleted
+        if not deleted:
+            return {"ok": False, "error": "节点不存在: {}".format(nid)}
+        return {"ok": True, "deleted": True, "node_id": nid}
+
     def list_nodes(self) -> List[Dict[str, Any]]:
         now = time.time()
         out: List[Dict[str, Any]] = []
@@ -167,6 +193,7 @@ class NodeHub:
                         "node_id": nid,
                         "hostname": info.get("hostname", ""),
                         "ip": info.get("ip", ""),
+                        "version": info.get("version", ""),
                         "online": online,
                         "last_seen": info.get("last_seen", 0.0),
                         "pane_count": len(info.get("panes") or []),

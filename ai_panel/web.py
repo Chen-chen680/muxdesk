@@ -1,5 +1,6 @@
 """Authenticated HTTP Web console server + multi-node Hub API for ai-panel."""
 
+import base64
 import gzip
 import hashlib
 import hmac
@@ -16,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from . import a2a
+from . import uploads
 from .config import PROJECT_ROOT
 from .hub import NodeHub
 from .router import CommandRouter
@@ -192,6 +194,7 @@ _REMOTE_ALLOWED_COMMANDS = {
     "cli_status",
     "switch_model",
     "switch_effort",
+    "save_image",
     "self_update",
 }
 
@@ -207,6 +210,11 @@ class WebConsoleServer:
         self.router = router
         self.store = router.store
         self.hub = NodeHub(store=router.store)
+        db_p = getattr(router.store, "db_path", "") if router.store is not None else ""
+        if db_p and os.path.isabs(db_p):
+            self.uploads_dir = os.path.join(os.path.dirname(db_p), "uploads")
+        else:
+            self.uploads_dir = uploads.default_uploads_dir()
         self.local_hostname = socket.gethostname()
         try:
             self.local_ip = socket.gethostbyname(self.local_hostname)
@@ -361,12 +369,12 @@ class WebConsoleServer:
                     return False
                 return hmac.compare_digest(tok, app.agent_token)
 
-            def _read_json(self) -> Optional[Dict[str, Any]]:
+            def _read_json(self, max_bytes: int = 4 * 1024 * 1024) -> Optional[Dict[str, Any]]:
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
                     return None
-                if length > 4 * 1024 * 1024:
+                if length > max_bytes:
                     return None
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
@@ -712,6 +720,21 @@ class WebConsoleServer:
                     self._send_json(200, {"ok": True, "bookmarks": items})
                     return
 
+                if path.startswith("/api/uploads/"):
+                    img_name = path[len("/api/uploads/"):].strip()
+                    raw_img, mime, err = uploads.read_uploaded_image(img_name, app.uploads_dir)
+                    if err or raw_img is None:
+                        self._send_json(404, {"ok": False, "error": err or "image not found"})
+                        return
+                    self._send_bytes(
+                        200,
+                        raw_img,
+                        mime,
+                        extra_headers=[("Content-Disposition", 'inline; filename="{}"'.format(img_name))],
+                        cache_control="private, max-age=86400",
+                    )
+                    return
+
                 if path == "/api/events_stream":
                     # Lightweight Server-Sent Events (SSE) push channel (pure stdlib).
                     self.send_response(200)
@@ -909,6 +932,67 @@ class WebConsoleServer:
                             del clean["pinned_keys"]
                     prefs = app.store.set_user_prefs(user, clean) if app.store is not None else clean
                     self._send_json(200, {"ok": True, "prefs": prefs})
+                    return
+
+                if path == "/api/nodes/delete":
+                    data = self._read_json()
+                    if not isinstance(data, dict):
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+                    nid = str(data.get("node_id") or data.get("node") or "").strip()
+                    res = app.hub.delete_node(nid)
+                    if res.get("ok"):
+                        app._invalidate_state_snapshot()
+                        res["message"] = "已删除节点 {}".format(nid)
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/upload_image":
+                    data = self._read_json(max_bytes=12 * 1024 * 1024)
+                    if not isinstance(data, dict):
+                        self._send_json(400, {"ok": False, "error": "invalid json or image too large (max 8MB)"})
+                        return
+                    raw_img, ext, mime, err = uploads.decode_image_payload(
+                        data_url=str(data.get("data_url") or ""),
+                        data_b64=str(data.get("data_b64") or ""),
+                    )
+                    if err or raw_img is None:
+                        self._send_json(400, {"ok": False, "error": err or "invalid image"})
+                        return
+                    local_rec = uploads.save_image_bytes(raw_img, uploads_dir=app.uploads_dir)
+                    if not local_rec.get("ok"):
+                        self._send_json(400, local_rec)
+                        return
+                    node_id = str(data.get("node") or "local").strip() or "local"
+                    if node_id != "local":
+                        rem = app.hub.call_node(
+                            node_id,
+                            "save_image",
+                            {
+                                "name": local_rec["name"],
+                                "ext": ext,
+                                "data_b64": base64.b64encode(raw_img).decode("ascii"),
+                            },
+                            timeout_sec=25.0,
+                        )
+                        if not rem.get("ok"):
+                            rem_err = str(rem.get("error") or "远端节点保存图片失败")
+                            if "unknown command" in rem_err.lower() or "not supported" in rem_err.lower():
+                                rem_err = "远端节点版本较旧，请在「节点」弹窗升级至 v0.3.2 后再粘贴图片"
+                            self._send_json(400, {"ok": False, "error": rem_err})
+                            return
+                        self._send_json(200, {
+                            "ok": True,
+                            "node": node_id,
+                            "name": local_rec["name"],
+                            "path": rem.get("path") or local_rec["path"],
+                            "url": local_rec["url"],
+                            "mime": mime,
+                            "size": len(raw_img),
+                        })
+                        return
+                    local_rec["node"] = "local"
+                    self._send_json(200, local_rec)
                     return
 
                 if path == "/api/bookmarks":

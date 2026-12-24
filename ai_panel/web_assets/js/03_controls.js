@@ -176,19 +176,32 @@ function refreshActiveTab(){
 async function sendPrompt(){
   const p=currentPane(); if(!p)return;
   const ta=document.getElementById('sendText'), txt=ta.value;
-  if(!txt.trim()){toast('请输入指令',true);return;}
+  const curImgs = getCurPendingImgs();
+  if (curImgs.some(im => im.status === 'uploading')) { toast('图片上传中，请稍候…', true); return; }
+  if (curImgs.some(im => im.status === 'error')) { toast('存在上传失败的图片，请先移除或重试', true); return; }
+  if(!txt.trim() && !curImgs.length){toast('请输入指令或粘贴图片',true);return;}
   closeAc();
   const wantQueue = document.getElementById('queueSend').checked;
-  if (!wantQueue && handleSmartSlash(txt)) { pushPromptHistory(p.remote_key, txt); clearComposerDraft(p.remote_key); ta.value=''; setMdPreview(false); autoSizeComposer(); histIdx=-1; return; }
+  if (!wantQueue && !curImgs.length && handleSmartSlash(txt)) { pushPromptHistory(p.remote_key, txt); clearComposerDraft(p.remote_key); ta.value=''; setMdPreview(false); autoSizeComposer(); histIdx=-1; return; }
+  const readyImgs = curImgs.filter(im => im.status === 'ready' && im.path);
+  let payloadText = txt;
+  if (readyImgs.length) {
+    const imgLines = readyImgs.map(im => im.path).join('\n');
+    payloadText = txt.trim()
+      ? `请查看以下图片：\n${imgLines}\n\n${txt}`
+      : `请查看以下图片并回复：\n${imgLines}`;
+  }
+  const snapImgs = readyImgs.map(im => ({ url: im.url, name: im.name, path: im.path, mime: im.mime }));
   if (!wantQueue && activeTab === 'transcript') {
-    optimisticMsg = { key: p.remote_key, text: txt, ts: Date.now(), state: '发送中…', errMsg: '' };
+    optimisticMsg = { key: p.remote_key, text: txt || `（已发送 ${readyImgs.length} 张图片）`, images: snapImgs, payloadText, ts: Date.now(), state: '发送中…', errMsg: '' };
     lastTranscriptSig = '';
     fetchTranscript(true);
   }
-  const d=await apiCmd('send',{target:p.pane_id,text:txt,queue:wantQueue});
+  const d=await apiCmd('send',{target:p.pane_id,text:payloadText,queue:wantQueue});
   if(d&&d.ok){
-    pushPromptHistory(p.remote_key, txt);
+    pushPromptHistory(p.remote_key, txt || payloadText);
     clearComposerDraft(p.remote_key);
+    clearPendingImgs(p.remote_key);
     histIdx = -1; histDraft = ''; histItems = [];
     ta.value=''; setMdPreview(false); autoSizeComposer(); forceTailBottom=true;
     if(d.queued) {
@@ -205,7 +218,7 @@ async function sendPrompt(){
     else if(activeTab==='queue') renderQueueBox();
   } else {
     if (!wantQueue && activeTab === 'transcript') {
-      optimisticMsg = { key: p.remote_key, text: txt, ts: Date.now(), state: 'error', errMsg: (d && d.error) || '网络异常' };
+      optimisticMsg = { key: p.remote_key, text: txt || `（${readyImgs.length} 张图片）`, images: snapImgs, payloadText, ts: Date.now(), state: 'error', errMsg: (d && d.error) || '网络异常' };
       lastTranscriptSig = '';
       fetchTranscript(true);
     } else {
@@ -214,9 +227,9 @@ async function sendPrompt(){
   }
 }
 function retryOptimisticSend() {
-  if (!optimisticMsg || !optimisticMsg.text) return;
+  if (!optimisticMsg) return;
   const ta = document.getElementById('sendText');
-  if (ta) { ta.value = optimisticMsg.text; autoSizeComposer(); }
+  if (ta && optimisticMsg.text && !optimisticMsg.text.startsWith('（')) { ta.value = optimisticMsg.text; autoSizeComposer(); }
   sendPrompt();
 }
 function dismissOptimisticMsg() {
@@ -743,11 +756,229 @@ sendTa.addEventListener('input', () => {
   const rk = selectedKey, val = sendTa.value;
   draftSaveTimer = setTimeout(() => { saveComposerDraft(rk, val); renderList(); }, 200);
 });
+/* ---- Composer image paste / drag-drop / pick / copy / lightbox ---- */
+const _MAX_PENDING_IMGS = 4;
+const _MAX_IMG_BYTES = 8 * 1024 * 1024;
+const pendingImagesMap = {}; // remote_key -> [{ id, name, path, url, previewUrl, mime, size, status, err }]
+let activeLightboxImg = null;
+
+function getCurPendingImgs(keyOverride) {
+  const k = keyOverride || selectedKey;
+  if (!k) return [];
+  if (!Array.isArray(pendingImagesMap[k])) pendingImagesMap[k] = [];
+  return pendingImagesMap[k];
+}
+function clearPendingImgs(key) {
+  if (!key) return;
+  delete pendingImagesMap[key];
+  if (key === selectedKey) renderImgAttachStrip();
+}
+function renderImgAttachStrip() {
+  const strip = document.getElementById('imgAttachStrip');
+  if (!strip) return;
+  const list = getCurPendingImgs();
+  if (!list.length) { strip.classList.remove('open'); strip.innerHTML = ''; return; }
+  strip.classList.add('open');
+  strip.innerHTML = list.map(im => {
+    const src = im.url || im.previewUrl || '';
+    const cls = im.status === 'uploading' ? ' uploading' : (im.status === 'error' ? ' is-err' : '');
+    const stateLbl = im.status === 'uploading' ? '上传中…' : (im.status === 'error' ? '失败' : (im.size ? fmtBytes(im.size) : ''));
+    const canView = src && im.status !== 'error';
+    const clickAct = canView
+      ? `openImgLightbox('${esc(src)}','${esc(im.name||'image')}','${esc(im.path||'')}','${esc(im.mime||'image/png')}')`
+      : '';
+    return `<div class="img-chip${cls}" title="${esc(im.err || im.path || im.name || '图片')}">`
+      + (src ? `<img src="${esc(src)}" alt="attachment" onclick="${clickAct}">` : '')
+      + `<div class="img-chip-acts"><button type="button" class="img-chip-btn" onclick="removePendingImg('${esc(im.id)}',event)" title="移除">×</button></div>`
+      + (stateLbl ? `<div class="img-chip-state">${esc(stateLbl)}</div>` : '')
+      + `</div>`;
+  }).join('');
+}
+function removePendingImg(id, ev) {
+  if (ev) ev.stopPropagation();
+  const list = getCurPendingImgs();
+  const idx = list.findIndex(x => x.id === id);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+    renderImgAttachStrip();
+  }
+}
+function pickImageFiles() {
+  const p = currentPane();
+  if (!p) { toast('请先选择一个会话', true); return; }
+  const inp = document.getElementById('imgFileInput');
+  if (inp) { inp.value = ''; inp.click(); }
+}
+function onImgFilePicked(ev) {
+  const files = ev && ev.target && ev.target.files ? Array.from(ev.target.files) : [];
+  if (files.length) handleImageFiles(files);
+}
+function handleImageFiles(files) {
+  const p = currentPane();
+  if (!p) { toast('请先选择一个会话', true); return; }
+  const imgFiles = files.filter(f => f && (String(f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(f.name || '')));
+  if (!imgFiles.length) return;
+  const list = getCurPendingImgs(p.remote_key);
+  let avail = _MAX_PENDING_IMGS - list.length;
+  if (avail <= 0) { toast(`单次最多附加 ${_MAX_PENDING_IMGS} 张图片`, true); return; }
+  for (const file of imgFiles.slice(0, avail)) {
+    if (file.size > _MAX_IMG_BYTES) { toast(`图片「${file.name || '截图'}」超过 8MB 上限`, true); continue; }
+    uploadOneImage(file, p);
+  }
+}
+function uploadOneImage(file, pane) {
+  const key = pane.remote_key;
+  const id = 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+  const item = {
+    id, name: file.name || 'clipboard.png', path: '', url: '', previewUrl: '',
+    mime: file.type || 'image/png', size: file.size || 0, status: 'uploading', err: '',
+  };
+  getCurPendingImgs(key).push(item);
+  if (key === selectedKey) renderImgAttachStrip();
+
+  const reader = new FileReader();
+  reader.onerror = () => {
+    item.status = 'error'; item.err = '读取图片失败';
+    if (key === selectedKey) renderImgAttachStrip();
+    toast('读取图片失败', true);
+  };
+  reader.onload = async () => {
+    const dataUrl = String(reader.result || '');
+    item.previewUrl = dataUrl;
+    if (key === selectedKey) renderImgAttachStrip();
+    try {
+      const res = await fetch('/api/upload_image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ai-panel' },
+        body: JSON.stringify({ node: pane.node_id, target: pane.pane_id, filename: item.name, data_url: dataUrl }),
+      });
+      if (res.status === 401) { window.location.href = '/login'; return; }
+      const d = await res.json();
+      if (!res.ok || !d || !d.ok) {
+        item.status = 'error'; item.err = (d && d.error) || '上传失败';
+        toast(item.err, true);
+      } else {
+        item.status = 'ready';
+        item.name = d.name || item.name;
+        item.path = d.path || '';
+        item.url = d.url || '';
+        item.mime = d.mime || item.mime;
+        item.size = d.size || item.size;
+        toast('图片已就绪，点击发送即可交给 Agent');
+      }
+    } catch (_) {
+      item.status = 'error'; item.err = '网络请求失败';
+      toast('图片上传失败，请检查网络', true);
+    }
+    if (key === selectedKey) renderImgAttachStrip();
+  };
+  reader.readAsDataURL(file);
+}
+function openImgLightbox(url, name, path, mime) {
+  activeLightboxImg = { url: url || '', name: name || 'image', path: path || '', mime: mime || 'image/png' };
+  const img = document.getElementById('imgLightboxImg');
+  const nm = document.getElementById('imgLightboxName');
+  const pt = document.getElementById('imgLightboxPath');
+  if (img) img.src = url || '';
+  if (nm) nm.textContent = name || '图片预览';
+  if (pt) pt.textContent = path || '';
+  document.getElementById('imgLightboxModal').classList.add('open');
+}
+async function copyImageFromUrl(url, mime) {
+  if (!url) return;
+  if (!window.isSecureContext || typeof ClipboardItem === 'undefined' || !navigator.clipboard || !navigator.clipboard.write) {
+    toast('当前 HTTP 环境限制写入剪贴板图片，请右键图片选择「复制图片」或使用 HTTPS/localhost', true);
+    return;
+  }
+  try {
+    const resp = await fetch(url);
+    const blob = await resp.blob();
+    let pngBlob = blob;
+    if (blob.type !== 'image/png') {
+      pngBlob = await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          const cv = document.createElement('canvas');
+          cv.width = img.naturalWidth || img.width;
+          cv.height = img.naturalHeight || img.height;
+          cv.getContext('2d').drawImage(img, 0, 0);
+          cv.toBlob(b => b ? resolve(b) : reject(new Error('toBlob failed')), 'image/png');
+        };
+        img.onerror = reject;
+        img.src = URL.createObjectURL(blob);
+      });
+    }
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+    toast('已复制图片到剪贴板');
+  } catch (_) {
+    toast('复制图片失败，请右键图片选择「复制图片」', true);
+  }
+}
+function copyLightboxImage() {
+  if (activeLightboxImg) copyImageFromUrl(activeLightboxImg.url, activeLightboxImg.mime);
+}
+function copyLightboxPath() {
+  if (activeLightboxImg && activeLightboxImg.path) copyText(activeLightboxImg.path, '已复制图片路径');
+}
+function openLightboxOrig() {
+  if (activeLightboxImg && activeLightboxImg.url) window.open(activeLightboxImg.url, '_blank', 'noopener');
+}
+
+(function bindComposerDrop(){
+  const box = document.querySelector('.composer-box');
+  if (!box) return;
+  let dragDepth = 0;
+  box.addEventListener('dragenter', (e) => {
+    const dt = e.dataTransfer;
+    if (!dt || !Array.from(dt.types || []).includes('Files')) return;
+    e.preventDefault(); dragDepth++; box.classList.add('drag-over');
+  });
+  box.addEventListener('dragover', (e) => {
+    const dt = e.dataTransfer;
+    if (!dt || !Array.from(dt.types || []).includes('Files')) return;
+    e.preventDefault();
+  });
+  box.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) box.classList.remove('drag-over');
+  });
+  box.addEventListener('drop', (e) => {
+    dragDepth = 0; box.classList.remove('drag-over');
+    const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    const hasImg = files.some(f => f && (String(f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(f.name || '')));
+    if (hasImg) { e.preventDefault(); handleImageFiles(files); }
+  });
+})();
+
 sendTa.addEventListener('paste', (e) => {
-  const s = sendTa.selectionStart || 0, end = sendTa.selectionEnd || 0;
-  if (s === end) return;
   const cd = e.clipboardData || window.clipboardData;
   if (!cd) return;
+  // 1) Check clipboard for pasted image files / screenshots first.
+  const imgFiles = [];
+  if (cd.items && cd.items.length) {
+    for (let i = 0; i < cd.items.length; i++) {
+      const it = cd.items[i];
+      if (it && it.kind === 'file' && String(it.type || '').startsWith('image/')) {
+        const f = it.getAsFile();
+        if (f) imgFiles.push(f);
+      }
+    }
+  }
+  if (!imgFiles.length && cd.files && cd.files.length) {
+    for (let i = 0; i < cd.files.length; i++) {
+      const f = cd.files[i];
+      if (f && String(f.type || '').startsWith('image/')) imgFiles.push(f);
+    }
+  }
+  if (imgFiles.length) {
+    e.preventDefault();
+    handleImageFiles(imgFiles);
+    return;
+  }
+  // 2) Existing smart URL-over-selection Markdown link paste.
+  const s = sendTa.selectionStart || 0, end = sendTa.selectionEnd || 0;
+  if (s === end) return;
   const pasted = (cd.getData('text') || '').trim();
   if (/^https?:\/\/\S+$/i.test(pasted)) {
     const sel = sendTa.value.slice(s, end);

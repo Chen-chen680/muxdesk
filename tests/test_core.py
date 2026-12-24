@@ -1506,6 +1506,206 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 self.assertIn(c.get("mode"), valid_modes, "bad mode for {} {}".format(tool, c))
                 self.assertIn(c.get("cat"), valid_cats, "bad cat for {} {}".format(tool, c))
 
+    def test_image_upload_validation_serving_and_remote_proxy(self):
+        import base64
+        import urllib.request
+        import urllib.error
+        from http.cookiejar import CookieJar
+        from ai_panel import uploads
+        from ai_panel.web import WebConsoleServer, hash_password
+
+        # Minimal valid 1x1 PNG bytes
+        png_bytes = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        self.assertEqual(uploads.sniff_image_type(png_bytes), ("png", "image/png"))
+        self.assertIsNone(uploads.sniff_image_type(b"#!/bin/sh\necho nope\n"))
+        self.assertEqual(uploads.sniff_image_type(b"GIF89a\x01\x00\x01\x00\x00\x00"), ("gif", "image/gif"))
+        self.assertEqual(uploads.sniff_image_type(b"RIFF\x10\x00\x00\x00WEBPVP8 "), ("webp", "image/webp"))
+
+        tmpdir = tempfile.TemporaryDirectory()
+        store = StateStore(os.path.join(tmpdir.name, "state.db"))
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg["notifiers"]["tmux_message"]["enabled"] = False
+        cfg["notifiers"]["log_file"]["enabled"] = False
+        router = CommandRouter(cfg, store, Notifier(cfg, store))
+        srv = WebConsoleServer(
+            {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
+            router,
+        )
+        srv.start()
+        base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+        cj = CookieJar()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(cj),
+        )
+        try:
+            # Login
+            lreq = urllib.request.Request(
+                base + "/api/auth/login",
+                data=json.dumps({"username": "admin", "password": "pw123"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(lreq, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+
+            data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+
+            # Missing CSRF header -> 403
+            csrf_req = urllib.request.Request(
+                base + "/api/upload_image",
+                data=json.dumps({"node": "local", "data_url": data_url}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cctx:
+                opener.open(csrf_req, timeout=5)
+            self.assertEqual(cctx.exception.code, 403)
+
+            # Spoofed MIME with non-image bytes -> 400
+            bad_url = "data:image/png;base64," + base64.b64encode(b"not a real png file at all").decode("ascii")
+            breq = urllib.request.Request(
+                base + "/api/upload_image",
+                data=json.dumps({"node": "local", "data_url": bad_url}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as bctx:
+                opener.open(breq, timeout=5)
+            self.assertEqual(bctx.exception.code, 400)
+
+            # Valid local upload + serve + 0600 mode check
+            ureq = urllib.request.Request(
+                base + "/api/upload_image",
+                data=json.dumps({"node": "local", "data_url": data_url}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                method="POST",
+            )
+            with opener.open(ureq, timeout=5) as r:
+                ud = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(ud["ok"])
+                self.assertTrue(os.path.isfile(ud["path"]))
+                self.assertEqual(os.stat(ud["path"]).st_mode & 0o777, 0o600)
+                img_url = ud["url"]
+
+            with opener.open(base + img_url, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.headers.get("Content-Type"), "image/png")
+                self.assertEqual(r.read(), png_bytes)
+
+            # Traversal blocked
+            with self.assertRaises(urllib.error.HTTPError) as tctx:
+                opener.open(base + "/api/uploads/../state.db", timeout=5)
+            self.assertEqual(tctx.exception.code, 404)
+
+            # Remote node proxy forwards save_image and returns remote path
+            with mock.patch.object(
+                srv.hub,
+                "call_node",
+                return_value={"ok": True, "path": "/remote/cache/muxdesk/uploads/img_1_abcd1234.png"},
+            ) as mk_call:
+                rreq = urllib.request.Request(
+                    base + "/api/upload_image",
+                    data=json.dumps({"node": "gpu-01", "data_url": data_url}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                    method="POST",
+                )
+                with opener.open(rreq, timeout=5) as r:
+                    rd = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(rd["ok"])
+                    self.assertEqual(rd["path"], "/remote/cache/muxdesk/uploads/img_1_abcd1234.png")
+                    self.assertTrue(rd["url"].startswith("/api/uploads/"))
+                    self.assertEqual(mk_call.call_args[0][0], "gpu-01")
+                    self.assertEqual(mk_call.call_args[0][1], "save_image")
+        finally:
+            srv.stop()
+            store.close()
+            tmpdir.cleanup()
+
+    def test_hub_and_web_node_delete(self):
+        import urllib.request
+        import urllib.error
+        from http.cookiejar import CookieJar
+        from ai_panel.web import WebConsoleServer, hash_password
+
+        tmpdir = tempfile.TemporaryDirectory()
+        db_path = os.path.join(tmpdir.name, "state.db")
+        store = StateStore(db_path)
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg["notifiers"]["tmux_message"]["enabled"] = False
+        cfg["notifiers"]["log_file"]["enabled"] = False
+        router = CommandRouter(cfg, store, Notifier(cfg, store))
+        srv = WebConsoleServer(
+            {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
+            router,
+        )
+        srv.hub.heartbeat({"node_id": "stale-box", "hostname": "stale", "version": "0.2.4", "panes": []})
+        srv.start()
+        base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+        cj = CookieJar()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(cj),
+        )
+        try:
+            # Verify version field is exposed in list_nodes()
+            listed = [n for n in srv.hub.list_nodes() if n["node_id"] == "stale-box"]
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["version"], "0.2.4")
+
+            # Login
+            lreq = urllib.request.Request(
+                base + "/api/auth/login",
+                data=json.dumps({"username": "admin", "password": "pw123"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(lreq, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+
+            # Cannot delete without CSRF header
+            bad_csrf = urllib.request.Request(
+                base + "/api/nodes/delete",
+                data=json.dumps({"node_id": "stale-box"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(bad_csrf, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # Cannot delete 'local'
+            del_local = urllib.request.Request(
+                base + "/api/nodes/delete",
+                data=json.dumps({"node_id": "local"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as lctx:
+                opener.open(del_local, timeout=5)
+            self.assertEqual(lctx.exception.code, 400)
+
+            # Delete remote node and confirm it stays gone after Hub reload
+            del_ok = urllib.request.Request(
+                base + "/api/nodes/delete",
+                data=json.dumps({"node_id": "stale-box"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                method="POST",
+            )
+            with opener.open(del_ok, timeout=5) as r:
+                res = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(res["ok"] and res["deleted"])
+
+            self.assertEqual(srv.hub.list_nodes(), [])
+            hub_reloaded = NodeHub(store=store)
+            self.assertEqual(hub_reloaded.list_nodes(), [])
+        finally:
+            srv.stop()
+            store.close()
+            tmpdir.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

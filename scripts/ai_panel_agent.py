@@ -11,9 +11,13 @@ central ai-panel Web console (outbound HTTP only — no open ports needed):
 import argparse
 import base64
 import binascii
+import csv
+import datetime
 import glob
 import hashlib
+import io
 import json
+import math
 import os
 import re
 import shutil
@@ -26,8 +30,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
+from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.3"
+AGENT_VERSION = "0.3.4"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -993,6 +999,508 @@ def read_remote_transcript(tool, cwd, limit=80, pane_pid=0):
     return {"ok": True, "available": False, "tool": t, "messages": [], "message": "该工具暂无结构化对话记录，请切换到「终端」视图查看。"}
 
 
+# ---- Standalone structured data preview (mirrors ai_panel/data_preview.py) ----
+_DP_RAW = 131072
+_DP_STRUCT = 2 * 1024 * 1024
+_DP_XLSX = 20 * 1024 * 1024
+_DP_XML = 16 * 1024 * 1024
+_DP_ROWS = 300
+_DP_COLS = 60
+_DP_CELL = 1000
+_DP_SCAN = 10000
+_DP_SHEETS = 20
+_DP_JSON_PRETTY = 262144
+_DP_SENS_KEY = re.compile(r"^(?:api[_\-]?key|access[_\-]?token|auth[_\-]?token|secret[_\-]?key|app[_\-]?secret|password|passwd|cookie|token)$", re.I)
+_DP_MISS = {"", "-", "--", "—", "n/a", "na", "null", "none", "nan", "#n/a"}
+_DP_NUM = re.compile(r"^[+−\-]?[$¥€£]?\s*[\d,]+(?:\.\d+)?\s*%?$")
+_DP_COLREF = re.compile(r"^([A-Za-z]+)")
+_DP_DATE_IDS = set(range(14, 23)) | set(range(27, 37)) | {45, 46, 47} | set(range(50, 59))
+_DP_TIME_IDS = {18, 19, 20, 21, 45, 46, 47}
+_DP_OLE2 = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_DP_PREF_KEYS = ("rows", "items", "data", "records", "results", "list", "entries", "values")
+try:
+    csv.field_size_limit(min(csv.field_size_limit(), 1024 * 1024))
+except (ValueError, OverflowError):
+    pass
+
+
+def _dp_tag(t):
+    return t.rsplit("}", 1)[-1] if "}" in t else t
+
+
+def _dp_cap(v, n=_DP_CELL):
+    s = "" if v is None else str(v)
+    return s[:n] + "…" if len(s) > n else s
+
+
+def _dp_redact_obj(obj, d=0):
+    if d > 40:
+        return _dp_cap(repr(obj), 200)
+    if isinstance(obj, dict):
+        return {str(k): ("***REDACTED***" if (_DP_SENS_KEY.match(str(k)) and isinstance(v, str) and v) else _dp_redact_obj(v, d + 1)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_dp_redact_obj(x, d + 1) for x in obj]
+    return _redact_plain(obj) if isinstance(obj, str) else obj
+
+
+def _dp_decode(raw_b, trunc=False):
+    def _trim(b):
+        if not trunc:
+            return b
+        t = 0
+        while t < 3 and t < len(b) and (b[len(b) - 1 - t] & 0xC0) == 0x80:
+            t += 1
+        return b[: len(b) - 1 - t] if (t > 0 and t < len(b) and (b[len(b) - 1 - t] & 0x80)) else b
+    if raw_b.startswith(b"\xef\xbb\xbf"):
+        return _trim(raw_b).decode("utf-8-sig", errors="replace"), "utf-8-sig"
+    probe = _trim(raw_b[:65536]) if (trunc and len(raw_b) <= 65536) else raw_b[:65536]
+    try:
+        probe.decode("utf-8")
+        return _trim(raw_b).decode("utf-8", errors="replace"), "utf-8"
+    except UnicodeDecodeError:
+        try:
+            return raw_b.decode("gb18030", errors="replace"), "gb18030"
+        except Exception:
+            return raw_b.decode("utf-8", errors="replace"), "utf-8"
+
+
+def _dp_is_num(val):
+    s = (val or "").strip()
+    if not s or s.lower() in _DP_MISS or not _DP_NUM.match(s):
+        return False
+    c = s.replace(",", "").replace(" ", "").replace("−", "-")
+    for ch in ("$", "¥", "€", "£", "%"):
+        c = c.replace(ch, "")
+    try:
+        return math.isfinite(float(c))
+    except ValueError:
+        return False
+
+
+def _dp_num_cols(rows, cc):
+    out = []
+    for ci in range(cc):
+        ne = ok = 0
+        for r in rows[:120]:
+            cell = r[ci].strip() if ci < len(r) else ""
+            if not cell or cell.lower() in _DP_MISS:
+                continue
+            ne += 1
+            if _dp_is_num(cell):
+                ok += 1
+        out.append(bool(ne >= 1 and ok / float(ne) >= 0.8))
+    return out
+
+
+def _dp_finalize(raw_rows, total_r, total_c, fmt, file_trunc=False, delim="", enc=""):
+    if not raw_rows:
+        return {"format": fmt, "delimiter": delim, "encoding": enc, "headers": [], "rows": [], "total_rows": 0, "total_cols": 0, "shown_rows": 0, "shown_cols": 0, "truncated_rows": False, "truncated_cols": False, "file_truncated": file_trunc, "has_header": False, "numeric_cols": []}
+    cc = max(1, min(total_c or max(len(r) for r in raw_rows), _DP_COLS))
+    first_ne = [c.strip() for c in raw_rows[0][:cc] if c.strip()]
+    has_hdr = not (bool(first_ne) and all(_dp_is_num(c) for c in first_ne))
+    if has_hdr:
+        hr = raw_rows[0][:cc]
+        hdrs = [_redact_plain(_dp_cap(hr[i])).strip() if (i < len(hr) and hr[i].strip()) else "Col {}".format(i + 1) for i in range(cc)]
+        dr = raw_rows[1 : _DP_ROWS + 1]
+        tot = max(len(dr), total_r - 1)
+    else:
+        hdrs = ["Col {}".format(i + 1) for i in range(cc)]
+        dr = raw_rows[:_DP_ROWS]
+        tot = max(len(dr), total_r)
+    sens = [bool(_DP_SENS_KEY.match(h.strip())) for h in hdrs]
+    rows = [["***REDACTED***" if (sens[i] and i < len(r) and str(r[i]).strip()) else (_redact_plain(_dp_cap(r[i])) if i < len(r) else "") for i in range(cc)] for r in dr]
+    return {"format": fmt, "delimiter": delim, "encoding": enc, "headers": hdrs, "rows": rows, "total_rows": tot, "total_cols": max(cc, total_c), "shown_rows": len(rows), "shown_cols": cc, "truncated_rows": (tot > len(rows)) or file_trunc, "truncated_cols": total_c > cc, "file_truncated": file_trunc, "has_header": has_hdr, "numeric_cols": _dp_num_cols(rows, cc)}
+
+
+def _dp_delim(txt, ext):
+    if ext in (".tsv", ".tab"):
+        return "\t"
+    sample = "\n".join([ln for ln in txt.splitlines() if ln.strip()][:12])
+    if not sample:
+        return ","
+    best, bsc = ",", (-1, -1.0, -1)
+    for idx, d in enumerate([",", "\t", ";", "|"]):
+        if d not in sample:
+            continue
+        try:
+            cnts = [len(r) for r in csv.reader(io.StringIO(sample), delimiter=d) if r]
+        except csv.Error:
+            continue
+        if not cnts or max(cnts) <= 1:
+            continue
+        fq = {}
+        for c in cnts:
+            fq[c] = fq.get(c, 0) + 1
+        mc, mh = max(fq.items(), key=lambda kv: (kv[1], kv[0]))
+        if mc <= 1:
+            continue
+        rt = mh / float(len(cnts))
+        sc = (1 if rt >= 0.7 else 0, round(rt * 100) + min(mc, 30) * 0.1, -idx)
+        if sc > bsc:
+            best, bsc = d, sc
+    return best
+
+
+def _dp_parse_delimited(raw_b, fsize, ext):
+    ft = fsize > len(raw_b)
+    txt, enc = _dp_decode(raw_b, ft)
+    txt = txt.replace("\r\n", "\n").replace("\r", "\n")
+    if ft and "\n" in txt:
+        txt = txt.rsplit("\n", 1)[0]
+    d = _dp_delim(txt[:8192], ext)
+    fmt = "tsv" if d == "\t" else "csv"
+    sr, tr, tc = [], 0, 0
+    try:
+        for row in csv.reader(io.StringIO(txt), delimiter=d):
+            if not row or (len(row) == 1 and not row[0].strip()):
+                continue
+            tr += 1
+            tc = max(tc, len(row))
+            if len(sr) < _DP_ROWS + 1:
+                sr.append([_dp_cap(c) for c in row[:_DP_COLS]])
+            if tr >= _DP_SCAN:
+                break
+    except csv.Error:
+        for ln in txt.splitlines():
+            if not ln.strip():
+                continue
+            p = ln.split(d)
+            tr += 1
+            tc = max(tc, len(p))
+            if len(sr) < _DP_ROWS + 1:
+                sr.append([_dp_cap(c) for c in p[:_DP_COLS]])
+            if tr >= _DP_SCAN:
+                break
+    tbl = _dp_finalize(sr, tr, tc, fmt, ft, d, enc)
+    return {"file_type": "table", "lang": fmt, "truncated": ft or tbl["truncated_rows"] or len(txt) > _DP_RAW, "content": _redact_plain(txt[:_DP_RAW]), "table": tbl}
+
+
+def _dp_dicts_table(items, tot, fmt="json", tpath=""):
+    hdrs, seen, tcols = [], set(), False
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        for k in it.keys():
+            ks = str(k)
+            if ks not in seen:
+                if len(hdrs) >= _DP_COLS:
+                    tcols = True
+                    continue
+                seen.add(ks)
+                hdrs.append(ks)
+    rows = []
+    for it in items[:_DP_ROWS]:
+        if not isinstance(it, dict):
+            rows.append([_dp_cap(it)] + [""] * max(0, len(hdrs) - 1))
+            continue
+        rows.append(["" if it.get(h) is None else (("true" if it.get(h) else "false") if isinstance(it.get(h), bool) else (_dp_cap(json.dumps(it.get(h), ensure_ascii=False)) if isinstance(it.get(h), (dict, list)) else _dp_cap(it.get(h)))) for h in hdrs])
+    return {"format": fmt, "delimiter": "", "encoding": "utf-8", "table_path": tpath, "headers": hdrs, "rows": rows, "total_rows": max(tot, len(rows)), "total_cols": len(hdrs) + (1 if tcols else 0), "shown_rows": len(rows), "shown_cols": len(hdrs), "truncated_rows": tot > len(rows), "truncated_cols": tcols, "file_truncated": False, "has_header": True, "numeric_cols": _dp_num_cols(rows, len(hdrs))}
+
+
+def _dp_is_dlist(o):
+    if not isinstance(o, list) or not o:
+        return False
+    sp = o[:50]
+    dc = sum(1 for x in sp if isinstance(x, dict))
+    return dc >= 1 and dc / float(len(sp)) >= 0.6
+
+
+def _dp_parse_json(raw_b, fsize):
+    ft = fsize > len(raw_b)
+    txt, _ = _dp_decode(raw_b, ft)
+    if ft:
+        return {"file_type": "json", "lang": "json", "truncated": True, "content": _redact_plain(txt[:_DP_RAW]), "json_meta": {"valid": False, "error": "文件超过 2 MB，已截断显示原始内容", "root_type": "large", "parse_truncated": True}}
+    try:
+        obj = _dp_redact_obj(json.loads(txt))
+    except ValueError as exc:
+        return {"file_type": "json", "lang": "json", "truncated": False, "content": _redact_plain(txt[:_DP_RAW]), "json_meta": {"valid": False, "error": str(exc), "root_type": "invalid", "parse_truncated": False}}
+    tbl = None
+    if _dp_is_dlist(obj):
+        tbl = _dp_dicts_table(obj[:_DP_ROWS], len(obj), "json", "")
+    elif isinstance(obj, dict):
+        bsc, bp, bl = -1, "", None
+        for k, v in obj.items():
+            cands = [(str(k), v)]
+            if isinstance(v, dict):
+                cands += [("{}.{}".format(k, k2), v2) for k2, v2 in v.items()]
+            for pl, pv in cands:
+                if _dp_is_dlist(pv):
+                    sc = (1000 if pl.rsplit(".", 1)[-1].lower() in _DP_PREF_KEYS else 0) + len(pv)
+                    if sc > bsc:
+                        bsc, bp, bl = sc, pl, pv
+        if bl is not None:
+            tbl = _dp_dicts_table(bl[:_DP_ROWS], len(bl), "json", bp)
+    kp = []
+    if isinstance(obj, dict):
+        for k, v in list(obj.items())[:80]:
+            tn, sz = ("object", len(v)) if isinstance(v, dict) else (("array", len(v)) if isinstance(v, list) else (("null", 0) if v is None else (("boolean", 0) if isinstance(v, bool) else (("number", 0) if isinstance(v, (int, float)) else ("string", len(str(v)))))))
+            kp.append({"key": str(k), "type": tn, "size": sz})
+        meta = {"root_type": "object", "total_keys": len(obj), "total_items": 0, "keys_preview": kp}
+    elif isinstance(obj, list):
+        meta = {"root_type": "array", "total_keys": 0, "total_items": len(obj), "keys_preview": []}
+    else:
+        meta = {"root_type": "primitive", "total_keys": 0, "total_items": 0, "keys_preview": []}
+    meta.update({"valid": True, "error": "", "parse_truncated": False})
+    if tbl:
+        meta["table_path"] = tbl.get("table_path", "")
+    pretty = json.dumps(obj, ensure_ascii=False, indent=2)
+    res = {"file_type": "json", "lang": "json", "truncated": len(pretty) > _DP_JSON_PRETTY, "content": pretty[:_DP_JSON_PRETTY], "json_meta": meta}
+    if tbl:
+        res["table"] = tbl
+    return res
+
+
+def _dp_parse_jsonl(raw_b, fsize):
+    ft = fsize > len(raw_b)
+    txt, enc = _dp_decode(raw_b, ft)
+    txt = txt.replace("\r\n", "\n").replace("\r", "\n")
+    if ft and "\n" in txt:
+        txt = txt.rsplit("\n", 1)[0]
+    items, tot, bad, dc = [], 0, 0, 0
+    for ln in txt.splitlines():
+        st = ln.strip()
+        if not st:
+            continue
+        tot += 1
+        if len(items) < _DP_ROWS:
+            try:
+                o = _dp_redact_obj(json.loads(st))
+                items.append(o)
+                if isinstance(o, dict):
+                    dc += 1
+            except ValueError:
+                bad += 1
+        elif tot >= _DP_SCAN:
+            break
+    res = {"file_type": "jsonl", "lang": "json", "truncated": ft or tot > len(items) or len(txt) > _DP_RAW, "content": _redact_plain(txt[:_DP_RAW]), "json_meta": {"valid": bad == 0, "error": ("{} 行无法解析为 JSON".format(bad) if bad else ""), "root_type": "jsonl", "total_items": tot, "shown_items": len(items), "invalid_lines": bad, "parse_truncated": ft}, "jsonl_items": items}
+    if items and dc >= max(1, int(len(items) * 0.5)):
+        tbl = _dp_dicts_table(items, tot, "jsonl", "")
+        tbl["encoding"], tbl["file_truncated"] = enc, ft
+        res["table"] = tbl
+    return res
+
+
+class _DpBound(object):
+    def __init__(self, s, lim):
+        self._s, self._lim, self._n = s, lim, 0
+    def read(self, n=-1):
+        if n == 0:
+            return b""
+        rem = self._lim - self._n
+        if rem < 0:
+            raise ValueError("Excel XML entry exceeds limit")
+        ch = self._s.read(rem + 1 if (n is None or n < 0) else min(n, rem + 1))
+        if not ch:
+            return b""
+        self._n += len(ch)
+        if self._n > self._lim:
+            raise ValueError("Excel XML entry exceeds limit")
+        return ch
+
+
+def _dp_xlsx(path, fsize):
+    if fsize > _DP_XLSX:
+        return {"ok": False, "error": "Excel 文件过大（上限 20 MB）"}
+    if not zipfile.is_zipfile(path):
+        return {"ok": False, "error": "无效的 .xlsx 文件"}
+    def _etext(el):
+        ps = []
+        def _w(nd):
+            lt = _dp_tag(nd.tag)
+            if lt == "rPh":
+                return
+            if lt == "t" and nd.text:
+                ps.append(nd.text)
+                return
+            for ch in nd:
+                _w(ch)
+        _w(el)
+        return "".join(ps)
+    def _norm(tgt):
+        t = (tgt or "").replace("\\", "/").strip()
+        t = t.lstrip("/") if t.startswith("/") else (t if t.startswith("xl/") else "xl/" + t)
+        ps = []
+        for p in t.split("/"):
+            if p in ("", "."):
+                continue
+            if p == "..":
+                if ps:
+                    ps.pop()
+                else:
+                    return ""
+            else:
+                ps.append(p)
+        return "/".join(ps)
+    def _ser(raw, d1904, fk):
+        try:
+            num = float(raw)
+        except ValueError:
+            return raw
+        if not math.isfinite(num) or num < 0 or num > 2958465:
+            return raw
+        try:
+            if d1904:
+                dt = datetime.datetime(1904, 1, 1) + datetime.timedelta(days=num)
+            elif num < 1.0 and fk == "time":
+                sc = int(round(num * 86400)) % 86400
+                return "{:02d}:{:02d}:{:02d}".format(sc // 3600, (sc % 3600) // 60, sc % 60)
+            else:
+                dt = (datetime.datetime(1899, 12, 30) if num >= 60 else datetime.datetime(1899, 12, 31)) + datetime.timedelta(days=num)
+        except (OverflowError, ValueError):
+            return raw
+        return dt.strftime("%H:%M:%S") if fk == "time" else (dt.strftime("%Y-%m-%d %H:%M:%S") if (fk == "datetime" or abs(num - round(num)) > 1e-6) else dt.strftime("%Y-%m-%d"))
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = set(zf.namelist())
+            rels, sdefs, d1904 = {}, [], False
+            if "xl/_rels/workbook.xml.rels" in names:
+                try:
+                    with zf.open("xl/_rels/workbook.xml.rels") as rf:
+                        for rel in ET.parse(_DpBound(rf, _DP_XML)).getroot():
+                            if _dp_tag(rel.tag) == "Relationship":
+                                tgt = _norm(rel.attrib.get("Target", ""))
+                                if rel.attrib.get("Id") and tgt:
+                                    rels[rel.attrib["Id"]] = tgt
+                except Exception:
+                    pass
+            if "xl/workbook.xml" in names:
+                try:
+                    with zf.open("xl/workbook.xml") as rf:
+                        for el in ET.parse(_DpBound(rf, _DP_XML)).getroot().iter():
+                            lt = _dp_tag(el.tag)
+                            if lt == "workbookPr":
+                                d1904 = el.attrib.get("date1904", "").lower() in ("1", "true")
+                            elif lt == "sheet":
+                                rid = next((av for ak, av in el.attrib.items() if (ak.endswith("}id") or ak in ("r:id", "id")) and av in rels), "")
+                                if rid and rels[rid] in names:
+                                    sdefs.append((el.attrib.get("name", "Sheet"), rels[rid]))
+                except Exception:
+                    pass
+            if not sdefs:
+                sdefs = [("Sheet{}".format(i), wf) for i, wf in enumerate(sorted(n for n in names if re.match(r"^xl/worksheets/sheet\d+\.xml$", n, re.I)), 1)]
+            if not sdefs:
+                return {"ok": False, "error": "Excel 文件中未找到工作表"}
+            shared, styles, cfmts = [], [], {}
+            if "xl/sharedStrings.xml" in names:
+                try:
+                    with zf.open("xl/sharedStrings.xml") as rf:
+                        for _ev, el in ET.iterparse(_DpBound(rf, _DP_XML), events=("end",)):
+                            if _dp_tag(el.tag) == "si":
+                                shared.append(_etext(el))
+                                el.clear()
+                except Exception:
+                    pass
+            if "xl/styles.xml" in names:
+                try:
+                    with zf.open("xl/styles.xml") as rf:
+                        for el in ET.parse(_DpBound(rf, _DP_XML)).getroot():
+                            lt = _dp_tag(el.tag)
+                            if lt == "numFmts":
+                                for nf in el:
+                                    if _dp_tag(nf.tag) != "numFmt":
+                                        continue
+                                    code = re.sub(r"\\.", "", re.sub(r"\[[^\]]*\]", "", re.sub(r'"[^"]*"', "", nf.attrib.get("formatCode", "")))).lower()
+                                    hd, ht = any(c in code for c in ("y", "d")), any(c in code for c in ("h", "s"))
+                                    fk = "datetime" if (hd and ht) else ("date" if hd else ("time" if ht else ("date" if ("m" in code and not re.search(r"0\s*m|m\s*0", code)) else "")))
+                                    try:
+                                        if fk:
+                                            cfmts[int(nf.attrib.get("numFmtId", "-1"))] = fk
+                                    except ValueError:
+                                        pass
+                            elif lt == "cellXfs":
+                                for xf in el:
+                                    if _dp_tag(xf.tag) == "xf":
+                                        try:
+                                            fid = int(xf.attrib.get("numFmtId", "0"))
+                                        except ValueError:
+                                            fid = 0
+                                        styles.append(cfmts.get(fid, "time" if fid in _DP_TIME_IDS else ("date" if fid in _DP_DATE_IDS else "")))
+                except Exception:
+                    pass
+            sheets = []
+            for sname, mem in sdefs[:_DP_SHEETS]:
+                rr, tr, tc = [], 0, 0
+                try:
+                    with zf.open(mem) as rf:
+                        for _ev, el in ET.iterparse(_DpBound(rf, _DP_XML * 2), events=("end",)):
+                            if _dp_tag(el.tag) != "row":
+                                continue
+                            rm, nc, rmc, hd = {}, 0, 0, False
+                            for c in el:
+                                if _dp_tag(c.tag) != "c":
+                                    continue
+                                m = _DP_COLREF.match(c.attrib.get("r", "").strip())
+                                ci = nc
+                                if m:
+                                    ci = 0
+                                    for ch in m.group(1).upper():
+                                        ci = ci * 26 + (ord(ch) - 64)
+                                    ci -= 1
+                                nc = ci + 1
+                                ct = c.attrib.get("t", "")
+                                try:
+                                    si = int(c.attrib.get("s", "-1"))
+                                except ValueError:
+                                    si = -1
+                                ve = ise = None
+                                for ch in c:
+                                    clt = _dp_tag(ch.tag)
+                                    if clt == "v":
+                                        ve = ch
+                                    elif clt == "is":
+                                        ise = ch
+                                val = ""
+                                if ct == "s" and ve is not None and ve.text is not None:
+                                    try:
+                                        idx = int(ve.text.strip())
+                                        val = shared[idx] if 0 <= idx < len(shared) else ve.text
+                                    except ValueError:
+                                        val = ve.text
+                                elif ct == "inlineStr" and ise is not None:
+                                    val = _etext(ise)
+                                elif ct == "b" and ve is not None and ve.text is not None:
+                                    val = "TRUE" if ve.text.strip() == "1" else "FALSE"
+                                elif ct in ("str", "e") and ve is not None and ve.text is not None:
+                                    val = ve.text
+                                elif ve is not None and ve.text is not None:
+                                    vt = ve.text.strip()
+                                    fk = styles[si] if 0 <= si < len(styles) else ""
+                                    val = _ser(vt, d1904, fk) if fk else vt
+                                if val != "":
+                                    hd = True
+                                if ci < _DP_COLS:
+                                    rm[ci] = _dp_cap(val)
+                                rmc = max(rmc, ci + 1)
+                            el.clear()
+                            if not hd:
+                                continue
+                            tr += 1
+                            tc = max(tc, rmc)
+                            if len(rr) < _DP_ROWS + 1:
+                                rr.append([rm.get(i, "") for i in range(min(rmc, _DP_COLS))])
+                            if tr >= _DP_SCAN:
+                                break
+                    t = _dp_finalize(rr, tr, tc, "xlsx", False, "\t", "utf-8")
+                except Exception as exc:
+                    t = _dp_finalize([["读取工作表失败", str(exc)]], 2, 2, "xlsx")
+                t["name"] = sname
+                sheets.append(t)
+    except Exception as exc:
+        return {"ok": False, "error": "解析 Excel 文件失败: " + str(exc)}
+    act = sheets[0]
+    tp = dict(act)
+    tp.update({"sheets": sheets, "active_sheet": 0, "total_sheets": len(sheets)})
+    buf = io.StringIO()
+    wr = csv.writer(buf, delimiter="\t", lineterminator="\n")
+    if act.get("headers"):
+        wr.writerow(act["headers"])
+    for r in act.get("rows") or []:
+        wr.writerow(r)
+        if buf.tell() >= _DP_RAW:
+            break
+    return {"ok": True, "file_type": "table", "lang": "xlsx", "truncated": bool(act.get("truncated_rows") or act.get("truncated_cols")), "content": _redact_plain(buf.getvalue()[:_DP_RAW]), "table": tp}
+
+
 class RemoteAgent:
     def __init__(self, hub_url, token, node_id, poll_sec=3.0):
         self.hub_url = hub_url.rstrip("/")
@@ -1032,12 +1540,15 @@ class RemoteAgent:
                     "pane_id": pid, "session": p["session"], "window_index": p["window_index"],
                     "pane_index": p["pane_index"], "target": p["target"],
                     "tool": p["current_command"] or "bash", "status": "shell",
-                    "title": p["title"], "cwd": p["cwd"], "status_since": now, "tracked": False,
+                    "title": p["title"], "cwd": p["cwd"], "status_since": 0.0,
+                    "last_change_at": 0.0, "tracked": False,
                 })
                 continue
             rc, raw, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", pid, "-S", "-45"])
             clean = ANSI_RE.sub("", raw or "") if rc == 0 else ""
-            tail = "\n".join([ln for ln in clean.splitlines() if ln.strip()][-28:])
+            clean_lines_r = [ln for ln in clean.splitlines() if ln.strip()]
+            tail = "\n".join(clean_lines_r[-28:])
+            bottom = "\n".join(clean_lines_r[-5:])
             h = hashlib.sha1(tail.encode("utf-8", errors="replace")).hexdigest()[:16]
             with self.lock:
                 prev = self.state.get(pid)
@@ -1050,7 +1561,7 @@ class RemoteAgent:
                 st = "idle"
             elif any(pt.search(tail) for pt in WAITING_PATTERNS):
                 st = "waiting_input"
-            elif BRAILLE_RE.search(p["title"] or "") or BRAILLE_RE.search(tail[-200:]):
+            elif BRAILLE_RE.search(p["title"] or "") or BRAILLE_RE.search(bottom):
                 st = "running"
             elif changed:
                 st = "running"
@@ -1067,7 +1578,7 @@ class RemoteAgent:
                 "pane_id": pid, "session": p["session"], "window_index": p["window_index"],
                 "pane_index": p["pane_index"], "target": p["target"], "tool": tool,
                 "status": st, "title": p["title"], "cwd": p["cwd"], "status_since": status_since,
-                "tracked": True, "last_summary": redact_preserving_ansi(tail)[:600],
+                "last_change_at": last_change, "tracked": True, "last_summary": redact_preserving_ansi(tail)[:600],
             })
         return result
 
@@ -1553,7 +2064,7 @@ class RemoteAgent:
                         cwd_r = str(p.get("cwd") or "")
                         break
             if raw_p.startswith("file://"):
-                raw_p = raw_p[7:]
+                raw_p = urllib.parse.unquote(raw_p[7:])
             raw_p = re.sub(r"#L?\d+(?:-L?\d+)?$", "", raw_p, flags=re.IGNORECASE).split("#", 1)[0].split("?", 1)[0].strip()
             if not raw_p or "\x00" in raw_p:
                 return {"ok": False, "error": "invalid file path"}
@@ -1593,35 +2104,69 @@ class RemoteAgent:
                 return {"ok": False, "error": "file not found: " + raw_p}
             try:
                 st = os.stat(target_f)
-                cap = 131072
+                fsize = int(st.st_size)
+                fmtime = float(st.st_mtime)
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+            ext = os.path.splitext(fn)[1].lower()
+            rel_p = os.path.relpath(target_f, cwd_real) if (cwd_real and target_f.startswith(cwd_real + os.sep)) else target_f
+            if ext in (".xlsx", ".xlsm"):
+                rx = _dp_xlsx(target_f, fsize)
+                if not rx.get("ok"):
+                    return rx
+                rx.update({"name": fn, "path": target_f, "rel_path": rel_p, "size": fsize, "mtime": fmtime})
+                return rx
+            try:
+                cap = _DP_STRUCT if ext in (".csv", ".tsv", ".tab", ".json", ".jsonl", ".ndjson", ".xls") else (524288 if ext in (".html", ".htm", ".xhtml", ".svg") else _DP_RAW)
                 with open(target_f, "rb") as rf:
                     raw_b = rf.read(cap)
             except OSError as exc:
                 return {"ok": False, "error": str(exc)}
+            if ext == ".xls":
+                if raw_b[:16].startswith(_DP_OLE2):
+                    return {"ok": False, "error": "暂不支持旧版二进制 .xls 格式，请转换为 .xlsx 或 .csv 后预览"}
+                if b"\x00" in raw_b[:2048]:
+                    return {"ok": False, "error": "binary file not supported"}
+                prb = raw_b[:512].lstrip().lower()
+                if prb.startswith((b"<?xml", b"<html", b"<!doctype", b"<table", b"<workbook")):
+                    return {"ok": True, "name": fn, "path": target_f, "rel_path": rel_p, "file_type": "code", "lang": "xml" if prb.startswith(b"<?xml") else "html", "size": fsize, "mtime": fmtime, "truncated": fsize > len(raw_b), "content": _redact_plain(raw_b[:_DP_RAW].decode("utf-8", errors="replace"))}
+                rxl = _dp_parse_delimited(raw_b, fsize, ".tsv" if b"\t" in raw_b[:4096] else ".csv")
+                rxl.update({"ok": True, "name": fn, "path": target_f, "rel_path": rel_p, "size": fsize, "mtime": fmtime})
+                return rxl
             if b"\x00" in raw_b[:2048]:
                 return {"ok": False, "error": "binary file not supported"}
+            if ext in (".csv", ".tsv", ".tab"):
+                rtb = _dp_parse_delimited(raw_b, fsize, ext)
+                rtb.update({"ok": True, "name": fn, "path": target_f, "rel_path": rel_p, "size": fsize, "mtime": fmtime})
+                return rtb
+            if ext == ".json":
+                rjs = _dp_parse_json(raw_b, fsize)
+                rjs.update({"ok": True, "name": fn, "path": target_f, "rel_path": rel_p, "size": fsize, "mtime": fmtime})
+                return rjs
+            if ext in (".jsonl", ".ndjson"):
+                rjl = _dp_parse_jsonl(raw_b, fsize)
+                rjl.update({"ok": True, "name": fn, "path": target_f, "rel_path": rel_p, "size": fsize, "mtime": fmtime})
+                return rjl
             content = raw_b.decode("utf-8", errors="replace")
-            truncated = int(st.st_size) > cap
-            ext = os.path.splitext(fn)[1].lower()
+            truncated = fsize > cap
             ext_lang = {
-                ".py": "python", ".js": "javascript", ".ts": "typescript", ".json": "json", ".jsonl": "json",
-                ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".sh": "bash", ".sql": "sql",
-                ".cc": "cpp", ".cpp": "cpp", ".c": "c", ".h": "c", ".go": "go", ".rs": "rust",
-                ".css": "css", ".html": "html", ".md": "markdown", ".markdown": "markdown",
+                ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+                ".ts": "typescript", ".tsx": "typescript", ".jsx": "javascript",
+                ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".ini": "ini", ".cfg": "ini", ".conf": "ini",
+                ".sh": "bash", ".bash": "bash", ".zsh": "bash", ".sql": "sql",
+                ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".c": "c", ".h": "c", ".hpp": "cpp",
+                ".go": "go", ".rs": "rust", ".java": "java", ".kt": "kotlin", ".rb": "ruby", ".php": "php",
+                ".r": "r", ".lua": "lua", ".proto": "proto", ".diff": "diff", ".patch": "diff",
+                ".css": "css", ".scss": "css", ".less": "css",
+                ".html": "html", ".htm": "html", ".xhtml": "html", ".svg": "svg", ".xml": "xml",
+                ".vue": "html", ".svelte": "html", ".md": "markdown", ".markdown": "markdown",
             }
-            lang = ext_lang.get(ext, "text")
-            ftype = "markdown" if ext in (".md", ".markdown") else ("json" if ext == ".json" else ("code" if lang != "text" else "text"))
-            if ftype == "json" and not truncated:
-                try:
-                    pretty = json.dumps(json.loads(content), ensure_ascii=False, indent=2)
-                    if len(pretty) <= cap * 2:
-                        content = pretty
-                except ValueError:
-                    pass
-            rel_p = os.path.relpath(target_f, cwd_real) if (cwd_real and target_f.startswith(cwd_real + os.sep)) else target_f
+            special_lang = {"makefile": "bash", "dockerfile": "bash", "cmakelists.txt": "bash", "jenkinsfile": "java", "cargo.toml": "toml", "pyproject.toml": "toml"}
+            lang = ext_lang.get(ext) or special_lang.get(fn.lower(), "text")
+            ftype = "markdown" if ext in (".md", ".markdown") else ("html" if ext in (".html", ".htm", ".xhtml", ".svg") else ("code" if lang != "text" else "text"))
             return {
                 "ok": True, "name": fn, "path": target_f, "rel_path": rel_p,
-                "file_type": ftype, "lang": lang, "size": int(st.st_size), "mtime": float(st.st_mtime),
+                "file_type": ftype, "lang": lang, "size": fsize, "mtime": fmtime,
                 "truncated": truncated, "content": redact_preserving_ansi(content),
             }
 

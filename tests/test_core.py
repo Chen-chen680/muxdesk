@@ -1743,6 +1743,212 @@ class TestAnsiSkillsHub(unittest.TestCase):
             self.assertFalse(fs_browser.read_workspace_file("./.env", cwd=ws)["ok"])
             self.assertFalse(fs_browser.read_workspace_file("../outside.txt", cwd=ws)["ok"])
 
+    def test_structured_table_json_jsonl_excel_preview(self):
+        import zipfile
+        from ai_panel import fs_browser
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. CSV with quoted comma, numeric column, and secret column redaction
+            csv_fp = os.path.join(td, "report.csv")
+            with open(csv_fp, "w", encoding="utf-8-sig") as f:
+                f.write('name,score,token,note\n"a,b",12.5,supersecret1,"ok"\nc,100.0,othersecret,"hi"\n')
+            rc = fs_browser.read_workspace_file("./report.csv", cwd=td)
+            self.assertTrue(rc["ok"])
+            self.assertEqual(rc["file_type"], "table")
+            self.assertEqual(rc["lang"], "csv")
+            self.assertEqual(rc["table"]["encoding"], "utf-8-sig")
+            self.assertEqual(rc["table"]["headers"], ["name", "score", "token", "note"])
+            self.assertEqual(rc["table"]["rows"][0], ["a,b", "12.5", "***REDACTED***", "ok"])
+            self.assertEqual(rc["table"]["numeric_cols"], [False, True, False, False])
+
+            # 2. GBK-encoded TSV
+            tsv_fp = os.path.join(td, "gbk.tsv")
+            with open(tsv_fp, "wb") as f:
+                f.write("类别\t数量\n甲\t5\n乙\t20\n".encode("gb18030"))
+            rt = fs_browser.read_workspace_file("./gbk.tsv", cwd=td)
+            self.assertTrue(rt["ok"])
+            self.assertEqual(rt["file_type"], "table")
+            self.assertEqual(rt["lang"], "tsv")
+            self.assertEqual(rt["table"]["encoding"], "gb18030")
+            self.assertEqual(rt["table"]["headers"], ["类别", "数量"])
+            self.assertEqual(rt["table"]["rows"][1], ["乙", "20"])
+            self.assertEqual(rt["table"]["numeric_cols"], [False, True])
+
+            # 3. JSON with nested table extraction + secret redaction + large/invalid handling
+            js_fp = os.path.join(td, "inv.json")
+            with open(js_fp, "w", encoding="utf-8") as f:
+                f.write(
+                    '{"meta":{"env":"prod"},"access_token":"tok-abcdef123456",'
+                    '"results":[{"id":1,"name":"alpha","val":10,"total_tokens":500},'
+                    '{"id":2,"name":"beta","val":20,"total_tokens":800}]}'
+                )
+            rj = fs_browser.read_workspace_file("./inv.json", cwd=td)
+            self.assertTrue(rj["ok"])
+            self.assertEqual(rj["file_type"], "json")
+            self.assertTrue(rj["json_meta"]["valid"])
+            self.assertEqual(rj["json_meta"]["table_path"], "results")
+            self.assertNotIn("tok-abcdef123456", rj["content"])
+            self.assertIn('"total_tokens": 500', rj["content"])
+            self.assertEqual(rj["table"]["headers"], ["id", "name", "val", "total_tokens"])
+            self.assertEqual(rj["table"]["total_rows"], 2)
+
+            bad_js = os.path.join(td, "bad.json")
+            with open(bad_js, "w", encoding="utf-8") as f:
+                f.write("{not valid json")
+            rb = fs_browser.read_workspace_file("./bad.json", cwd=td)
+            self.assertTrue(rb["ok"])
+            self.assertFalse(rb["json_meta"]["valid"])
+
+            # 4. JSONL
+            jl_fp = os.path.join(td, "rows.jsonl")
+            with open(jl_fp, "w", encoding="utf-8") as f:
+                f.write('{"k":"x","n":1}\n{"k":"y","n":2,"extra":true}\nbadline\n')
+            rjl = fs_browser.read_workspace_file("./rows.jsonl", cwd=td)
+            self.assertTrue(rjl["ok"])
+            self.assertEqual(rjl["file_type"], "jsonl")
+            self.assertEqual(rjl["json_meta"]["invalid_lines"], 1)
+            self.assertEqual(rjl["table"]["headers"], ["k", "n", "extra"])
+            self.assertEqual(rjl["table"]["rows"][1], ["y", "2", "true"])
+
+            # 5. Multi-sheet XLSX with shared strings, sparse columns, inlineStr, bool, and Excel date serial
+            xlsx_fp = os.path.join(td, "multi.xlsx")
+            with zipfile.ZipFile(xlsx_fp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "xl/workbook.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                    '<sheets>'
+                    '<sheet name="汇总" sheetId="1" r:id="rId1"/>'
+                    '<sheet name="明细" sheetId="2" r:id="rId2"/>'
+                    '</sheets></workbook>',
+                )
+                zf.writestr(
+                    "xl/_rels/workbook.xml.rels",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
+                    '</Relationships>',
+                )
+                zf.writestr(
+                    "xl/sharedStrings.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    '<si><t>指标</t></si><si><t>数值</t></si><si><t>日期</t></si><si><t>启用</t></si>'
+                    '<si><t>覆盖率</t></si></sst>',
+                )
+                zf.writestr(
+                    "xl/styles.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    '<cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs>'
+                    '</styleSheet>',
+                )
+                zf.writestr(
+                    "xl/worksheets/sheet1.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                    '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="D1" t="s"><v>2</v></c><c r="E1" t="s"><v>3</v></c></row>'
+                    '<row r="2"><c r="A2" t="s"><v>4</v></c><c r="B2"><v>0.85</v></c><c r="D2" s="1"><v>45658</v></c><c r="E2" t="b"><v>1</v></c></row>'
+                    '</sheetData></worksheet>',
+                )
+                zf.writestr(
+                    "xl/worksheets/sheet2.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                    '<row r="1"><c r="A1" t="inlineStr"><is><t>item</t></is></c><c r="B1" t="inlineStr"><is><t>cnt</t></is></c></row>'
+                    '<row r="2"><c r="A2" t="inlineStr"><is><t>foo</t></is></c><c r="B2"><v>7</v></c></row>'
+                    '</sheetData></worksheet>',
+                )
+            rx = fs_browser.read_workspace_file("./multi.xlsx", cwd=td)
+            self.assertTrue(rx["ok"])
+            self.assertEqual(rx["file_type"], "table")
+            self.assertEqual(rx["lang"], "xlsx")
+            self.assertEqual(rx["table"]["total_sheets"], 2)
+            self.assertEqual(rx["table"]["sheets"][0]["name"], "汇总")
+            self.assertEqual(rx["table"]["sheets"][0]["headers"], ["指标", "数值", "Col 3", "日期", "启用"])
+            self.assertEqual(rx["table"]["sheets"][0]["rows"][0], ["覆盖率", "0.85", "", "2025-01-01", "TRUE"])
+            self.assertEqual(rx["table"]["sheets"][1]["name"], "明细")
+            self.assertEqual(rx["table"]["sheets"][1]["rows"][0], ["foo", "7"])
+
+            # 6. Legacy binary OLE2 .xls returns clear error; TSV-backed .xls parses as table
+            xls_bin = os.path.join(td, "legacy.xls")
+            with open(xls_bin, "wb") as f:
+                f.write(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64)
+            rlb = fs_browser.read_workspace_file("./legacy.xls", cwd=td)
+            self.assertFalse(rlb["ok"])
+            self.assertIn(".xlsx", rlb["error"])
+
+            xls_txt = os.path.join(td, "export.xls")
+            with open(xls_txt, "w", encoding="utf-8") as f:
+                f.write("col1\tcol2\nv1\t42\n")
+            rlt = fs_browser.read_workspace_file("./export.xls", cwd=td)
+            self.assertTrue(rlt["ok"])
+            self.assertEqual(rlt["file_type"], "table")
+            self.assertEqual(rlt["table"]["rows"][0], ["v1", "42"])
+
+            # 7. Verify remote agent parity on multi.xlsx too
+            from scripts import ai_panel_agent as agent
+            ag = agent.RemoteAgent("http://127.0.0.1:0", "tok", "n1")
+            ax = ag.exec_command("read_file", {"path": "./multi.xlsx", "cwd": td})
+            self.assertTrue(ax["ok"])
+            self.assertEqual(ax["table"]["sheets"], rx["table"]["sheets"])
+
+            # 8. Verify HTML / SVG / code file classification and JS bundle features
+            html_fp = os.path.join(td, "report.html")
+            with open(html_fp, "w", encoding="utf-8") as f:
+                f.write("<html><body><h1>Hi</h1><script>alert(1)</script></body></html>")
+            rh = fs_browser.read_workspace_file("./report.html", cwd=td)
+            self.assertTrue(rh["ok"])
+            self.assertEqual(rh["file_type"], "html")
+            self.assertEqual(rh["lang"], "html")
+
+            svg_fp = os.path.join(td, "chart.svg")
+            with open(svg_fp, "w", encoding="utf-8") as f:
+                f.write('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>')
+            rs = fs_browser.read_workspace_file("./chart.svg", cwd=td)
+            self.assertTrue(rs["ok"])
+            self.assertEqual(rs["file_type"], "html")
+            self.assertEqual(rs["lang"], "svg")
+
+            mk_fp = os.path.join(td, "Makefile")
+            with open(mk_fp, "w", encoding="utf-8") as f:
+                f.write("all:\n\t@echo ok\n")
+            rmk = fs_browser.read_workspace_file("./Makefile", cwd=td)
+            self.assertTrue(rmk["ok"])
+            self.assertEqual(rmk["file_type"], "code")
+            self.assertEqual(rmk["lang"], "bash")
+
+            # 9. Verify JS bundle includes 05_data_viewer.js, HTML sandbox & VS Code dark themes cleanly
+            from ai_panel import web_static
+            html = web_static.load_app_html()
+            self.assertIn("function mountDataViewer(", html)
+            self.assertIn("function _dvRenderHtmlPreview(", html)
+            self.assertIn("function _dvRenderCodeReader(", html)
+            self.assertIn('sandbox="" referrerpolicy="no-referrer"', html)
+            self.assertIn('id="rpModeBar"', html)
+            self.assertIn("function getGroupedSortedPanes(", html)
+            self.assertIn("function comparePanesBase(", html)
+            self.assertIn("panesReqSeq", html)
+            self.assertIn('id="sortMode"', html)
+            for tid in (
+                "vscode-dark-modern",
+                "vscode-dark-plus",
+                "monokai",
+                "dracula",
+                "one-dark-pro",
+                "github-dark",
+                "solarized-dark",
+                "catppuccin-mocha",
+                "material-palenight",
+                "abyss",
+                "night-owl",
+                "synthwave84",
+            ):
+                self.assertIn('[data-theme="{}"]'.format(tid), html)
+                self.assertIn("id: '{}'".format(tid), html)
+
 
 if __name__ == "__main__":
     unittest.main()

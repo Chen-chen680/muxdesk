@@ -54,6 +54,11 @@ async function syncStateFromServer() {
           pinnedKeys = p.pinned_keys.map(x => String(x || '')).filter(Boolean).slice(0, 50);
           renderList();
         }
+        if (typeof p.sort_mode === 'string' && typeof _VALID_SORT_MODES !== 'undefined' && _VALID_SORT_MODES.has(p.sort_mode)) {
+          sortMode = p.sort_mode;
+          try { localStorage.setItem(_SORT_KEY, sortMode); } catch (_) {}
+          renderList();
+        }
       } finally {
         _suppressPrefSync = false;
       }
@@ -266,23 +271,36 @@ function exportBookmarksMd() {
 updateFavCount();
 
 const _THEME_DEFS = [
-  { id: 'graphite', label: '石墨', group: 'dark', swatch: '#18181b' },
-  { id: 'slate', label: '靛青', group: 'dark', swatch: '#1e293b' },
-  { id: 'tokyo', label: '东京夜', group: 'dark', swatch: '#24283b' },
-  { id: 'nord', label: '极光', group: 'dark', swatch: '#4c566a' },
-  { id: 'gruvbox', label: '暖炭', group: 'dark', swatch: '#d79921' },
-  { id: 'paper', label: '暖纸', group: 'light', swatch: '#f4f1ea' },
-  { id: 'daylight', label: '晴空', group: 'light', swatch: '#ffffff' },
-  { id: 'mint', label: '薄荷护眼', group: 'light', swatch: '#dcece2' },
+  { id: 'graphite', label: '石墨', group: 'dark', swatch: '#18181b', metaBg: '#111113' },
+  { id: 'slate', label: '靛青', group: 'dark', swatch: '#1e293b', metaBg: '#0f172a' },
+  { id: 'tokyo', label: '东京夜', group: 'dark', swatch: '#24283b', metaBg: '#16161e' },
+  { id: 'nord', label: '极光', group: 'dark', swatch: '#4c566a', metaBg: '#242933' },
+  { id: 'gruvbox', label: '暖炭', group: 'dark', swatch: '#d79921', metaBg: '#1d2021' },
+  { id: 'vscode-dark-modern', label: 'Dark Modern', group: 'vscode', swatch: '#0078d4', metaBg: '#181818' },
+  { id: 'vscode-dark-plus', label: 'Dark+ Classic', group: 'vscode', swatch: '#007acc', metaBg: '#1e1e1e' },
+  { id: 'monokai', label: 'Monokai', group: 'vscode', swatch: '#a6e22e', metaBg: '#1e1f1c' },
+  { id: 'dracula', label: 'Dracula', group: 'vscode', swatch: '#bd93f9', metaBg: '#21222c' },
+  { id: 'one-dark-pro', label: 'One Dark Pro', group: 'vscode', swatch: '#61afef', metaBg: '#21252b' },
+  { id: 'github-dark', label: 'GitHub Dark', group: 'vscode', swatch: '#58a6ff', metaBg: '#010409' },
+  { id: 'solarized-dark', label: 'Solarized Dark', group: 'vscode', swatch: '#2aa198', metaBg: '#00212b' },
+  { id: 'catppuccin-mocha', label: 'Catppuccin Mocha', group: 'vscode', swatch: '#cba6f7', metaBg: '#181825' },
+  { id: 'material-palenight', label: 'Palenight', group: 'vscode', swatch: '#c792ea', metaBg: '#1f2233' },
+  { id: 'abyss', label: 'Abyss', group: 'vscode', swatch: '#2b3c5d', metaBg: '#051336' },
+  { id: 'night-owl', label: 'Night Owl', group: 'vscode', swatch: '#7fdbca', metaBg: '#01111d' },
+  { id: 'synthwave84', label: "SynthWave '84", group: 'vscode', swatch: '#ff7edb', metaBg: '#1f1c2e' },
+  { id: 'paper', label: '暖纸', group: 'light', swatch: '#f4f1ea', metaBg: '#f4f1ea' },
+  { id: 'daylight', label: '晴空', group: 'light', swatch: '#ffffff', metaBg: '#f5f7fa' },
+  { id: 'mint', label: '薄荷护眼', group: 'light', swatch: '#dcece2', metaBg: '#eef4f0' },
 ];
 const _THEMES = _THEME_DEFS.map(x => x.id);
 function renderThemeMenu(activeId) {
   const menu = document.getElementById('themeMenu');
   if (!menu) return;
   const dark = _THEME_DEFS.filter(x => x.group === 'dark');
+  const vscode = _THEME_DEFS.filter(x => x.group === 'vscode');
   const light = _THEME_DEFS.filter(x => x.group === 'light');
   const mk = (x) => `<button type="button" class="theme-opt${x.id===activeId?' active':''}" onclick="selectTheme('${x.id}')"><span class="theme-opt-l"><span class="theme-swatch" style="background:${x.swatch}"></span><span>${x.label}</span></span>${x.id===activeId?'<span class="theme-chk">✓</span>':''}</button>`;
-  menu.innerHTML = `<div class="theme-grp">深色</div>${dark.map(mk).join('')}<div class="theme-grp">浅色</div>${light.map(mk).join('')}`;
+  menu.innerHTML = `<div class="theme-grp">深色</div>${dark.map(mk).join('')}<div class="theme-grp">VS Code 经典深色</div>${vscode.map(mk).join('')}<div class="theme-grp">浅色</div>${light.map(mk).join('')}`;
 }
 function applyTheme(t) {
   const def = _THEME_DEFS.find(x => x.id === t) || _THEME_DEFS[0];
@@ -293,7 +311,7 @@ function applyTheme(t) {
   if (lbl) lbl.textContent = def.label;
   if (sw) sw.style.background = def.swatch;
   const metaTc = document.querySelector('meta[name="theme-color"]');
-  if (metaTc) metaTc.setAttribute('content', def.group === 'light' ? '#f4f1ea' : '#111113');
+  if (metaTc) metaTc.setAttribute('content', def.metaBg || (def.group === 'light' ? '#f4f1ea' : '#111113'));
   renderThemeMenu(def.id);
   syncPrefsPatch({ theme: def.id });
 }
@@ -366,7 +384,10 @@ function buildCmdItems(qRaw) {
   const orderedPanes = allSessionPanes.slice().sort((a, b) => {
     const pa = isPanePinned(a.remote_key) ? 0 : 1;
     const pb = isPanePinned(b.remote_key) ? 0 : 1;
-    return pa - pb || (PRIO[a.status] ?? 9) - (PRIO[b.status] ?? 9);
+    if (pa !== pb) return pa - pb;
+    const ua = (a.status === 'waiting_input' || a.status === 'error') ? 0 : (a.status === 'shell' ? 2 : 1);
+    const ub = (b.status === 'waiting_input' || b.status === 'error') ? 0 : (b.status === 'shell' ? 2 : 1);
+    return (ua - ub) || (typeof comparePanesBase === 'function' ? comparePanesBase(a, b) : 0);
   });
   for (const x of orderedPanes) {
     if (match(x.session, x.node_id, x.tool, x.cwd, x.title, x.status)) {

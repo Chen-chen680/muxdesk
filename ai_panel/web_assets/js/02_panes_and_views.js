@@ -220,11 +220,20 @@ function startNewConvCurrent(ev) {
   openSubwinModal('new_window');
 }
 
+const _SORT_KEY = 'aip_sort_mode_v1';
+const _COLLAPSED_GRPS_KEY = 'aip_collapsed_grps_v1';
+const _VALID_SORT_MODES = new Set(['smart', 'name', 'recent', 'node']);
+let panesReqSeq = 0;
+let sortMode = (function(){ try { const v = localStorage.getItem(_SORT_KEY) || 'smart'; return _VALID_SORT_MODES.has(v) ? v : 'smart'; } catch (_) { return 'smart'; } })();
+let collapsedGroups = (function(){ try { const o = JSON.parse(localStorage.getItem(_COLLAPSED_GRPS_KEY) || '{}'); return (o && typeof o === 'object') ? o : {}; } catch (_) { return {}; } })();
+const sessionGraceActive = new Set();
+
 async function fetchPanes() {
+  const reqSeq = ++panesReqSeq;
   const all = document.getElementById('includeAll').checked ? '1' : '0';
   const nf = document.getElementById('nodeFilter').value || 'all';
   const fullData = await apiGet(`/api/panes?include_all=1&node=${encodeURIComponent(nf)}`);
-  if (!fullData || !fullData.ok) return;
+  if (reqSeq !== panesReqSeq || !fullData || !fullData.ok) return;
   allSessionPanes = (fullData.panes || []).map(p => { p.node_id = p.node_id || 'local'; p.remote_key = p.remote_key || `${p.node_id}::${p.pane_id}`; return p; });
   const incoming = all === '1' ? allSessionPanes : allSessionPanes.filter(p => p.tracked !== false && p.status !== 'shell');
   const firstRun = prevStates.size === 0;
@@ -368,7 +377,53 @@ function syncQuickChipUI() {
   });
 }
 
-function getVisibleSortedPanes() {
+function fmtCardAge(p) {
+  if (!p || p.status === 'shell') return '常驻';
+  const ts = Math.max(Number(p.status_since) || 0, Number(p.last_change_at) || 0);
+  if (!ts) return '-';
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (s < 60) return '刚刚';
+  if (s < 3600) return Math.floor(s / 60) + 'm';
+  if (s < 86400) return Math.floor(s / 3600) + 'h';
+  return Math.floor(s / 86400) + 'd';
+}
+function _paneActivityTs(p) {
+  if (!p || p.status === 'shell') return 0;
+  return Math.max(Number(p.last_change_at) || 0, Number(p.status_since) || 0);
+}
+function comparePanesBase(a, b) {
+  const la = (a.node_id || 'local') === 'local' ? 0 : 1;
+  const lb = (b.node_id || 'local') === 'local' ? 0 : 1;
+  if (la !== lb) return la - lb;
+  const nc = String(a.node_id || '').localeCompare(String(b.node_id || ''), undefined, { numeric: true, sensitivity: 'base' });
+  if (nc !== 0) return nc;
+  const sc = String(a.session || '').localeCompare(String(b.session || ''), undefined, { numeric: true, sensitivity: 'base' });
+  if (sc !== 0) return sc;
+  const wi = (Number(a.window_index) || 0) - (Number(b.window_index) || 0);
+  if (wi !== 0) return wi;
+  const pi = (Number(a.pane_index) || 0) - (Number(b.pane_index) || 0);
+  if (pi !== 0) return pi;
+  return String(a.pane_id || '').localeCompare(String(b.pane_id || ''), undefined, { numeric: true });
+}
+function onSortModeChange(val) {
+  sortMode = _VALID_SORT_MODES.has(val) ? val : 'smart';
+  try { localStorage.setItem(_SORT_KEY, sortMode); } catch (_) {}
+  if (typeof syncPrefsPatch === 'function') syncPrefsPatch({ sort_mode: sortMode });
+  renderList();
+}
+function syncSortModeUI() {
+  const sel = document.getElementById('sortMode');
+  if (sel && sel.value !== sortMode) sel.value = sortMode;
+}
+function toggleListGroup(gid) {
+  if (!gid) return;
+  if (collapsedGroups[gid]) delete collapsedGroups[gid];
+  else collapsedGroups[gid] = true;
+  try { localStorage.setItem(_COLLAPSED_GRPS_KEY, JSON.stringify(collapsedGroups)); } catch (_) {}
+  renderList();
+}
+
+function _getFilteredPanes() {
   const q = document.getElementById('searchInput').value.trim().toLowerCase();
   const sf = document.getElementById('statusFilter').value;
   const tf = document.getElementById('toolFilter').value;
@@ -377,36 +432,281 @@ function getVisibleSortedPanes() {
   else if (sf !== 'all') items = items.filter(p => p.status === sf);
   if (tf !== 'all') items = items.filter(p => p.tool === tf);
   if (q) items = items.filter(p => (p.session||'').toLowerCase().includes(q) || (p.node_id||'').toLowerCase().includes(q) || (p.title||'').toLowerCase().includes(q) || (p.cwd||'').toLowerCase().includes(q));
-  items.sort((a, b) => {
-    const pa = isPanePinned(a.remote_key) ? 0 : 1;
-    const pb = isPanePinned(b.remote_key) ? 0 : 1;
-    if (pa !== pb) return pa - pb;
-    return (PRIO[a.status] ?? 9) - (PRIO[b.status] ?? 9) || a.node_id.localeCompare(b.node_id) || a.session.localeCompare(b.session);
-  });
-  return items;
+  return { items, hasSearch: !!q };
+}
+
+function getGroupedSortedPanes() {
+  const { items, hasSearch } = _getFilteredPanes();
+  const nowSec = Date.now() / 1000;
+  const pinIdx = (rk) => { const i = pinnedKeys.indexOf(rk); return i >= 0 ? i : 999999; };
+  const cmpPin = (a, b) => (pinIdx(a.remote_key) - pinIdx(b.remote_key)) || comparePanesBase(a, b);
+  const cmpUrgent = (a, b) => {
+    const wa = a.status === 'waiting_input' ? 0 : 1;
+    const wb = b.status === 'waiting_input' ? 0 : 1;
+    return (wa - wb) || comparePanesBase(a, b);
+  };
+  const cmpRecent = (a, b) => {
+    const ba = Math.floor(_paneActivityTs(a) / 60);
+    const bb = Math.floor(_paneActivityTs(b) / 60);
+    return (bb - ba) || comparePanesBase(a, b);
+  };
+
+  const groups = [];
+  const pushGrp = (id, label, list, sorter) => {
+    if (!list.length) return;
+    list.sort(sorter || comparePanesBase);
+    groups.push({ id, label, items: list });
+  };
+
+  if (sortMode === 'name') {
+    const pinned = [], ai = [], shells = [];
+    items.forEach(p => {
+      if (isPanePinned(p.remote_key)) pinned.push(p);
+      else if (p.status === 'shell') shells.push(p);
+      else ai.push(p);
+    });
+    pushGrp('pinned', '置顶', pinned, cmpPin);
+    pushGrp('ai', 'AI 会话', ai, comparePanesBase);
+    pushGrp('shell', '普通 Shell', shells, comparePanesBase);
+  } else if (sortMode === 'recent') {
+    const pinned = [], urgent = [], ai = [], shells = [];
+    items.forEach(p => {
+      if (isPanePinned(p.remote_key)) pinned.push(p);
+      else if (p.status === 'waiting_input' || p.status === 'error') urgent.push(p);
+      else if (p.status === 'shell') shells.push(p);
+      else ai.push(p);
+    });
+    pushGrp('pinned', '置顶', pinned, cmpPin);
+    pushGrp('attention', '待处理', urgent, cmpUrgent);
+    pushGrp('recent', '最近活跃', ai, cmpRecent);
+    pushGrp('shell', '普通 Shell', shells, comparePanesBase);
+  } else if (sortMode === 'node') {
+    const pinned = [];
+    const byNode = new Map();
+    items.forEach(p => {
+      if (isPanePinned(p.remote_key)) { pinned.push(p); return; }
+      const nid = p.node_id || 'local';
+      if (!byNode.has(nid)) byNode.set(nid, []);
+      byNode.get(nid).push(p);
+    });
+    pushGrp('pinned', '置顶', pinned, cmpPin);
+    const nids = Array.from(byNode.keys()).sort((a, b) => {
+      if (a === 'local') return -1;
+      if (b === 'local') return 1;
+      return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+    });
+    nids.forEach(nid => {
+      const lbl = nid === 'local' ? '本机 (local)' : nid;
+      pushGrp('node_' + nid, lbl, byNode.get(nid), (a, b) => {
+        const sa = a.status === 'shell' ? 1 : 0;
+        const sb = b.status === 'shell' ? 1 : 0;
+        return (sa - sb) || comparePanesBase(a, b);
+      });
+    });
+  } else {
+    // smart (default): calm & predictable; running <-> done stays locked in place inside "活跃".
+    const pinned = [], urgent = [], active = [], rest = [], shells = [];
+    items.forEach(p => {
+      const rk = p.remote_key;
+      if (isPanePinned(rk)) { pinned.push(p); return; }
+      if (p.status === 'waiting_input' || p.status === 'error') { urgent.push(p); return; }
+      if (p.status === 'shell') { shells.push(p); return; }
+      if (p.status === 'exited') { rest.push(p); return; }
+      const isUnread = !!(unreadPanesMap[rk] && rk !== selectedKey);
+      const actAge = nowSec - _paneActivityTs(p);
+      if (p.status === 'running' || isUnread || sessionGraceActive.has(rk) || (_paneActivityTs(p) > 0 && actAge < 7200)) {
+        active.push(p);
+      } else {
+        rest.push(p);
+      }
+    });
+    pushGrp('pinned', '置顶', pinned, cmpPin);
+    pushGrp('attention', '待处理', urgent, cmpUrgent);
+    pushGrp('active', '活跃', active, comparePanesBase);
+    pushGrp('rest', '已完成 / 空闲', rest, (a, b) => {
+      const ea = a.status === 'exited' ? 1 : 0;
+      const eb = b.status === 'exited' ? 1 : 0;
+      return (ea - eb) || comparePanesBase(a, b);
+    });
+    pushGrp('shell', '普通 Shell', shells, comparePanesBase);
+  }
+  return { groups, hasSearch };
+}
+
+function getVisibleSortedPanes() {
+  const { groups } = getGroupedSortedPanes();
+  const flat = [];
+  groups.forEach(g => g.items.forEach(it => flat.push(it)));
+  return flat;
+}
+
+function _createGroupHdrEl(gid) {
+  const el = document.createElement('button');
+  el.type = 'button';
+  el.className = 'list-grp-hdr';
+  el.dataset.grp = gid;
+  el.onclick = () => toggleListGroup(gid);
+  el.innerHTML = '<span class="lg-left"><span class="lg-lbl"></span><span class="lg-cnt"></span></span><span class="lg-chev"></span>';
+  return el;
+}
+function _updateGroupHdrEl(el, label, count, collapsed) {
+  el.classList.toggle('collapsed', !!collapsed);
+  const lEl = el.querySelector('.lg-lbl'); if (lEl && lEl.textContent !== label) lEl.textContent = label;
+  const cEl = el.querySelector('.lg-cnt'); const cs = String(count); if (cEl && cEl.textContent !== cs) cEl.textContent = cs;
+  const chEl = el.querySelector('.lg-chev'); const cv = collapsed ? '▸' : '▾'; if (chEl && chEl.textContent !== cv) chEl.textContent = cv;
+}
+function _createCardEl(rk) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  el.dataset.key = rk;
+  el.onclick = () => selectPane(rk);
+  el.innerHTML = `
+    <div class="card-top">
+      <span class="sess-name-wrap"><span class="unread-glow" title="有新回复/状态更新" style="display:none"></span><span class="sess-name"></span></span>
+      <span class="card-acts">
+        <button type="button" class="card-new-btn" title="同目录开启新对话">+</button>
+        <button type="button" class="pin-btn"></button>
+        <span class="badge"><span class="dot"></span><span class="badge-txt"></span></span>
+      </span>
+    </div>
+    <div class="card-meta">
+      <span class="node-tag"></span>
+      <span class="tool-tag"></span>
+      <span class="tool-tag sib-tag" style="display:none"></span>
+      <span class="draft-tag" style="display:none">草稿</span>
+      <span class="age-txt"></span>
+    </div>
+    <div class="card-title" style="display:none"></div>`;
+  const nb = el.querySelector('.card-new-btn');
+  if (nb) nb.onclick = (ev) => startNewConvSameDir(rk, ev);
+  const pb = el.querySelector('.pin-btn');
+  if (pb) pb.onclick = (ev) => togglePinPane(rk, ev);
+  return el;
+}
+function _updateCardEl(el, p, sibCount) {
+  const rk = p.remote_key;
+  const isActive = rk === selectedKey;
+  const pinned = isPanePinned(rk);
+  const hasDraft = hasComposerDraft(rk);
+  const isUnread = !!(unreadPanesMap[rk] && rk !== selectedKey);
+  el.classList.toggle('active', isActive);
+  const ud = el.querySelector('.unread-glow');
+  if (ud) ud.style.display = isUnread ? 'inline-block' : 'none';
+  const sn = el.querySelector('.sess-name');
+  if (sn && sn.textContent !== (p.session || '')) sn.textContent = p.session || '';
+  const pb = el.querySelector('.pin-btn');
+  if (pb) {
+    pb.classList.toggle('pinned', pinned);
+    const pTxt = pinned ? '★' : '☆';
+    if (pb.textContent !== pTxt) pb.textContent = pTxt;
+    const pTip = pinned ? '取消置顶' : '置顶会话';
+    if (pb.title !== pTip) pb.title = pTip;
+  }
+  const st = p.status || 'idle';
+  const bg = el.querySelector('.badge');
+  if (bg) {
+    const bCls = 'badge ' + st;
+    if (bg.className !== bCls) bg.className = bCls;
+    const dt = bg.querySelector('.dot');
+    const dCls = 'dot ' + st;
+    if (dt && dt.className !== dCls) dt.className = dCls;
+    const bt = bg.querySelector('.badge-txt');
+    const bTxt = STATE_LABEL[st] || st;
+    if (bt && bt.textContent !== bTxt) bt.textContent = bTxt;
+  }
+  const nt = el.querySelector('.node-tag');
+  if (nt) {
+    const nCls = p.node_id !== 'local' ? 'node-tag remote' : 'node-tag';
+    if (nt.className !== nCls) nt.className = nCls;
+    const nTxt = p.node_id || 'local';
+    if (nt.textContent !== nTxt) nt.textContent = nTxt;
+  }
+  const tt = el.querySelector('.card-meta > .tool-tag:not(.sib-tag)');
+  if (tt) {
+    const tVal = p.tool || '';
+    if (tt.getAttribute('data-tool') !== tVal) tt.setAttribute('data-tool', tVal);
+    if (tt.textContent !== tVal) tt.textContent = tVal;
+  }
+  const stg = el.querySelector('.sib-tag');
+  if (stg) {
+    if (sibCount > 1) {
+      stg.style.display = '';
+      const sTxt = '⧉' + sibCount + '窗';
+      if (stg.textContent !== sTxt) stg.textContent = sTxt;
+    } else stg.style.display = 'none';
+  }
+  const df = el.querySelector('.draft-tag');
+  if (df) df.style.display = hasDraft ? '' : 'none';
+  const ag = el.querySelector('.age-txt');
+  if (ag) {
+    const aTxt = fmtCardAge(p) + (p.muted ? ' · 静音' : '');
+    if (ag.textContent !== aTxt) ag.textContent = aTxt;
+  }
+  const tl = el.querySelector('.card-title');
+  if (tl) {
+    if (p.title) {
+      tl.style.display = '';
+      if (tl.textContent !== p.title) tl.textContent = p.title;
+    } else tl.style.display = 'none';
+  }
 }
 
 function renderList() {
   syncQuickChipUI();
-  const items = getVisibleSortedPanes();
+  syncSortModeUI();
   const box = document.getElementById('sessionList');
-  if (!items.length) { setHtmlIfChanged(box, '<div style="text-align:center;color:var(--muted);padding:28px 10px;font-size:13px">没有匹配的会话</div>'); return; }
-  const html = items.map(p => {
-    const active = p.remote_key === selectedKey ? ' active' : '';
-    const pinned = isPanePinned(p.remote_key);
-    const hasDraft = hasComposerDraft(p.remote_key);
-    const isUnread = !!(unreadPanesMap[p.remote_key] && p.remote_key !== selectedKey);
-    const sibCount = allSessionPanes.filter(x => x.node_id === p.node_id && x.session === p.session).length;
-    const subTag = sibCount > 1 ? `<span class="tool-tag">⧉${sibCount}窗</span>` : '';
-    const draftTag = hasDraft ? `<span class="draft-tag">草稿</span>` : '';
-    const unreadDot = isUnread ? `<span class="unread-glow" title="有新回复/状态更新"></span>` : '';
-    return `<div class="card${active}" onclick="selectPane('${esc(p.remote_key)}')">
-      <div class="card-top"><span class="sess-name-wrap">${unreadDot}<span class="sess-name">${esc(p.session)}</span></span><span class="card-acts"><button type="button" class="card-new-btn" onclick="startNewConvSameDir('${esc(p.remote_key)}',event)" title="同目录开启新对话">+</button><button type="button" class="pin-btn${pinned?' pinned':''}" onclick="togglePinPane('${esc(p.remote_key)}',event)" title="${pinned?'取消置顶':'置顶会话'}">${pinned?'★':'☆'}</button><span class="badge ${esc(p.status)}"><span class="dot ${esc(p.status)}"></span>${STATE_LABEL[p.status]||p.status}</span></span></div>
-      <div class="card-meta"><span class="${p.node_id!=='local'?'node-tag remote':'node-tag'}">${esc(p.node_id)}</span><span class="tool-tag" data-tool="${esc(p.tool)}">${esc(p.tool)}</span>${subTag}${draftTag}<span>${fmtAge(p.status_since)}${p.muted?' · 静音':''}</span></div>
-      ${p.title ? `<div class="card-title">${esc(p.title)}</div>` : ''}
-    </div>`;
-  }).join('');
-  setHtmlIfChanged(box, html);
+  if (!box) return;
+  const { groups, hasSearch } = getGroupedSortedPanes();
+  if (!groups.length) {
+    box._lastHtml = '';
+    if (!box.querySelector('[data-empty="1"]')) {
+      box.innerHTML = '<div data-empty="1" style="text-align:center;color:var(--muted);padding:28px 10px;font-size:13px">没有匹配的会话</div>';
+    }
+    return;
+  }
+  const sibCounts = new Map();
+  allSessionPanes.forEach(x => {
+    const sk = (x.node_id || 'local') + '::' + (x.session || '');
+    sibCounts.set(sk, (sibCounts.get(sk) || 0) + 1);
+  });
+
+  const existingGrps = new Map();
+  const existingCards = new Map();
+  Array.from(box.children).forEach(ch => {
+    if (ch.dataset.grp) existingGrps.set(ch.dataset.grp, ch);
+    else if (ch.dataset.key) existingCards.set(ch.dataset.key, ch);
+    else ch.remove();
+  });
+
+  const desired = [];
+  const keepSet = new Set();
+  groups.forEach(g => {
+    const isCollapsed = !hasSearch && !!collapsedGroups[g.id];
+    let hdrEl = existingGrps.get(g.id);
+    if (!hdrEl) hdrEl = _createGroupHdrEl(g.id);
+    _updateGroupHdrEl(hdrEl, g.label, g.items.length, isCollapsed);
+    desired.push(hdrEl);
+    keepSet.add(hdrEl);
+    if (isCollapsed) return;
+    g.items.forEach(p => {
+      const rk = p.remote_key;
+      let cEl = existingCards.get(rk);
+      if (!cEl) cEl = _createCardEl(rk);
+      const sk = (p.node_id || 'local') + '::' + (p.session || '');
+      _updateCardEl(cEl, p, sibCounts.get(sk) || 1);
+      desired.push(cEl);
+      keepSet.add(cEl);
+    });
+  });
+
+  // Remove stale nodes first, then reconcile order in-place (zero movement when unchanged).
+  Array.from(box.children).forEach(ch => { if (!keepSet.has(ch)) ch.remove(); });
+  let cur = box.firstChild;
+  for (let i = 0; i < desired.length; i++) {
+    const node = desired[i];
+    if (node !== cur) box.insertBefore(node, cur);
+    else cur = cur.nextSibling;
+  }
 }
 
 function mobileBackToList() {
@@ -439,7 +739,7 @@ function selectPane(key) {
     lastTranscriptMsgCount = 0; lastLiveActivity = null; sessionFileRefs = []; activeDiffCount = 0;
     const _prevRead = readPosMap[key];
     pendingReadAnchor = (_prevRead && _prevRead.msgCount > 0) ? Number(_prevRead.msgCount) : 0;
-    if (unreadPanesMap[key]) delete unreadPanesMap[key];
+    if (unreadPanesMap[key]) { delete unreadPanesMap[key]; sessionGraceActive.add(key); }
     seenPaneSigMap[key] = `${p.status}|${p.last_output_hash || ''}|${String(p.last_summary || '').slice(-32)}`;
     _saveSeenMap();
     currentInteractivePrompt = null; currentInteractiveKey = ''; lastInteractiveSig = ''; renderInteractivePrompt(null, '');
@@ -1264,6 +1564,10 @@ function toggleRightWide() {
   _syncRightPanelClasses();
 }
 function toggleRightReaderRaw() {
+  if (typeof dvSwitchView === 'function' && typeof dvState !== 'undefined' && dvState.fileType === 'markdown') {
+    dvSwitchView(dvState.view === 'raw' ? 'markdown' : 'raw');
+    return;
+  }
   rpRawMode = !rpRawMode;
   const ren = document.getElementById('rpRendered');
   const raw = document.getElementById('rpRaw');
@@ -1304,7 +1608,11 @@ function _showInRightReader(opts) {
       mEl.innerHTML = `${tags.length ? `<div class="row" style="gap:5px;margin-bottom:${m.summary?'4px':'0'}">${tags.join('')}</div>` : ''}${m.summary ? `<div>${esc(m.summary)}</div>` : ''}`;
     } else mEl.style.display = 'none';
   }
-  if (renEl) {
+  if (rawEl) { rawEl.textContent = rpCurrentContent; rawEl.style.display = 'none'; }
+  if (rawBtn) rawBtn.style.display = 'none';
+  if (typeof mountDataViewer === 'function') {
+    mountDataViewer(opts);
+  } else if (renEl) {
     if (rpCurrentType === 'markdown') {
       renEl.innerHTML = renderMarkdownRich(rpCurrentContent, true);
     } else if (rpCurrentType === 'json' || rpCurrentType === 'code') {
@@ -1314,8 +1622,6 @@ function _showInRightReader(opts) {
     }
     renEl.style.display = 'block';
   }
-  if (rawEl) { rawEl.textContent = rpCurrentContent; rawEl.style.display = 'none'; }
-  if (rawBtn) { rawBtn.style.display = rpCurrentType === 'markdown' ? 'inline-flex' : 'none'; rawBtn.textContent = '源码'; }
   openRightPanel('reader');
 }
 async function openWorkspaceFile(rawPath) {
@@ -1323,11 +1629,20 @@ async function openWorkspaceFile(rawPath) {
   if (!p) { toast('请先选择一个会话', true); return; }
   const clean = String(rawPath || '').trim();
   if (!clean) return;
+  let lineStart = 0, lineEnd = 0;
+  const lm = clean.match(/#L?(\d+)(?:-L?(\d+))?$/i);
+  if (lm) {
+    lineStart = parseInt(lm[1], 10) || 0;
+    lineEnd = lm[2] ? (parseInt(lm[2], 10) || lineStart) : lineStart;
+    if (lineEnd < lineStart) { const tmp = lineStart; lineStart = lineEnd; lineEnd = tmp; }
+  }
   openRightPanel('reader');
   const tEl = document.getElementById('rpReaderTitle');
   const renEl = document.getElementById('rpRendered');
-  if (tEl) tEl.textContent = clean.split('/').pop() || clean;
-  if (renEl) renEl.innerHTML = '<div style="color:var(--muted);padding:16px">加载文件中...</div>';
+  const modeBar = document.getElementById('rpModeBar');
+  if (modeBar) modeBar.style.display = 'none';
+  if (tEl) tEl.textContent = clean.replace(/#L?\d+(?:-L?\d+)?$/i, '').split('/').pop() || clean;
+  if (renEl) { renEl.style.display = 'block'; renEl.innerHTML = '<div style="color:var(--muted);padding:16px">加载文件中...</div>'; }
   const url = `/api/read_file?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd || '')}&path=${encodeURIComponent(clean)}`;
   const d = await apiGet(url);
   if (!d || !d.ok) {
@@ -1343,6 +1658,11 @@ async function openWorkspaceFile(rawPath) {
     lang: d.lang || 'text',
     size: d.size || 0,
     truncated: !!d.truncated,
+    table: d.table || null,
+    json_meta: d.json_meta || null,
+    jsonl_items: d.jsonl_items || null,
+    lineStart,
+    lineEnd,
   });
 }
 function renderRightOverview() {
@@ -1375,7 +1695,7 @@ function renderRightOverview() {
       return `<button type="button" class="rp-item" onclick="openWorkspaceFile('${esc(safeP)}')"><div class="rp-item-title">${esc(rf.label)}</div><div class="rp-item-sub">${esc(rf.path)}</div></button>`;
     }).join('');
   } else {
-    refHtml += '<div class="rp-empty">回复中出现的 Markdown / JSON / 代码链接会自动出现在这里</div>';
+    refHtml += '<div class="rp-empty">回复中出现的 Markdown / JSON / Excel / CSV / TSV / 代码链接会自动出现在这里</div>';
   }
   refHtml += '</div>';
   parts.push(refHtml);

@@ -394,7 +394,7 @@ const _HL_KW = /\b(def|class|return|import|from|as|if|elif|else|for|while|try|ex
 function highlightCode(src, lang) {
   const s = String(src || '');
   const l = String(lang || '').toLowerCase();
-  if (!s || l === 'text' || l === 'txt' || l === 'plain' || /[│├└┌┐┘─┬┴┼]/.test(s)) return esc(s);
+  if (!s || l === 'text' || l === 'txt' || l === 'plain' || (l !== 'json' && l !== 'html' && l !== 'xml' && l !== 'svg' && /[│├└┌┐┘─┬┴┼]/.test(s))) return esc(s);
   if (l === 'diff' || l === 'patch') {
     return s.split('\n').map(ln => {
       if (ln.startsWith('@@')) return `<span class="tok-diff-hunk">${esc(ln)}</span>`;
@@ -403,13 +403,37 @@ function highlightCode(src, lang) {
       return esc(ln);
     }).join('\n');
   }
+  if (l === 'html' || l === 'xml' || l === 'svg') {
+    const hst = [];
+    const hhold = (html) => { const k = hst.length; hst.push(html); return '\x00HT' + k + '\x00'; };
+    const hlTagInner = (inner) => {
+      let t = inner;
+      const ast = [];
+      const ahold = (h) => { const k = ast.length; ast.push(h); return '\x00AT' + k + '\x00'; };
+      t = t.replace(/("(?:\\.|[^"])*"|'(?:\\.|[^'])*')/g, (m) => ahold(`<span class="tok-str">${esc(m)}</span>`));
+      t = esc(t);
+      t = t.replace(/^(\/?[A-Za-z_][\w:.-]*)/, '<span class="tok-tag">$1</span>');
+      t = t.replace(/(\s)([A-Za-z_:][\w:.-]*)(\s*=)/g, '$1<span class="tok-attr">$2</span>$3');
+      t = t.replace(/\x00AT(\d+)\x00/g, (_, idx) => ast[Number(idx)]);
+      return t;
+    };
+    let out = s.replace(/<!--[\s\S]*?-->/g, (m) => hhold(`<span class="tok-cmt">${esc(m)}</span>`));
+    out = out.replace(/<!DOCTYPE[^>]*>/gi, (m) => hhold(`<span class="tok-kw">${esc(m)}</span>`));
+    out = out.replace(/<(\/?[A-Za-z_][\w:.-]*(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*\/?)>/g, (_, inner) =>
+      hhold(`<span class="tok-punc">&lt;</span>${hlTagInner(inner)}<span class="tok-punc">&gt;</span>`)
+    );
+    out = esc(out);
+    out = out.replace(/&amp;([#A-Za-z0-9]+;)/g, '<span class="tok-ent">&amp;$1</span>');
+    out = out.replace(/\x00HT(\d+)\x00/g, (_, idx) => hst[Number(idx)]);
+    return out;
+  }
   const st = [];
   const hold = (html) => { const k = st.length; st.push(html); return '\x00HL' + k + '\x00'; };
   // 1. Stash comments and strings first so keywords inside them stay untouched.
   let out = s.replace(/("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`)/g, (m) => hold(`<span class="tok-str">${esc(m)}</span>`));
-  if (['py','python','sh','bash','zsh','shell','yaml','yml','toml','r','ruby'].includes(l)) {
+  if (['py','python','sh','bash','zsh','shell','yaml','yml','toml','ini','r','ruby'].includes(l)) {
     out = out.replace(/(#[^\n]*)/g, (m) => hold(`<span class="tok-cmt">${esc(m)}</span>`));
-  } else if (['sql'].includes(l)) {
+  } else if (['sql','lua'].includes(l)) {
     out = out.replace(/(--[^\n]*)/g, (m) => hold(`<span class="tok-cmt">${esc(m)}</span>`));
   } else {
     out = out.replace(/(\/\/[^\n]*|\/\*[\s\S]*?\*\/)/g, (m) => hold(`<span class="tok-cmt">${esc(m)}</span>`));
@@ -424,7 +448,9 @@ function highlightCode(src, lang) {
   }
   out = out.replace(_HL_KW, '<span class="tok-kw">$1</span>');
   out = out.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>');
-  out = out.replace(/\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()/g, (m) => m.startsWith('tok-') ? m : `<span class="tok-fn">${m}</span>`);
+  if (l !== 'json') {
+    out = out.replace(/\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()/g, (m) => m.startsWith('tok-') ? m : `<span class="tok-fn">${m}</span>`);
+  }
   out = out.replace(/\x00HL(\d+)\x00/g, (_, idx) => st[Number(idx)]);
   return out;
 }
@@ -477,8 +503,37 @@ function renderMarkdownRich(src, collectCopy) {
     return t;
   };
 
-  const isTableSep = (ln) => /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/.test(ln);
-  const splitCells = (ln) => ln.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+  const isTableSep = (ln) => /^\s*\|(?:\s*:?-{1,}:?\s*\|)+\s*$/.test(ln) || /^\s*:?-{1,}:?(?:\s*\|\s*:?-{1,}:?)+\s*$/.test(ln);
+  const splitCells = (ln) => {
+    let s = String(ln || '').trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+    const cells = [];
+    let cur = '', tickLen = 0;
+    for (let k = 0; k < s.length; k++) {
+      const ch = s[k];
+      if (ch === '\\' && k + 1 < s.length && s[k + 1] === '|') {
+        cur += '|'; k++; continue;
+      }
+      if (ch === '`') {
+        let run = 1;
+        while (k + run < s.length && s[k + run] === '`') run++;
+        if (tickLen === 0) tickLen = run;
+        else if (tickLen === run) tickLen = 0;
+        cur += '`'.repeat(run);
+        k += run - 1;
+        continue;
+      }
+      if (ch === '|' && tickLen === 0) {
+        cells.push(cur.trim());
+        cur = '';
+        continue;
+      }
+      cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
+  };
   const parseAligns = (ln) => splitCells(ln).map(c => {
     const l = c.startsWith(':'), r = c.endsWith(':');
     if (l && r) return 'center';

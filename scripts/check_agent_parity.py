@@ -7,12 +7,13 @@ interactive prompt parser) so Hub and remote nodes never silently drift.
 
 import os
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from ai_panel import detector, skills  # noqa: E402
+from ai_panel import detector, fs_browser, skills  # noqa: E402
 from scripts import ai_panel_agent as agent  # noqa: E402
 
 
@@ -63,6 +64,27 @@ def main() -> int:
         a = agent.parse_interactive_prompt(sample)
         if h != a:
             errors.append("parse_interactive_prompt mismatch on sample {}: hub={} agent={}".format(idx, h, a))
+
+    with tempfile.TemporaryDirectory() as td:
+        ag = agent.RemoteAgent("http://127.0.0.1:0", "tok", "n1")
+        samples_f = {
+            "a.csv": "name,score\nalpha,10\nbeta,20\n",
+            "b.tsv": "k\tv\nx\t1\ny\t2\n",
+            "c.json": '{"items":[{"id":1,"v":"ok"},{"id":2,"v":"hi"}],"token":"sk-1234567890abcdefgh"}',
+            "d.jsonl": '{"id":1,"n":3}\n{"id":2,"n":4}\n',
+            "e.html": "<html><body><h1>Hello</h1></body></html>",
+            "f.svg": '<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>',
+            "g.py": "def f():\n    return 1\n",
+            "Makefile": "all:\n\t@echo ok\n",
+        }
+        for fname, body in samples_f.items():
+            fp = os.path.join(td, fname)
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(body)
+            hr = fs_browser.read_workspace_file("./" + fname, cwd=td)
+            ar = ag.exec_command("read_file", {"path": "./" + fname, "cwd": td})
+            if hr.get("file_type") != ar.get("file_type") or hr.get("lang") != ar.get("lang") or hr.get("table") != ar.get("table") or hr.get("json_meta") != ar.get("json_meta"):
+                errors.append("read_file parity mismatch for {}: hub_type={}/{} agent_type={}/{}".format(fname, hr.get("file_type"), hr.get("lang"), ar.get("file_type"), ar.get("lang")))
 
     if errors:
         for e in errors:

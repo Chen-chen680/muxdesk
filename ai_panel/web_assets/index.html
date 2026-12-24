@@ -101,6 +101,12 @@
         <button type="button" class="qchip active" data-qchip="all" onclick="quickChipStatus('all')">全部</button>
         <button type="button" class="qchip" data-qchip="attention" onclick="quickChipStatus('attention')">待处理</button>
         <button type="button" class="qchip" data-qchip="running" onclick="quickChipStatus('running')">运行中</button>
+        <select class="aside-sort-sel" id="sortMode" onchange="onSortModeChange(this.value)" title="左侧会话排序与分组规则">
+          <option value="smart">智能分组</option>
+          <option value="name">固定顺序</option>
+          <option value="recent">最近活跃</option>
+          <option value="node">按节点</option>
+        </select>
       </div>
       <label class="chk"><input type="checkbox" id="includeAll" onchange="fetchPanes()"> 显示普通 tmux shell</label>
     </div>
@@ -298,12 +304,13 @@
       <div class="rp-reader-hdr">
         <div class="rp-reader-title" id="rpReaderTitle">未选择文件</div>
         <div class="row" style="gap:4px;flex:0 0 auto">
-          <button type="button" class="btn btn-sm" id="rpRawBtn" onclick="toggleRightReaderRaw()">源码</button>
+          <button type="button" class="btn btn-sm" id="rpRawBtn" onclick="toggleRightReaderRaw()" style="display:none">源码</button>
           <button type="button" class="btn btn-sm" onclick="copyRightReader()">复制</button>
         </div>
       </div>
       <div class="rp-reader-path" id="rpReaderPath" style="display:none"></div>
       <div class="art-meta-bar" id="rpMetaBar" style="display:none;margin:0 12px 8px"></div>
+      <div class="dv-mode-bar" id="rpModeBar" style="display:none"></div>
       <div class="rp-reader-content">
         <div id="rpRendered" class="md-view"></div>
         <pre id="rpRaw" class="term wrap" style="display:none"></pre>

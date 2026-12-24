@@ -929,8 +929,14 @@ class WebConsoleServer:
                     if not isinstance(data, dict):
                         self._send_json(400, {"ok": False, "error": "invalid json"})
                         return
-                    allowed_keys = ("theme", "font_fam", "font_size", "md_bar", "prompts_open", "pinned_keys")
+                    allowed_keys = ("theme", "font_fam", "font_size", "md_bar", "prompts_open", "pinned_keys", "sort_mode")
                     clean = {k: data[k] for k in allowed_keys if k in data}
+                    if "sort_mode" in clean:
+                        sm = str(clean["sort_mode"] or "").strip()
+                        if sm in ("smart", "name", "recent", "node"):
+                            clean["sort_mode"] = sm
+                        else:
+                            del clean["sort_mode"]
                     if "pinned_keys" in clean:
                         raw_pk = clean["pinned_keys"]
                         if isinstance(raw_pk, list):

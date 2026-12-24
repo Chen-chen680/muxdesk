@@ -14,6 +14,7 @@ _JS_MODULES = (
     "02_panes_and_views.js",
     "03_controls.js",
     "04_prefs_and_features.js",
+    "05_data_viewer.js",
 )
 
 

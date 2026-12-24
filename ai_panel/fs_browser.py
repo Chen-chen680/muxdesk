@@ -1,11 +1,12 @@
 """Safe directory browsing and creation helpers for the Web session creator."""
 
-import json
 import os
 import re
 import subprocess
 from typing import Any, Dict, List
+from urllib.parse import unquote
 
+from . import data_preview
 from .sanitizer import redact_secrets
 
 _MAX_DIRS = 300
@@ -17,14 +18,26 @@ _SENSITIVE_NAME_RE = re.compile(
 )
 _SENSITIVE_DIR_PARTS = {".ssh", ".aws", ".gnupg", ".kube"}
 _EXT_TO_LANG = {
-    ".py": "python", ".js": "javascript", ".mjs": "javascript", ".ts": "typescript",
-    ".tsx": "typescript", ".jsx": "javascript", ".json": "json", ".jsonl": "json",
-    ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".sh": "bash", ".bash": "bash",
-    ".sql": "sql", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".c": "c", ".h": "c",
-    ".hpp": "cpp", ".go": "go", ".rs": "rust", ".css": "css", ".html": "html",
-    ".xml": "xml", ".csv": "text", ".tsv": "text", ".log": "text", ".txt": "text",
-    ".md": "markdown", ".markdown": "markdown",
+    ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "typescript", ".tsx": "typescript", ".jsx": "javascript",
+    ".json": "json", ".jsonl": "json", ".ndjson": "json",
+    ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".ini": "ini", ".cfg": "ini", ".conf": "ini",
+    ".sh": "bash", ".bash": "bash", ".zsh": "bash", ".sql": "sql",
+    ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".c": "c", ".h": "c", ".hpp": "cpp",
+    ".go": "go", ".rs": "rust", ".java": "java", ".kt": "kotlin", ".rb": "ruby", ".php": "php",
+    ".r": "r", ".lua": "lua", ".proto": "proto", ".diff": "diff", ".patch": "diff",
+    ".css": "css", ".scss": "css", ".less": "css",
+    ".html": "html", ".htm": "html", ".xhtml": "html", ".svg": "svg", ".xml": "xml",
+    ".vue": "html", ".svelte": "html",
+    ".csv": "csv", ".tsv": "tsv", ".tab": "tsv",
+    ".xlsx": "xlsx", ".xlsm": "xlsx", ".xls": "xls",
+    ".log": "text", ".txt": "text", ".md": "markdown", ".markdown": "markdown",
 }
+_SPECIAL_NAME_LANG = {
+    "makefile": "bash", "dockerfile": "bash", "cmakelists.txt": "bash",
+    "jenkinsfile": "java", "cargo.toml": "toml", "pyproject.toml": "toml",
+}
+_MAX_HTML_READ_BYTES = 524288
 
 
 def _is_sensitive_file(name: str) -> bool:
@@ -173,10 +186,10 @@ def read_workspace_file(path: str, cwd: str = "", max_bytes: int = _MAX_READ_BYT
         return {"ok": False, "error": "无效的文件路径"}
     # Strip optional line/fragment suffixes (e.g. ./P0.md#L10-L20 or file:///...)
     if raw.startswith("file://"):
-        raw = raw[7:]
+        raw = unquote(raw[7:])
     raw = re.sub(r"#L?\d+(?:-L?\d+)?$", "", raw, flags=re.IGNORECASE)
     raw = raw.split("#", 1)[0].split("?", 1)[0].strip()
-    if not raw:
+    if not raw or "\x00" in raw:
         return {"ok": False, "error": "无效的文件路径"}
 
     home = os.path.expanduser("~")
@@ -226,37 +239,78 @@ def read_workspace_file(path: str, cwd: str = "", max_bytes: int = _MAX_READ_BYT
         st = os.stat(target)
         size = int(st.st_size)
         mtime = float(st.st_mtime)
-        cap = max(4096, min(int(max_bytes or _MAX_READ_BYTES), 262144))
+    except OSError as exc:
+        return {"ok": False, "error": "读取文件失败: {}".format(exc)}
+
+    ext = os.path.splitext(fname)[1].lower()
+    lang = _EXT_TO_LANG.get(ext) or _SPECIAL_NAME_LANG.get(fname.lower(), "text")
+    rel_path = os.path.relpath(target, cwd_real) if (cwd_real and target.startswith(cwd_real + os.sep)) else target
+
+    if ext in (".xlsx", ".xlsm"):
+        parsed_xlsx = data_preview.parse_xlsx_file(target, size)
+        if not parsed_xlsx.get("ok"):
+            return parsed_xlsx
+        parsed_xlsx.update({"name": fname, "path": target, "rel_path": rel_path, "size": size, "mtime": mtime})
+        return parsed_xlsx
+
+    try:
+        if ext in (".csv", ".tsv", ".tab", ".json", ".jsonl", ".ndjson", ".xls"):
+            cap = data_preview.MAX_STRUCT_READ_BYTES
+        elif ext in (".html", ".htm", ".xhtml", ".svg"):
+            cap = _MAX_HTML_READ_BYTES
+        else:
+            cap = max(4096, min(int(max_bytes or _MAX_READ_BYTES), 262144))
         with open(target, "rb") as f:
             raw_bytes = f.read(cap)
     except OSError as exc:
         return {"ok": False, "error": "读取文件失败: {}".format(exc)}
 
+    if ext == ".xls":
+        if data_preview.is_ole2_xls(raw_bytes[:16]):
+            return {"ok": False, "error": "暂不支持旧版二进制 .xls 格式，请转换为 .xlsx 或 .csv 后预览"}
+        if b"\x00" in raw_bytes[:2048]:
+            return {"ok": False, "error": "不支持预览二进制文件"}
+        probe = raw_bytes[:512].lstrip().lower()
+        if probe.startswith((b"<?xml", b"<html", b"<!doctype", b"<table", b"<workbook")):
+            return {
+                "ok": True, "name": fname, "path": target, "rel_path": rel_path,
+                "file_type": "code", "lang": "xml" if probe.startswith(b"<?xml") else "html",
+                "size": size, "mtime": mtime, "truncated": size > len(raw_bytes),
+                "content": redact_secrets(raw_bytes[:_MAX_READ_BYTES].decode("utf-8", errors="replace")),
+            }
+        parsed_xls = data_preview.parse_delimited_bytes(raw_bytes, size, ".tsv" if b"\t" in raw_bytes[:4096] else ".csv")
+        parsed_xls.update({"ok": True, "name": fname, "path": target, "rel_path": rel_path, "size": size, "mtime": mtime})
+        return parsed_xls
+
     if b"\x00" in raw_bytes[:2048]:
         return {"ok": False, "error": "不支持预览二进制文件"}
 
+    if ext in (".csv", ".tsv", ".tab"):
+        parsed_tbl = data_preview.parse_delimited_bytes(raw_bytes, size, ext)
+        parsed_tbl.update({"ok": True, "name": fname, "path": target, "rel_path": rel_path, "size": size, "mtime": mtime})
+        return parsed_tbl
+
+    if ext == ".json":
+        parsed_js = data_preview.parse_json_bytes(raw_bytes, size)
+        parsed_js.update({"ok": True, "name": fname, "path": target, "rel_path": rel_path, "size": size, "mtime": mtime})
+        return parsed_js
+
+    if ext in (".jsonl", ".ndjson"):
+        parsed_jl = data_preview.parse_jsonl_bytes(raw_bytes, size)
+        parsed_jl.update({"ok": True, "name": fname, "path": target, "rel_path": rel_path, "size": size, "mtime": mtime})
+        return parsed_jl
+
     content = raw_bytes.decode("utf-8", errors="replace")
     truncated = size > cap
-    ext = os.path.splitext(fname)[1].lower()
-    lang = _EXT_TO_LANG.get(ext, "text")
     if ext in (".md", ".markdown"):
         file_type = "markdown"
-    elif ext == ".json":
-        file_type = "json"
-        if not truncated:
-            try:
-                parsed = json.loads(content)
-                pretty = json.dumps(parsed, ensure_ascii=False, indent=2)
-                if len(pretty) <= cap * 2:
-                    content = pretty
-            except ValueError:
-                pass
+    elif ext in (".html", ".htm", ".xhtml", ".svg"):
+        file_type = "html"
     elif lang != "text":
         file_type = "code"
     else:
         file_type = "text"
 
-    rel_path = os.path.relpath(target, cwd_real) if (cwd_real and target.startswith(cwd_real + os.sep)) else target
     return {
         "ok": True,
         "name": fname,

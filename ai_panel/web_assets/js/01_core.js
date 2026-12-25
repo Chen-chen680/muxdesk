@@ -915,3 +915,175 @@ function handleSmartMdKeydown(e, el, onAfter, allowOpenCmdPalette) {
   return false;
 }
 
+/* ---- Claude Code-style Pasted Text Collapse (Composers & Chat Stream) ---- */
+const _PASTE_FOLD_LINES = 6;
+const _PASTE_FOLD_CHARS = 380;
+const pasteFoldStore = {}; // scopeKey -> [{ id, num, token, text, lines, chars, open }]
+let _pasteFoldSeq = 0;
+
+function _pasteScopeList(scopeKey) {
+  const k = scopeKey || '__default__';
+  if (!Array.isArray(pasteFoldStore[k])) pasteFoldStore[k] = [];
+  return pasteFoldStore[k];
+}
+
+function _jsAttrEsc(s) {
+  return esc(String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+}
+
+function renderPasteChips(scopeKey, taId, stripId) {
+  const stripEl = document.getElementById(stripId);
+  if (!stripEl) return;
+  const list = _pasteScopeList(scopeKey);
+  if (!list.length) {
+    stripEl.style.display = 'none';
+    stripEl.innerHTML = '';
+    return;
+  }
+  const sKey = _jsAttrEsc(scopeKey);
+  const tId = _jsAttrEsc(taId);
+  const stId = _jsAttrEsc(stripId);
+  stripEl.style.display = 'flex';
+  stripEl.innerHTML = list.map(it => {
+    const cid = _jsAttrEsc(it.id);
+    const sz = typeof fmtBytes === 'function' ? fmtBytes(it.chars) : `${it.chars} 字`;
+    return `<div class="paste-chip">
+      <div class="paste-chip-hdr">
+        <span class="paste-chip-lbl">已粘贴文本 #${it.num} · ${it.lines} 行 · ${sz}</span>
+        <span class="paste-chip-acts">
+          <button type="button" class="paste-chip-btn" onclick="togglePasteChipPreview('${sKey}','${cid}','${tId}','${stId}')">${it.open ? '收起' : '展开'}</button>
+          <button type="button" class="paste-chip-btn" onclick="expandPasteChipIntoInput('${sKey}','${cid}','${tId}','${stId}')" title="把原文展开回输入框以便编辑">编辑</button>
+          <button type="button" class="paste-chip-x" onclick="removePasteChip('${sKey}','${cid}','${tId}','${stId}')" title="移除此段粘贴内容">×</button>
+        </span>
+      </div>
+      <pre class="paste-chip-pre" style="display:${it.open ? 'block' : 'none'}">${esc(it.text.slice(0, 12000))}${it.text.length > 12000 ? '\n…（预览已截断，发送时保留完整内容）' : ''}</pre>
+    </div>`;
+  }).join('');
+}
+
+function syncPasteChips(scopeKey, el, stripId) {
+  const list = _pasteScopeList(scopeKey);
+  if (!list.length) {
+    const st = document.getElementById(stripId);
+    if (st && st.style.display !== 'none') { st.style.display = 'none'; st.innerHTML = ''; }
+    return;
+  }
+  const val = String((el && el.value) || '');
+  const kept = list.filter(it => val.includes(it.token));
+  if (kept.length !== list.length) pasteFoldStore[scopeKey || '__default__'] = kept;
+  renderPasteChips(scopeKey, el ? el.id : '', stripId);
+}
+
+function maybeFoldPastedText(ev, el, scopeKey, stripId, onAfter) {
+  const cd = ev && (ev.clipboardData || window.clipboardData);
+  if (!cd || !el) return false;
+  const raw = String(cd.getData('text') || '');
+  if (!raw) return false;
+  const norm = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const lines = norm.split('\n').length;
+  if (lines < _PASTE_FOLD_LINES && norm.length < _PASTE_FOLD_CHARS) return false;
+  ev.preventDefault();
+  const list = _pasteScopeList(scopeKey);
+  const num = list.length ? (Math.max.apply(null, list.map(x => x.num)) + 1) : 1;
+  const id = 'pc_' + (++_pasteFoldSeq) + '_' + Date.now().toString(36);
+  const token = `[已粘贴文本 #${num} · ${lines}行]`;
+  list.push({ id, num, token, text: norm, lines, chars: norm.length, open: false });
+  const s = el.selectionStart || 0, e = el.selectionEnd || 0;
+  mdApplyToEl(el, s, e, token, s + token.length, s + token.length, onAfter);
+  renderPasteChips(scopeKey, el.id, stripId);
+  if (typeof toast === 'function') toast(`已折叠粘贴内容（${lines} 行），发送时自动展开全文`);
+  return true;
+}
+
+function togglePasteChipPreview(scopeKey, chipId, taId, stripId) {
+  const it = _pasteScopeList(scopeKey).find(x => x.id === chipId);
+  if (!it) return;
+  it.open = !it.open;
+  renderPasteChips(scopeKey, taId, stripId);
+}
+
+function _triggerPasteInputEvent(el) {
+  if (!el) return;
+  try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (_) {}
+}
+
+function expandPasteChipIntoInput(scopeKey, chipId, taId, stripId) {
+  const el = document.getElementById(taId);
+  const list = _pasteScopeList(scopeKey);
+  const idx = list.findIndex(x => x.id === chipId);
+  if (idx < 0 || !el) return;
+  const it = list[idx];
+  el.value = String(el.value || '').split(it.token).join(it.text);
+  list.splice(idx, 1);
+  renderPasteChips(scopeKey, taId, stripId);
+  _triggerPasteInputEvent(el);
+  try { el.focus(); } catch (_) {}
+}
+
+function removePasteChip(scopeKey, chipId, taId, stripId) {
+  const el = document.getElementById(taId);
+  const list = _pasteScopeList(scopeKey);
+  const idx = list.findIndex(x => x.id === chipId);
+  if (idx < 0) return;
+  const it = list[idx];
+  list.splice(idx, 1);
+  if (el) {
+    el.value = String(el.value || '').split(it.token).join('').replace(/\n{3,}/g, '\n\n');
+    _triggerPasteInputEvent(el);
+  }
+  renderPasteChips(scopeKey, taId, stripId);
+}
+
+function expandPasteTokens(scopeKey, rawText) {
+  let out = String(rawText || '');
+  const list = _pasteScopeList(scopeKey);
+  for (const it of list) {
+    if (out.includes(it.token)) out = out.split(it.token).join(it.text);
+  }
+  return out;
+}
+
+function clearPasteChips(scopeKey, stripId) {
+  pasteFoldStore[scopeKey || '__default__'] = [];
+  const st = document.getElementById(stripId);
+  if (st) { st.style.display = 'none'; st.innerHTML = ''; }
+}
+
+function isLongUserMessage(rawText) {
+  const s = String(rawText || '');
+  if (!s) return false;
+  return s.length > 260 || s.split('\n').length >= 7;
+}
+
+function buildUserFoldHtml(rawText, foldKey, domId, openSet, compactMode) {
+  const s = String(rawText || '');
+  const lines = s.split('\n');
+  const lineCount = lines.length;
+  const isOpen = !!(openSet && openSet.has(foldKey));
+  let preview = lines.slice(0, compactMode ? 3 : 4).join('\n').slice(0, compactMode ? 180 : 220);
+  const hiddenLines = Math.max(0, lineCount - (compactMode ? 3 : 4));
+  if (((preview.match(/```/g) || []).length) % 2 === 1) preview += '\n```';
+  else if (preview.length < s.length) preview += '…';
+  const hdrTxt = hiddenLines > 0 ? `已折叠 · 共 ${lineCount} 行 · ${s.length} 字` : `长输入 · ${s.length} 字`;
+  const btnLbl = isOpen ? '收起' : `展开全文${hiddenLines > 0 ? ' (+' + hiddenLines + ' 行)' : ''}`;
+  return `<div class="user-fold-bar"><span>${esc(hdrTxt)}</span><button type="button" class="user-fold-btn user-fold-bar-btn" data-uf-key="${esc(foldKey)}" onclick="toggleAnyUserFold('${_jsAttrEsc(domId)}',this)">${esc(btnLbl)}</button></div>`
+    + `<div id="${esc(domId)}_s" class="md-view"${isOpen ? ' style="display:none"' : ''}>${renderMarkdownRich(preview, true)}</div>`
+    + `<div id="${esc(domId)}_f" class="md-view"${isOpen ? '' : ' style="display:none"'}>${renderMarkdownRich(s, true)}</div>`;
+}
+
+function toggleAnyUserFold(domId, btn) {
+  const s = document.getElementById(domId + '_s');
+  const f = document.getElementById(domId + '_f');
+  if (!s || !f || !btn) return;
+  const open = f.style.display === 'none';
+  s.style.display = open ? 'none' : 'block';
+  f.style.display = open ? 'block' : 'none';
+  const uk = btn.getAttribute('data-uf-key') || '';
+  if (typeof expandedUserFolds !== 'undefined' && uk) {
+    if (open) expandedUserFolds.add(uk);
+    else expandedUserFolds.delete(uk);
+  }
+  const origLines = btn.parentElement ? ((btn.parentElement.textContent || '').match(/共\s+(\d+)\s+行/) || [])[1] : '';
+  btn.textContent = open ? '收起' : (origLines ? '展开全文' : '展开');
+}
+

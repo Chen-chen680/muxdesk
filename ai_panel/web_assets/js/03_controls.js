@@ -401,17 +401,19 @@ function refreshActiveTab(){
 }
 async function sendPrompt(){
   const p=currentPane(); if(!p)return;
-  const ta=document.getElementById('sendText'), txt=ta.value;
+  const ta=document.getElementById('sendText');
+  const rawTxt = ta.value;
+  const txt = typeof expandPasteTokens === 'function' ? expandPasteTokens(p.remote_key, rawTxt) : rawTxt;
   const curImgs = getCurPendingImgs();
   if (curImgs.some(im => im.status === 'uploading')) { toast('图片上传中，请稍候…', true); return; }
   if (curImgs.some(im => im.status === 'error')) { toast('存在上传失败的图片，请先移除或重试', true); return; }
   if(!txt.trim() && !curImgs.length){toast('请输入指令或粘贴图片',true);return;}
+  const wantQueue = document.getElementById('queueSend').checked;
   if (!wantQueue && !curImgs.length && txt.trim().toLowerCase() === '/clear') {
     if (!confirm('确认向当前会话发送 /clear 清空对话上下文？')) return;
   }
   closeAc();
-  const wantQueue = document.getElementById('queueSend').checked;
-  if (!wantQueue && !curImgs.length && handleSmartSlash(txt)) { pushPromptHistory(p.remote_key, txt); clearComposerDraft(p.remote_key); ta.value=''; setMdPreview(false); autoSizeComposer(); histIdx=-1; return; }
+  if (!wantQueue && !curImgs.length && handleSmartSlash(txt)) { pushPromptHistory(p.remote_key, txt); clearComposerDraft(p.remote_key); if (typeof clearPasteChips === 'function') clearPasteChips(p.remote_key, 'sendPasteStrip'); ta.value=''; setMdPreview(false); autoSizeComposer(); histIdx=-1; return; }
   const readyImgs = curImgs.filter(im => im.status === 'ready' && im.path);
   let payloadText = txt;
   if (readyImgs.length) {
@@ -431,6 +433,7 @@ async function sendPrompt(){
     pushPromptHistory(p.remote_key, txt || payloadText);
     clearComposerDraft(p.remote_key);
     clearPendingImgs(p.remote_key);
+    if (typeof clearPasteChips === 'function') clearPasteChips(p.remote_key, 'sendPasteStrip');
     histIdx = -1; histDraft = ''; histItems = [];
     ta.value=''; setMdPreview(false); autoSizeComposer(); forceTailBottom=true;
     if(d.queued) {
@@ -1081,6 +1084,7 @@ sendTa.addEventListener('input', () => {
   histIdx = -1;
   autoSizeComposer();
   updateAutocomplete();
+  if (selectedKey && typeof syncPasteChips === 'function') syncPasteChips(selectedKey, sendTa, 'sendPasteStrip');
   clearTimeout(draftSaveTimer);
   const rk = selectedKey, val = sendTa.value;
   draftSaveTimer = setTimeout(() => { saveComposerDraft(rk, val); renderList(); }, 200);
@@ -1307,14 +1311,23 @@ sendTa.addEventListener('paste', (e) => {
   }
   // 2) Existing smart URL-over-selection Markdown link paste.
   const s = sendTa.selectionStart || 0, end = sendTa.selectionEnd || 0;
-  if (s === end) return;
-  const pasted = (cd.getData('text') || '').trim();
-  if (/^https?:\/\/\S+$/i.test(pasted)) {
-    const sel = sendTa.value.slice(s, end);
-    if (!/[\r\n]/.test(sel)) {
-      e.preventDefault();
-      mdReplaceRange(s, end, `[${sel}](${pasted})`, s, s + sel.length + pasted.length + 4);
+  if (s !== end) {
+    const pasted = (cd.getData('text') || '').trim();
+    if (/^https?:\/\/\S+$/i.test(pasted)) {
+      const sel = sendTa.value.slice(s, end);
+      if (!/[\r\n]/.test(sel)) {
+        e.preventDefault();
+        mdReplaceRange(s, end, `[${sel}](${pasted})`, s, s + sel.length + pasted.length + 4);
+        return;
+      }
     }
+  }
+  // 3) Claude Code-style collapse for large pasted text blocks.
+  if (selectedKey && typeof maybeFoldPastedText === 'function') {
+    maybeFoldPastedText(e, sendTa, selectedKey, 'sendPasteStrip', () => {
+      histIdx = -1; autoSizeComposer(); updateAutocomplete();
+      saveComposerDraft(selectedKey, sendTa.value);
+    });
   }
 });
 sendTa.addEventListener('keydown', (e) => {

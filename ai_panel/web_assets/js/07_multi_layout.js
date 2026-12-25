@@ -326,7 +326,9 @@ function _mlBuildOptHtml(idx, pendList) {
       ? `<div class="msg-imgs-row" style="margin-bottom:5px">${it.images.map(im => `<img class="msg-img-thumb" src="${esc(im.url || im.previewUrl || '')}" alt="${esc(im.name || 'image')}">`).join('')}</div>`
       : '';
     const isErr = it.state === 'error';
-    const bodyHtml = `<div class="md-view">${typeof renderMarkdownRich === 'function' ? renderMarkdownRich(it.text, true) : esc(it.text)}</div>`;
+    const bodyHtml = (typeof isLongUserMessage === 'function' && isLongUserMessage(it.text))
+      ? buildUserFoldHtml(it.text, `mopt|${it.id}`, `mlum_opt_${idx}_${it.id}`, (typeof expandedUserFolds !== 'undefined' ? expandedUserFolds : null), true)
+      : `<div class="md-view">${typeof renderMarkdownRich === 'function' ? renderMarkdownRich(it.text, true) : esc(it.text)}</div>`;
     if (isErr) {
       return `<div class="ml-msg user optimistic is-err" data-opt-id="${esc(it.id)}">${imgs}${bodyHtml}<div class="ml-opt-row"><span class="ml-opt-tag">发送失败：${esc(it.errMsg || '请检查会话状态')}</span><button type="button" class="btn btn-sm" onclick="mlRetryOpt(${idx},'${esc(it.id)}')">重试</button><button type="button" class="btn btn-sm btn-ghost" onclick="mlDismissOpt(${idx},'${esc(it.id)}')">忽略</button></div></div>`;
     }
@@ -482,6 +484,7 @@ function _mlBuildTileInner(idx, slot) {
        </div>
        <div class="ml-ip-bar" id="mlIp_${idx}" style="display:none"></div>
        <div class="ml-comp" ondragover="mlOnFileDragOver(event,${idx})" ondragleave="mlOnFileDragLeave(event,${idx})" ondrop="mlOnFileDrop(event,${idx})">
+         <div class="paste-strip" id="mlPasteStrip_${idx}" style="display:none"></div>
          <div class="md-auto-preview md-view ml-auto-md" id="mlMdPv_${idx}" style="display:none"></div>
          <div class="ml-img-strip" id="mlImgStrip_${idx}"></div>
          <div class="ml-comp-row">
@@ -658,6 +661,13 @@ function mlOnPaste(ev, idx) {
   if (imgs.length) {
     ev.preventDefault();
     mlHandleImageFiles(idx, imgs);
+    return;
+  }
+  const lay = _mlActiveLayout();
+  const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
+  const el = ev.target;
+  if (p && el && typeof maybeFoldPastedText === 'function') {
+    maybeFoldPastedText(ev, el, p.remote_key, 'mlPasteStrip_' + idx, (t) => mlOnInputDraft(idx, t.value, t));
   }
 }
 function mlOnFileDragOver(ev, idx) {
@@ -861,6 +871,7 @@ function renderMultiLayout(forceRebuild) {
         mlRenderImgStrip(idx);
         _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
       if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdPv_' + idx));
+      if (slot.key && typeof syncPasteChips === 'function') syncPasteChips(slot.key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
       }
       const rt = mlRuntime[idx];
       if (rt) rt.paneListSig = allSessionPanes.map(p => `${p.remote_key}:${p.status}`).join('|');
@@ -928,6 +939,7 @@ function mlAssignSlot(idx, key) {
       mlRenderImgStrip(idx);
       _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
       if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdPv_' + idx));
+      if (lay.slots[idx] && lay.slots[idx].key && typeof syncPasteChips === 'function') syncPasteChips(lay.slots[idx].key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
     }
   }
   mlRefreshSlot(idx, true);
@@ -975,6 +987,7 @@ function mlSetSlotTab(idx, tab) {
       mlRenderImgStrip(idx);
       _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
       if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdPv_' + idx));
+      if (lay.slots[idx] && lay.slots[idx].key && typeof syncPasteChips === 'function') syncPasteChips(lay.slots[idx].key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
     }
   }
   mlRefreshSlot(idx, true);
@@ -1070,6 +1083,7 @@ function mlOnInputDraft(idx, val, el) {
   const lay = _mlActiveLayout();
   const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
   if (p && typeof saveComposerDraft === 'function') saveComposerDraft(p.remote_key, val);
+  if (p && el && typeof syncPasteChips === 'function') syncPasteChips(p.remote_key, el, 'mlPasteStrip_' + idx);
   if (el) _mlAutoSizeEl(el);
   if (el && typeof scheduleAutoMdPreview === 'function') {
     scheduleAutoMdPreview(el, document.getElementById('mlMdPv_' + idx));
@@ -1116,7 +1130,8 @@ async function mlSendFromSlot(idx) {
   const p = _mlFindPane(lay.slots[idx].key);
   if (!p) { toast('请先选择有效会话', true); return; }
   const inp = document.getElementById('mlInput_' + idx);
-  const txt = (inp ? inp.value : '') || '';
+  const rawTxt = (inp ? inp.value : '') || '';
+  const txt = typeof expandPasteTokens === 'function' ? expandPasteTokens(p.remote_key, rawTxt) : rawTxt;
   const curImgs = getCurPendingImgs(p.remote_key);
   if (curImgs.some(im => im.status === 'uploading')) { toast('图片上传中，请稍候…', true); return; }
   if (curImgs.some(im => im.status === 'error')) { toast('存在上传失败的图片，请先移除', true); return; }
@@ -1168,6 +1183,7 @@ async function mlSendFromSlot(idx) {
   if (optList.length > 8) optList.splice(0, optList.length - 8);
   if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
   if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(document.getElementById('mlMdPv_' + idx));
+  if (typeof clearPasteChips === 'function') clearPasteChips(p.remote_key, 'mlPasteStrip_' + idx);
   if (mlRuntime[idx]) { mlRuntime[idx].lastDraft = ''; mlRuntime[idx].hIdx = -1; }
   if (typeof clearComposerDraft === 'function') clearComposerDraft(p.remote_key);
   clearPendingImgs(p.remote_key);
@@ -1209,7 +1225,10 @@ function _mlRenderOneMsg(m, mi, idx, paneObj, storeArr) {
   storeArr.push({ text: raw, role, ts: m.ts || '' });
   const tcnt = (m.tools && m.tools.length) ? (m.tool_count || m.tools.length) : 0;
   const favOn = !!(paneObj && typeof isBookmarked === 'function' && isBookmarked(paneObj.remote_key, raw));
-  const cKey = `${role}|${raw.length}|${raw.slice(0, 32)}|${raw.slice(-32)}|${tcnt}|${favOn ? 1 : 0}|${idx}`;
+  const isLongU = role === 'user' && typeof isLongUserMessage === 'function' && isLongUserMessage(raw);
+  const ufKey = isLongU ? `ml|${m.ts || mi}|${raw.length}|${raw.slice(0, 40)}` : '';
+  const ufOpen = isLongU && typeof expandedUserFolds !== 'undefined' && expandedUserFolds.has(ufKey);
+  const cKey = `${role}|${raw.length}|${raw.slice(0, 32)}|${raw.slice(-32)}|${tcnt}|${favOn ? 1 : 0}|${ufOpen ? 1 : 0}|${idx}`;
   let inner = _mlMsgHtmlCache.get(cKey);
   if (!inner) {
     let toolHtml = '';
@@ -1233,7 +1252,9 @@ function _mlRenderOneMsg(m, mi, idx, paneObj, storeArr) {
       }
       if (ths.length) thumbsHtml = `<div class="msg-imgs-row" style="margin-bottom:5px">${ths.join('')}</div>`;
     }
-    const body = `<div class="md-view">${renderMarkdownRich(raw, role === 'user')}</div>`;
+    const body = isLongU
+      ? buildUserFoldHtml(raw, ufKey, `mlum_${idx}_${mi}`, (typeof expandedUserFolds !== 'undefined' ? expandedUserFolds : null), true)
+      : `<div class="md-view">${renderMarkdownRich(raw, role === 'user')}</div>`;
     inner = `${toolHtml}${thumbsHtml}${body}`;
     if (_mlMsgHtmlCache.size >= _ML_HTML_CACHE_MAX) {
       const oldest = _mlMsgHtmlCache.keys().next().value;
@@ -1813,7 +1834,14 @@ function mlOnBcPaste(ev) {
       if (f) imgs.push(f);
     }
   }
-  if (imgs.length) { ev.preventDefault(); mlAddBcImages(imgs); }
+  if (imgs.length) { ev.preventDefault(); mlAddBcImages(imgs); return; }
+  const el = ev.target;
+  if (el && typeof maybeFoldPastedText === 'function') {
+    maybeFoldPastedText(ev, el, '__broadcast__', 'mlBcPasteStrip', (t) => {
+      _mlAutoSizeEl(t);
+      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(t, document.getElementById('mlBcAutoMdPreview'));
+    });
+  }
 }
 function mlAddBcImages(files) {
   const valid = files.filter(f => f && (String(f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(f.name || '')));
@@ -1857,7 +1885,8 @@ function mlOnBcKey(ev) {
 async function mlSendBroadcast() {
   const lay = _mlActiveLayout();
   const inp = document.getElementById('mlBcInput');
-  const txt = (inp ? inp.value : '') || '';
+  const rawBcTxt = (inp ? inp.value : '') || '';
+  const txt = typeof expandPasteTokens === 'function' ? expandPasteTokens('__broadcast__', rawBcTxt) : rawBcTxt;
   if (!lay) return;
   const targets = [];
   lay.slots.forEach((s, i) => {
@@ -1913,6 +1942,7 @@ async function mlSendBroadcast() {
   if (okCnt > 0) {
     if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
     if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(document.getElementById('mlBcAutoMdPreview'));
+    if (typeof clearPasteChips === 'function') clearPasteChips('__broadcast__', 'mlBcPasteStrip');
     mlBcImages = [];
     mlRenderBcImgStrip();
     fastPollUntil = Date.now() + 6000;

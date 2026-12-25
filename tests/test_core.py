@@ -2849,7 +2849,8 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 res = updater.apply_update({}, restart=False, root=td)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["new_version"], "0.3.7")
-            self.assertEqual(open(rt_cfg, encoding="utf-8").read(), '{"keep": true}')
+            with open(rt_cfg, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), '{"keep": true}')
             self.assertTrue(os.path.isfile(os.path.join(td, "README.zh-CN.md")))
             self.assertTrue(os.path.isfile(os.path.join(td, "deploy", "Caddyfile")))
 
@@ -2866,7 +2867,8 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 res_bad = updater.apply_update({}, restart=False, root=td)
             self.assertFalse(res_bad["ok"])
             self.assertIn("SHA256", res_bad["error"])
-            self.assertIn("0.3.6", open(os.path.join(td, "ai_panel", "__init__.py"), encoding="utf-8").read())
+            with open(os.path.join(td, "ai_panel", "__init__.py"), encoding="utf-8") as fh:
+                self.assertIn("0.3.6", fh.read())
 
         # 5. Agent self_update rejects truncated/invalid payload
         ra = agent.RemoteAgent("http://127.0.0.1:8455", "tok", "n1")
@@ -2895,6 +2897,19 @@ class TestAnsiSkillsHub(unittest.TestCase):
             'id="mlBcAutoMdPreview"',
             "mlMdPv_",
             ".md-auto-preview",
+            'id="sendPasteStrip"',
+            'id="mlBcPasteStrip"',
+            "mlPasteStrip_",
+            "function maybeFoldPastedText(",
+            "function togglePasteChipPreview(",
+            "function expandPasteChipIntoInput(",
+            "function removePasteChip(",
+            "function expandPasteTokens(",
+            "function isLongUserMessage(",
+            "function buildUserFoldHtml(",
+            "function toggleAnyUserFold(",
+            ".paste-chip",
+            ".user-fold-bar",
         ):
             self.assertIn(tok, html)
 

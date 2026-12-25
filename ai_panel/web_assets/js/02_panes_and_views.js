@@ -905,6 +905,7 @@ function selectPane(key) {
       ta.value = loadComposerDraft(key);
       if (typeof setMdPreview === 'function') setMdPreview(false);
       if (typeof autoSizeComposer === 'function') autoSizeComposer();
+      if (typeof syncPasteChips === 'function') syncPasteChips(key, ta, 'sendPasteStrip');
     }
     const artBtn = document.getElementById('artifactBtn');
     if (artBtn) artBtn.style.display = (p.tool === 'agy' || p.tool === 'claude') ? 'inline-flex' : 'none';
@@ -1446,7 +1447,7 @@ async function fetchTranscript(manual) {
       const tfOpen = expandedToolFolds.has(tfKey) ? ' open' : '';
       toolHtml = `<details class="tool-fold" data-tf-key="${esc(tfKey)}" ontoggle="onToolFoldToggle(this)"${tfOpen}><summary>已调用 ${tcnt} 个工具</summary><div class="tool-list">${m.tools.map(t => `<div title="${esc(t)}">${esc(t)}</div>`).join('')}</div></details>`;
     }
-    const longUser = isUser && (m.text||'').length > 280;
+    const longUser = isUser && (typeof isLongUserMessage === 'function' ? isLongUserMessage(m.text || '') : (m.text || '').length > 260);
     const rawText = m.text || '';
     const lineCount = rawText ? rawText.split('\n').length : 0;
     const longAsst = !isUser && (rawText.length > 3600 || lineCount > 90);
@@ -1464,7 +1465,7 @@ async function fetchTranscript(manual) {
     }
     let wrappedBody = '';
     if (longUser) {
-      wrappedBody = `<div id="um_s_${idx}" class="md-view"${ufOpen ? ' style="display:none"' : ''}>${renderMarkdownRich(foldPreview, true)}</div><div id="um_f_${idx}" class="md-view"${ufOpen ? '' : ' style="display:none"'}>${bodyHtml}</div><button class="user-fold-btn" data-uf-key="${esc(ufKey)}" onclick="toggleUserFold(${idx},this)">${ufOpen ? '收起' : '展开'}</button>`;
+      wrappedBody = buildUserFoldHtml(rawText, ufKey, `um_${idx}`, expandedUserFolds, false);
     } else if (longAsst) {
       const afKey = `${m.ts || idx}|${rawText.length}|${rawText.slice(0, 32)}`;
       const afOpen = expandedAsstFolds.has(afKey) || idx === msgs.length - 1;
@@ -1517,9 +1518,12 @@ async function fetchTranscript(manual) {
     const optImgs = Array.isArray(optimisticMsg.images) && optimisticMsg.images.length
       ? `<div class="msg-imgs-row">${optimisticMsg.images.map(im => `<img class="msg-img-thumb" src="${esc(im.url)}" alt="${esc(im.name||'image')}" onclick="openImgLightbox('${esc(im.url)}','${esc(im.name||'image')}','${esc(im.path||'')}','${esc(im.mime||'image/png')}')">`).join('')}</div>`
       : '';
+    const optBody = (typeof isLongUserMessage === 'function' && isLongUserMessage(optimisticMsg.text))
+      ? buildUserFoldHtml(optimisticMsg.text, `opt|${optimisticMsg.ts}`, `um_opt_${optimisticMsg.ts}`, expandedUserFolds, false)
+      : `<div class="md-view">${renderMarkdownRich(optimisticMsg.text, true)}</div>`;
     optHtml = isOptErr
-      ? `<div class="msg-card user optimistic is-err">${optImgs}<div class="md-view">${renderMarkdownRich(optimisticMsg.text, true)}</div><div class="msg-opt-row"><span class="msg-opt-tag">发送失败：${esc(optimisticMsg.errMsg || '请检查网络或会话状态')}</span><button type="button" class="btn btn-sm" onclick="retryOptimisticSend()">重试</button><button type="button" class="btn btn-sm btn-ghost" onclick="dismissOptimisticMsg()">忽略</button></div></div>`
-      : `<div class="msg-card user optimistic">${optImgs}<div class="md-view">${renderMarkdownRich(optimisticMsg.text, true)}</div><div class="msg-opt-tag">${esc(optimisticMsg.state || '已发送，等待响应…')}</div></div>`;
+      ? `<div class="msg-card user optimistic is-err">${optImgs}${optBody}<div class="msg-opt-row"><span class="msg-opt-tag">发送失败：${esc(optimisticMsg.errMsg || '请检查网络或会话状态')}</span><button type="button" class="btn btn-sm" onclick="retryOptimisticSend()">重试</button><button type="button" class="btn btn-sm btn-ghost" onclick="dismissOptimisticMsg()">忽略</button></div></div>`
+      : `<div class="msg-card user optimistic">${optImgs}${optBody}<div class="msg-opt-tag">${esc(optimisticMsg.state || '已发送，等待响应…')}</div></div>`;
   }
 
   let actHtml = '';

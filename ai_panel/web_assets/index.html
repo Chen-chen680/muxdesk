@@ -153,12 +153,13 @@
       </div>
       <div class="ml-broadcast-bar" id="mlBroadcastBar" style="display:none">
         <div class="ml-bc-targets" id="mlBcTargets"></div>
+        <div class="md-auto-preview md-view ml-auto-md" id="mlBcAutoMdPreview" style="display:none"></div>
         <div class="ml-img-strip" id="mlBcImgStrip"></div>
         <div class="ml-comp-row">
           <button type="button" class="ml-img-btn" onclick="mlPickBcImage()" title="添加/粘贴群发图片">
             <svg class="ico" viewBox="0 0 24 24" style="width:14px;height:14px"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
           </button>
-          <textarea class="ml-input" id="mlBcInput" rows="1" placeholder="向已勾选窗格同时发送指令（Enter 群发 · Shift+Enter 换行，支持粘贴图片）" onkeydown="mlOnBcKey(event)" oninput="_mlAutoSizeEl(this)" onpaste="mlOnBcPaste(event)"></textarea>
+          <textarea class="ml-input" id="mlBcInput" rows="1" placeholder="向已勾选窗格同时发送指令（Enter 群发 · Shift+Enter 换行，支持 Markdown 与粘贴图片）" onkeydown="mlOnBcKey(event)" oninput="_mlAutoSizeEl(this);scheduleAutoMdPreview(this,document.getElementById('mlBcAutoMdPreview'))" onpaste="mlOnBcPaste(event)"></textarea>
           <button type="button" class="btn btn-sm btn-primary ml-send-btn" onclick="mlSendBroadcast()">群发发送</button>
           <button type="button" class="btn btn-sm btn-ghost" onclick="toggleMlBroadcast()" title="收起群发栏">✕</button>
         </div>
@@ -319,6 +320,7 @@
             <button type="button" class="md-tbtn" id="mdPreviewBtn" onclick="toggleMdPreview()" title="实时 Markdown 预览 (Ctrl/Cmd+Shift+P)">预览</button>
           </div>
           <div class="img-attach-strip" id="imgAttachStrip"></div>
+          <div class="md-auto-preview md-view" id="sendAutoMdPreview" style="display:none"></div>
           <div class="composer-row">
             <button type="button" class="btn mob-quick-btn" id="mobQuickBtn" onclick="openMobQuickSheet()" title="快捷指令与按键">/</button>
             <textarea id="sendText" placeholder="支持 Markdown、粘贴/拖入图片（/、$ 调用命令）" title="Enter 发送，Shift+Enter 换行（自动续写列表），粘贴或拖入截图自动上传，Ctrl/Cmd+B/I/E/K 快捷排版，↑/↓ 召回历史"></textarea>
@@ -479,12 +481,17 @@
   <div class="code-box" id="a2aCmdBox">加载中...</div>
   <div class="row" style="justify-content:flex-end"><button class="btn" onclick="copyA2aCmd()">复制</button></div>
   <label style="margin-top:14px">系统更新（GitHub）</label>
-  <div class="node-row" style="flex-wrap:wrap;gap:8px">
-    <div id="sysUpdateInfo" style="font-size:12px;color:var(--muted)">点击检查最新版本...</div>
-    <div class="row" style="gap:6px">
-      <button type="button" class="btn btn-sm" id="sysCheckUpdBtn" onclick="checkSystemUpdate(true)">检查更新</button>
-      <button type="button" class="btn btn-sm btn-primary" id="sysApplyUpdBtn" onclick="applySystemUpdate()">拉取更新</button>
+  <div class="node-row" id="sysUpdateBox" style="flex-direction:column;align-items:stretch;gap:6px">
+    <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <div id="sysUpdateInfo" style="font-size:12px;color:var(--muted)">点击检查最新版本...</div>
+      <div class="row" style="gap:6px">
+        <a id="sysUpdateRelLink" class="btn btn-sm" href="https://github.com/Chen-chen680/muxdesk/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <button type="button" class="btn btn-sm" id="sysCheckUpdBtn" onclick="checkSystemUpdate(true)">检查更新</button>
+        <button type="button" class="btn btn-sm btn-primary" id="sysApplyUpdBtn" onclick="applySystemUpdate()">拉取更新</button>
+      </div>
     </div>
+    <div id="sysUpdateNotes" class="md-view" style="display:none;max-height:140px;overflow-y:auto;padding:7px 9px;border-radius:6px;border:1px solid var(--border);background:var(--panel2);font-size:12px"></div>
+    <div id="sysUpdateHint" style="display:none;font-size:11.5px;color:var(--muted);line-height:1.5"></div>
   </div>
 </div></div>
 
@@ -741,6 +748,11 @@
   <span>检测到新版本已部署</span>
   <button type="button" class="btn btn-sm btn-primary" onclick="reloadForNewVersion()">点击刷新</button>
   <button type="button" class="btn btn-sm btn-ghost" onclick="dismissReloadBanner()" title="稍后">✕</button>
+</div>
+<div class="update-avail-bar" id="updateAvailBar" role="status">
+  <span id="updateAvailText">发现新版本 MuxDesk</span>
+  <button type="button" class="btn btn-sm btn-primary" onclick="openUpdateFromBanner()">查看 / 更新</button>
+  <button type="button" class="btn btn-sm btn-ghost" onclick="dismissUpdateBanner()" title="忽略此版本">✕</button>
 </div>
 
 <div class="modal-bg" id="btwModal"><div class="modal" style="max-width:540px">

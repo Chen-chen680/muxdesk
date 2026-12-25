@@ -145,14 +145,62 @@ function openNodesModal() {
     checkSystemUpdate(false);
   });
 }
+const _UPD_CHECK_KEY = 'aip_upd_check_v1';
+const _UPD_DISMISS_KEY = 'aip_upd_dismiss_v1';
+let _lastAvailUpdVer = '';
+
+function openUpdateFromBanner() {
+  const bar = document.getElementById('updateAvailBar');
+  if (bar) bar.classList.remove('show');
+  if (typeof openNodesModal === 'function') {
+    openNodesModal();
+    setTimeout(() => {
+      const box = document.getElementById('sysUpdateBox');
+      if (box && box.scrollIntoView) box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 120);
+  }
+}
+
+function dismissUpdateBanner() {
+  const bar = document.getElementById('updateAvailBar');
+  if (bar) bar.classList.remove('show');
+  if (_lastAvailUpdVer) {
+    try { localStorage.setItem(_UPD_DISMISS_KEY, _lastAvailUpdVer); } catch (_) {}
+  }
+}
+
+async function passiveCheckSystemUpdate() {
+  const now = Date.now();
+  try {
+    const lastTs = parseInt(localStorage.getItem(_UPD_CHECK_KEY) || '0', 10) || 0;
+    if (now - lastTs < 6 * 3600 * 1000) return;
+  } catch (_) {}
+  const d = await apiGet('/api/update');
+  try { localStorage.setItem(_UPD_CHECK_KEY, String(now)); } catch (_) {}
+  if (!d || !d.ok || !d.has_update || !d.latest_version) return;
+  _lastAvailUpdVer = String(d.latest_version);
+  try {
+    if (localStorage.getItem(_UPD_DISMISS_KEY) === _lastAvailUpdVer) return;
+  } catch (_) {}
+  const bar = document.getElementById('updateAvailBar');
+  const txt = document.getElementById('updateAvailText');
+  if (txt) txt.textContent = `发现新版本 MuxDesk v${_lastAvailUpdVer}（当前 v${d.current_version}）`;
+  if (bar) bar.classList.add('show');
+}
+
 async function checkSystemUpdate(force) {
   const infoEl = document.getElementById('sysUpdateInfo');
   const applyBtn = document.getElementById('sysApplyUpdBtn');
+  const relLink = document.getElementById('sysUpdateRelLink');
+  const notesEl = document.getElementById('sysUpdateNotes');
+  const hintEl = document.getElementById('sysUpdateHint');
   if (!infoEl) return;
   infoEl.textContent = '检查中...';
   const d = await apiGet('/api/update' + (force ? '?force=1' : ''));
   if (!d || !d.ok) { infoEl.textContent = (d && d.error) || '检查失败'; return; }
-  const modeLbl = d.mode === 'git' ? `git · ${(d.git && d.git.branch) || d.branch} · ${(d.git && d.git.sha) || '-'}` : 'release 包';
+  const modeLbl = d.mode === 'git'
+    ? `git · ${(d.git && d.git.branch) || d.branch} · ${(d.git && d.git.sha) || '-'}`
+    : (d.mode === 'pip' ? 'pip / 只读安装' : 'release 包');
   let txt = `当前 v${d.current_version}（${modeLbl}）`;
   if (d.online_checked && d.latest_version) {
     txt += d.has_update ? ` · 发现新版本 v${d.latest_version}` : ` · 已是最新 Release`;
@@ -161,9 +209,30 @@ async function checkSystemUpdate(force) {
   }
   if (d.git && d.git.dirty) txt += ` · 本地有 ${d.git.dirty_count} 个未提交改动`;
   infoEl.textContent = txt;
+  if (relLink && d.release_url) relLink.href = d.release_url;
+  if (notesEl) {
+    if (d.has_update && d.release_notes && typeof renderMarkdownRich === 'function') {
+      notesEl.innerHTML = renderMarkdownRich(String(d.release_notes).slice(0, 1200), true);
+      notesEl.style.display = 'block';
+    } else {
+      notesEl.style.display = 'none';
+      notesEl.innerHTML = '';
+    }
+  }
+  if (hintEl) {
+    if (d.mode === 'pip') {
+      hintEl.textContent = '当前为 pip / 只读安装，请使用 Release 页面或 pip install --upgrade 升级。';
+      hintEl.style.display = 'block';
+    } else if (!d.online_checked && d.install_cmd) {
+      hintEl.textContent = `离线/受限环境可手动访问 Releases 或执行：${d.install_cmd}`;
+      hintEl.style.display = 'block';
+    } else {
+      hintEl.style.display = 'none';
+    }
+  }
   if (applyBtn) {
-    applyBtn.disabled = !!(d.git && d.git.dirty);
-    applyBtn.textContent = d.mode === 'git' ? '拉取更新' : (d.has_update ? `升级 v${d.latest_version}` : '检查/升级');
+    applyBtn.disabled = !!(d.git && d.git.dirty) || d.mode === 'pip';
+    applyBtn.textContent = d.mode === 'git' ? '拉取更新' : (d.mode === 'pip' ? 'pip 升级' : (d.has_update ? `升级 v${d.latest_version}` : '检查/升级'));
   }
 }
 async function applySystemUpdate() {

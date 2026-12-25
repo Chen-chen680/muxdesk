@@ -2788,6 +2788,116 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 self.assertTrue(a2["ok"])
                 self.assertTrue(a2.get("unchanged"))
 
+    def test_v037_updater_hardening_and_auto_md_bundle(self):
+        import hashlib
+        import io
+        import tarfile
+        from ai_panel import updater, web_static
+        from scripts import ai_panel_agent as agent
+
+        # 1. SHA-256 manifest verification
+        blob = b"muxdesk-release-payload"
+        good_sha = hashlib.sha256(blob).hexdigest()
+        self.assertTrue(updater._verify_sha256_manifest(blob, "muxdesk-0.3.7.tar.gz", "{}  muxdesk-0.3.7.tar.gz\n".format(good_sha))[0])
+        self.assertFalse(updater._verify_sha256_manifest(blob, "muxdesk-0.3.7.tar.gz", "{}  muxdesk-0.3.7.tar.gz\n".format("0" * 64))[0])
+        self.assertTrue(updater._verify_sha256_manifest(blob, "other.tar.gz", "{}  muxdesk-0.3.7.tar.gz\n".format(good_sha))[0])
+
+        # 2. _detect_install_mode & non-git fallback populates release URLs
+        self.assertEqual(updater._detect_install_mode("/usr/local/lib/python3.12/site-packages/muxdesk"), "pip")
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "ai_panel"), exist_ok=True)
+            with open(os.path.join(td, "ai_panel", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write('__version__ = "0.3.6"\n')
+            with mock.patch.object(updater, "_github_get_json", return_value=(False, None, "rate limited")), \
+                 mock.patch.object(updater, "_git_latest_tag", return_value=(True, "0.3.7")):
+                info = updater.check_update({}, force=True, root=td)
+            self.assertTrue(info["online_checked"])
+            self.assertTrue(info["has_update"])
+            self.assertEqual(info["latest_version"], "0.3.7")
+            self.assertIn("muxdesk-0.3.7.tar.gz", info["asset_tar_url"])
+            self.assertIn("SHA256SUMS.txt", info["checksums_url"])
+            self.assertIn("archive/refs/tags/v0.3.7.tar.gz", info["tarball_url"])
+            self.assertIn("github.com/Chen-chen680/muxdesk", info["repo_url"])
+
+            # 3. Tarball update: preserves runtime/, overlays README.zh-CN.md & deploy/, verifies SHA-256
+            rt_cfg = os.path.join(td, "runtime", "config.json")
+            os.makedirs(os.path.dirname(rt_cfg), exist_ok=True)
+            with open(rt_cfg, "w", encoding="utf-8") as f:
+                f.write('{"keep": true}')
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                def _add(name, text):
+                    b = text.encode("utf-8")
+                    ti = tarfile.TarInfo("muxdesk-0.3.7/" + name)
+                    ti.size = len(b)
+                    tf.addfile(ti, io.BytesIO(b))
+                _add("ai_panel/__init__.py", '__version__ = "0.3.7"\n')
+                _add("README.zh-CN.md", "# zh updated\n")
+                _add("deploy/Caddyfile", ":443 {}\n")
+                _add("runtime/config.json", '{"should_not_overwrite": true}')
+            tar_bytes = buf.getvalue()
+            tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+
+            def _fake_dl(url, headers=None, timeout=60.0, max_bytes=0):
+                if url.endswith("SHA256SUMS.txt"):
+                    return True, ("{}  muxdesk-0.3.7.tar.gz\n".format(tar_sha)).encode("utf-8"), ""
+                return True, tar_bytes, ""
+
+            with mock.patch.object(updater, "_github_get_json", return_value=(False, None, "offline")), \
+                 mock.patch.object(updater, "_git_latest_tag", return_value=(True, "0.3.7")), \
+                 mock.patch.object(updater, "_download_bytes", side_effect=_fake_dl):
+                res = updater.apply_update({}, restart=False, root=td)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["new_version"], "0.3.7")
+            self.assertEqual(open(rt_cfg, encoding="utf-8").read(), '{"keep": true}')
+            self.assertTrue(os.path.isfile(os.path.join(td, "README.zh-CN.md")))
+            self.assertTrue(os.path.isfile(os.path.join(td, "deploy", "Caddyfile")))
+
+            # 4. Bad checksum aborts safely without modifying version
+            with open(os.path.join(td, "ai_panel", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write('__version__ = "0.3.6"\n')
+            def _bad_dl(url, headers=None, timeout=60.0, max_bytes=0):
+                if url.endswith("SHA256SUMS.txt"):
+                    return True, ("{}  muxdesk-0.3.7.tar.gz\n".format("f" * 64)).encode("utf-8"), ""
+                return True, tar_bytes, ""
+            with mock.patch.object(updater, "_github_get_json", return_value=(False, None, "offline")), \
+                 mock.patch.object(updater, "_git_latest_tag", return_value=(True, "0.3.7")), \
+                 mock.patch.object(updater, "_download_bytes", side_effect=_bad_dl):
+                res_bad = updater.apply_update({}, restart=False, root=td)
+            self.assertFalse(res_bad["ok"])
+            self.assertIn("SHA256", res_bad["error"])
+            self.assertIn("0.3.6", open(os.path.join(td, "ai_panel", "__init__.py"), encoding="utf-8").read())
+
+        # 5. Agent self_update rejects truncated/invalid payload
+        ra = agent.RemoteAgent("http://127.0.0.1:8455", "tok", "n1")
+        class _FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=-1): return b"<html>502 bad gateway</html>"
+        with mock.patch.object(ra.opener, "open", return_value=_FakeResp()):
+            r_upd = ra.exec_command("self_update", {})
+        self.assertFalse(r_upd["ok"])
+
+        # 6. Frontend v0.3.7 auto-update banner & automatic Markdown editing/preview markers
+        html = web_static.load_app_html()
+        for tok in (
+            'id="updateAvailBar"',
+            'id="sysUpdateNotes"',
+            'id="sysUpdateRelLink"',
+            "async function passiveCheckSystemUpdate(",
+            "function openUpdateFromBanner(",
+            "function dismissUpdateBanner(",
+            "function hasMarkdownSyntax(",
+            "function scheduleAutoMdPreview(",
+            "function clearAutoMdPreview(",
+            "function handleSmartMdKeydown(",
+            'id="sendAutoMdPreview"',
+            'id="mlBcAutoMdPreview"',
+            "mlMdPv_",
+            ".md-auto-preview",
+        ):
+            self.assertIn(tok, html)
+
 
 if __name__ == "__main__":
     unittest.main()

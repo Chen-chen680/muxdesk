@@ -940,4 +940,5 @@ function askFromSelection(action) {
   restoreInitialPane();
   connectEventStream();
   scheduleNextPoll();
+  setTimeout(() => { if (typeof passiveCheckSystemUpdate === 'function') passiveCheckSystemUpdate(); }, 3500);
 })();

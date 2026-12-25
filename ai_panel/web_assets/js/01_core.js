@@ -746,3 +746,172 @@ function renderMarkdownRich(src, collectCopy) {
   return out.join('\n');
 }
 
+/* ---- Shared Automatic Markdown Detection, Live Preview & Smart Editing ---- */
+const _autoMdTimers = new WeakMap();
+
+function hasMarkdownSyntax(raw) {
+  const s = String(raw || '');
+  if (!s || s.trim().length < 2) return false;
+  if (/```[\s\S]*```|```[a-zA-Z0-9_+-]*\n/.test(s)) return true;
+  if (/(?:^|\n)#{1,6}\s+\S/.test(s)) return true;
+  if (/\*\*[^*\n]+\*\*|__[^_\n]+__/.test(s)) return true;
+  if (/`[^`\n]+`/.test(s)) return true;
+  if (/(?:^|\n)\s*(?:[-*+]|\d+\.)\s+\S/.test(s)) return true;
+  if (/(?:^|\n)\s*>\s+\S/.test(s)) return true;
+  if (/\[[^\]\n]{1,100}\]\((?:https?:\/\/|\/|\.\/|\.\.\/)[^)\s]+\)/.test(s)) return true;
+  if (/(?:^|\n)\|.+\|\s*\n\|[\s:\-|]+\|/.test(s)) return true;
+  if (/\$\$[\s\S]+?\$\$/.test(s)) return true;
+  if (/(^|[\s(（])\*[^\s*][^*\n]{0,60}[^\s*]\*(?=$|[\s.,;:!?）)])/.test(s)) return true;
+  if (/~~[^~\n]+~~/.test(s)) return true;
+  return false;
+}
+
+function clearAutoMdPreview(pvEl) {
+  if (!pvEl) return;
+  const old = _autoMdTimers.get(pvEl);
+  if (old) { clearTimeout(old); _autoMdTimers.delete(pvEl); }
+  pvEl.style.display = 'none';
+  pvEl.innerHTML = '';
+  pvEl.removeAttribute('data-md-sig');
+}
+
+function scheduleAutoMdPreview(el, pvEl) {
+  if (!el || !pvEl) return;
+  const old = _autoMdTimers.get(pvEl);
+  if (old) clearTimeout(old);
+  const val = String(el.value || '');
+  if (!val.trim() || !hasMarkdownSyntax(val)) {
+    clearAutoMdPreview(pvEl);
+    return;
+  }
+  const run = () => {
+    _autoMdTimers.delete(pvEl);
+    const cur = String(el.value || '');
+    if (!cur.trim() || !hasMarkdownSyntax(cur)) {
+      clearAutoMdPreview(pvEl);
+      return;
+    }
+    const sig = `${cur.length}|${cur.slice(0, 48)}|${cur.slice(-48)}`;
+    if (pvEl.getAttribute('data-md-sig') === sig && pvEl.style.display === 'block') return;
+    pvEl.setAttribute('data-md-sig', sig);
+    pvEl.innerHTML = renderMarkdownRich(cur, true);
+    pvEl.style.display = 'block';
+  };
+  _autoMdTimers.set(pvEl, setTimeout(run, 80));
+}
+
+function mdApplyToEl(el, start, end, text, selStart, selEnd, onAfter) {
+  if (!el) return;
+  const val = String(el.value || '');
+  el.value = val.slice(0, start) + text + val.slice(end);
+  try { el.setSelectionRange(selStart, selEnd); } catch (_) {}
+  if (typeof onAfter === 'function') onAfter(el);
+  try { el.focus(); } catch (_) {}
+}
+
+function mdWrapEl(el, pre, suf, onAfter) {
+  if (!el) return;
+  const s = el.selectionStart || 0, e = el.selectionEnd || 0;
+  const val = String(el.value || ''), sel = val.slice(s, e);
+  if (s >= pre.length && val.slice(s - pre.length, s) === pre && val.slice(e, e + suf.length) === suf) {
+    mdApplyToEl(el, s - pre.length, e + suf.length, sel, s - pre.length, e - pre.length, onAfter);
+    return;
+  }
+  const rep = pre + sel + suf;
+  if (sel) mdApplyToEl(el, s, e, rep, s + pre.length, s + pre.length + sel.length, onAfter);
+  else mdApplyToEl(el, s, e, rep, s + pre.length, s + pre.length, onAfter);
+}
+
+function mdInsertLinkEl(el, onAfter) {
+  if (!el) return;
+  const s = el.selectionStart || 0, e = el.selectionEnd || 0;
+  const sel = String(el.value || '').slice(s, e);
+  if (/^https?:\/\/\S+$/i.test(sel.trim())) {
+    const rep = `[链接](${sel.trim()})`;
+    mdApplyToEl(el, s, e, rep, s + 1, s + 3, onAfter);
+  } else {
+    const label = sel || '文字';
+    const rep = `[${label}](https://)`;
+    const urlStart = s + label.length + 3;
+    mdApplyToEl(el, s, e, rep, urlStart, urlStart + 8, onAfter);
+  }
+}
+
+function handleSmartMdKeydown(e, el, onAfter, allowOpenCmdPalette) {
+  if (!e || !el || e.isComposing || e.keyCode === 229) return false;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.altKey) {
+    const k = String(e.key || '').toLowerCase();
+    if (k === 'b' && !e.shiftKey) { e.preventDefault(); mdWrapEl(el, '**', '**', onAfter); return true; }
+    if (k === 'i' && !e.shiftKey) { e.preventDefault(); mdWrapEl(el, '*', '*', onAfter); return true; }
+    if (k === 'e' && !e.shiftKey) { e.preventDefault(); mdWrapEl(el, '`', '`', onAfter); return true; }
+    if (k === 'k' && !e.shiftKey) {
+      if ((el.selectionEnd || 0) > (el.selectionStart || 0)) {
+        e.preventDefault();
+        mdInsertLinkEl(el, onAfter);
+        return true;
+      }
+      if (allowOpenCmdPalette && typeof openCmdPalette === 'function') {
+        e.preventDefault();
+        openCmdPalette();
+        return true;
+      }
+    }
+  }
+  if (e.key === 'Tab' && !mod && !e.altKey) {
+    e.preventDefault();
+    const s = el.selectionStart || 0, end = el.selectionEnd || 0;
+    const val = String(el.value || '');
+    if (e.shiftKey) {
+      const lineStart = val.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
+      const lineEnd = val.indexOf('\n', end);
+      const endPos = lineEnd === -1 ? val.length : lineEnd;
+      const lines = val.slice(lineStart, endPos).split('\n');
+      const next = lines.map(ln => ln.replace(/^ {1,2}/, '')).join('\n');
+      mdApplyToEl(el, lineStart, endPos, next, lineStart, lineStart + next.length, onAfter);
+    } else if (s === end) {
+      mdApplyToEl(el, s, end, '  ', s + 2, s + 2, onAfter);
+    } else {
+      const lineStart = val.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
+      const lineEnd = val.indexOf('\n', end);
+      const endPos = lineEnd === -1 ? val.length : lineEnd;
+      const lines = val.slice(lineStart, endPos).split('\n');
+      const next = lines.map(ln => '  ' + ln).join('\n');
+      mdApplyToEl(el, lineStart, endPos, next, lineStart, lineStart + next.length, onAfter);
+    }
+    return true;
+  }
+  if (!mod && !e.altKey && (el.selectionEnd || 0) > (el.selectionStart || 0)) {
+    const pairMap = { '`': '`', '*': '*', '~': '~', '_': '_', '(': ')', '[': ']', '"': '"', "'": "'" };
+    if (pairMap[e.key]) {
+      e.preventDefault();
+      mdWrapEl(el, e.key, pairMap[e.key], onAfter);
+      return true;
+    }
+  }
+  if (e.key === 'Enter' && e.shiftKey) {
+    const s = el.selectionStart || 0, end = el.selectionEnd || 0;
+    if (s === end) {
+      const val = String(el.value || '');
+      const lineStart = val.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
+      const before = val.slice(lineStart, s);
+      const mt = before.match(/^(\s*)(- \[[ xX]\] |[-*+] |\d+\. |>\s?)(.*)$/);
+      if (mt) {
+        e.preventDefault();
+        const indent = mt[1], marker = mt[2], rest = mt[3];
+        if (!rest.trim()) {
+          mdApplyToEl(el, lineStart, s, indent, lineStart + indent.length, lineStart + indent.length, onAfter);
+        } else {
+          let nextMarker = marker;
+          if (/^- \[[ xX]\] $/.test(marker)) nextMarker = '- [ ] ';
+          else if (/^\d+\. $/.test(marker)) nextMarker = (parseInt(marker, 10) + 1) + '. ';
+          const ins = '\n' + indent + nextMarker;
+          mdApplyToEl(el, s, end, ins, s + ins.length, s + ins.length, onAfter);
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+

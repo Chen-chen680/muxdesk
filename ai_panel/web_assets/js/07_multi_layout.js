@@ -326,10 +326,11 @@ function _mlBuildOptHtml(idx, pendList) {
       ? `<div class="msg-imgs-row" style="margin-bottom:5px">${it.images.map(im => `<img class="msg-img-thumb" src="${esc(im.url || im.previewUrl || '')}" alt="${esc(im.name || 'image')}">`).join('')}</div>`
       : '';
     const isErr = it.state === 'error';
+    const bodyHtml = `<div class="md-view">${typeof renderMarkdownRich === 'function' ? renderMarkdownRich(it.text, true) : esc(it.text)}</div>`;
     if (isErr) {
-      return `<div class="ml-msg user optimistic is-err" data-opt-id="${esc(it.id)}">${imgs}<div class="ml-user-txt">${esc(it.text)}</div><div class="ml-opt-row"><span class="ml-opt-tag">发送失败：${esc(it.errMsg || '请检查会话状态')}</span><button type="button" class="btn btn-sm" onclick="mlRetryOpt(${idx},'${esc(it.id)}')">重试</button><button type="button" class="btn btn-sm btn-ghost" onclick="mlDismissOpt(${idx},'${esc(it.id)}')">忽略</button></div></div>`;
+      return `<div class="ml-msg user optimistic is-err" data-opt-id="${esc(it.id)}">${imgs}${bodyHtml}<div class="ml-opt-row"><span class="ml-opt-tag">发送失败：${esc(it.errMsg || '请检查会话状态')}</span><button type="button" class="btn btn-sm" onclick="mlRetryOpt(${idx},'${esc(it.id)}')">重试</button><button type="button" class="btn btn-sm btn-ghost" onclick="mlDismissOpt(${idx},'${esc(it.id)}')">忽略</button></div></div>`;
     }
-    return `<div class="ml-msg user optimistic" data-opt-id="${esc(it.id)}">${imgs}<div class="ml-user-txt">${esc(it.text)}</div><div class="ml-opt-tag">${esc(it.state || '已送达，等待处理…')}</div></div>`;
+    return `<div class="ml-msg user optimistic" data-opt-id="${esc(it.id)}">${imgs}${bodyHtml}<div class="ml-opt-tag">${esc(it.state || '已送达，等待处理…')}</div></div>`;
   }).join('');
 }
 
@@ -481,12 +482,13 @@ function _mlBuildTileInner(idx, slot) {
        </div>
        <div class="ml-ip-bar" id="mlIp_${idx}" style="display:none"></div>
        <div class="ml-comp" ondragover="mlOnFileDragOver(event,${idx})" ondragleave="mlOnFileDragLeave(event,${idx})" ondrop="mlOnFileDrop(event,${idx})">
+         <div class="md-auto-preview md-view ml-auto-md" id="mlMdPv_${idx}" style="display:none"></div>
          <div class="ml-img-strip" id="mlImgStrip_${idx}"></div>
          <div class="ml-comp-row">
            <button type="button" class="ml-img-btn" onclick="mlPickImage(${idx})" title="添加/粘贴截图 (支持 Ctrl+V 粘贴或拖入图片)">
              <svg class="ico" viewBox="0 0 24 24" style="width:14px;height:14px"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
            </button>
-           <textarea class="ml-input" id="mlInput_${idx}" rows="1" placeholder="发消息或粘贴图片到 ${esc(p.session)}（Enter 发送 · Shift+Enter 换行）" onkeydown="mlOnInputKey(event,${idx})" oninput="mlOnInputDraft(${idx},this.value,this)" onpaste="mlOnPaste(event,${idx})">${esc(draftVal)}</textarea>
+           <textarea class="ml-input" id="mlInput_${idx}" rows="1" placeholder="支持 Markdown、粘贴图片（Enter 发送 · Shift+Enter 换行）" onkeydown="mlOnInputKey(event,${idx})" oninput="mlOnInputDraft(${idx},this.value,this)" onpaste="mlOnPaste(event,${idx})">${esc(draftVal)}</textarea>
            <button type="button" class="btn btn-sm btn-primary ml-send-btn" onclick="mlSendFromSlot(${idx})">发送</button>
          </div>
        </div>`
@@ -858,6 +860,7 @@ function renderMultiLayout(forceRebuild) {
       else {
         mlRenderImgStrip(idx);
         _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
+      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdPv_' + idx));
       }
       const rt = mlRuntime[idx];
       if (rt) rt.paneListSig = allSessionPanes.map(p => `${p.remote_key}:${p.status}`).join('|');
@@ -924,6 +927,7 @@ function mlAssignSlot(idx, key) {
     else {
       mlRenderImgStrip(idx);
       _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
+      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdPv_' + idx));
     }
   }
   mlRefreshSlot(idx, true);
@@ -970,6 +974,7 @@ function mlSetSlotTab(idx, tab) {
     else {
       mlRenderImgStrip(idx);
       _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
+      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdPv_' + idx));
     }
   }
   mlRefreshSlot(idx, true);
@@ -1066,12 +1071,18 @@ function mlOnInputDraft(idx, val, el) {
   const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
   if (p && typeof saveComposerDraft === 'function') saveComposerDraft(p.remote_key, val);
   if (el) _mlAutoSizeEl(el);
+  if (el && typeof scheduleAutoMdPreview === 'function') {
+    scheduleAutoMdPreview(el, document.getElementById('mlMdPv_' + idx));
+  }
 }
 
 function mlOnInputKey(ev, idx) {
   const lay = _mlActiveLayout();
   const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
   const el = ev.target;
+  if (typeof handleSmartMdKeydown === 'function' && handleSmartMdKeydown(ev, el, (t) => mlOnInputDraft(idx, t.value, t), false)) {
+    return;
+  }
   if ((ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) || (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey))) {
     ev.preventDefault();
     mlSendFromSlot(idx);
@@ -1156,6 +1167,7 @@ async function mlSendFromSlot(idx) {
   optList.push(optItem);
   if (optList.length > 8) optList.splice(0, optList.length - 8);
   if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
+  if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(document.getElementById('mlMdPv_' + idx));
   if (mlRuntime[idx]) { mlRuntime[idx].lastDraft = ''; mlRuntime[idx].hIdx = -1; }
   if (typeof clearComposerDraft === 'function') clearComposerDraft(p.remote_key);
   clearPendingImgs(p.remote_key);
@@ -1221,7 +1233,7 @@ function _mlRenderOneMsg(m, mi, idx, paneObj, storeArr) {
       }
       if (ths.length) thumbsHtml = `<div class="msg-imgs-row" style="margin-bottom:5px">${ths.join('')}</div>`;
     }
-    const body = role === 'assistant' ? `<div class="md-view">${renderMarkdownRich(raw, false)}</div>` : `<div class="ml-user-txt">${esc(raw)}</div>`;
+    const body = `<div class="md-view">${renderMarkdownRich(raw, role === 'user')}</div>`;
     inner = `${toolHtml}${thumbsHtml}${body}`;
     if (_mlMsgHtmlCache.size >= _ML_HTML_CACHE_MAX) {
       const oldest = _mlMsgHtmlCache.keys().next().value;
@@ -1832,6 +1844,11 @@ function mlRemoveBcImg(id) {
   mlRenderBcImgStrip();
 }
 function mlOnBcKey(ev) {
+  const el = ev.target;
+  if (typeof handleSmartMdKeydown === 'function' && handleSmartMdKeydown(ev, el, (t) => {
+    _mlAutoSizeEl(t);
+    scheduleAutoMdPreview(t, document.getElementById('mlBcAutoMdPreview'));
+  }, false)) return;
   if ((ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) || (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey))) {
     ev.preventDefault();
     mlSendBroadcast();
@@ -1895,6 +1912,7 @@ async function mlSendBroadcast() {
   }
   if (okCnt > 0) {
     if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
+    if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(document.getElementById('mlBcAutoMdPreview'));
     mlBcImages = [];
     mlRenderBcImgStrip();
     fastPollUntil = Date.now() + 6000;

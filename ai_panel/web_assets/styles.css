@@ -3149,6 +3149,34 @@
     box-shadow: var(--shadow); font-size: 12.5px; color: var(--heading);
   }
   .reload-toast-bar.show { display: inline-flex; }
+  .update-avail-bar {
+    position: fixed; right: 18px; bottom: 18px; z-index: 88;
+    display: none; align-items: center; gap: 8px; padding: 8px 12px;
+    border-radius: 10px; border: 1px solid var(--border-strong); background: var(--panel);
+    box-shadow: var(--shadow); font-size: 12px; color: var(--heading);
+  }
+  .update-avail-bar.show { display: inline-flex; }
+  .md-auto-preview {
+    max-height: 132px; overflow-y: auto; padding: 6px 10px;
+    border: 1px solid var(--border); border-left: 2px solid var(--accent);
+    border-radius: 7px; background: var(--viewer-bg); color: var(--text);
+    font-size: 12.5px; line-height: 1.5; margin-bottom: 5px;
+    overflow-wrap: anywhere; word-break: break-word;
+  }
+  .md-auto-preview::before {
+    content: 'Markdown 自动渲染';
+    display: block; font-size: 9.5px; letter-spacing: .04em;
+    color: var(--muted); margin-bottom: 2px;
+  }
+  .md-auto-preview p { margin: 2px 0; }
+  .md-auto-preview p:last-child { margin-bottom: 0; }
+  .md-auto-preview ul, .md-auto-preview ol { margin: 2px 0 3px 18px; }
+  .md-auto-preview .code-block { margin: 4px 0; }
+  .md-auto-preview .code-block pre { padding: 6px 8px; font-size: 11.5px; }
+  .md-auto-preview.ml-auto-md { max-height: 104px; margin-bottom: 4px; font-size: 12px; padding: 5px 8px; }
+  .ml-msg.user .md-view { font-size: 12px; line-height: 1.5; }
+  .ml-msg.user .md-view p:first-child { margin-top: 0; }
+  .ml-msg.user .md-view p:last-child { margin-bottom: 0; }
   @media (max-width: 640px) {
     .lm-preset-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .ml-grid.ml-p-3h, .ml-grid.ml-p-4, .ml-grid.ml-p-3l { grid-template-columns: minmax(0, 1fr); grid-auto-rows: minmax(260px, 1fr); overflow-y: auto; }

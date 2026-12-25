@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.6"
+AGENT_VERSION = "0.3.7"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -2873,17 +2873,25 @@ class RemoteAgent:
         if cmd == "self_update":
             script_path = os.path.abspath(__file__)
             url = self.hub_url + "/agent/ai_panel_agent.py"
+            tmp_path = script_path + ".new"
             try:
                 req = urllib.request.Request(url, method="GET")
                 with self.opener.open(req, timeout=15.0) as resp:
-                    new_bytes = resp.read()
+                    new_bytes = resp.read(2 * 1024 * 1024)
                 src = new_bytes.decode("utf-8")
+                if len(new_bytes) < 5000 or "AGENT_VERSION" not in src or "class RemoteAgent" not in src:
+                    raise ValueError("downloaded agent payload invalid or truncated")
                 compile(src, script_path, "exec")
-                tmp_path = script_path + ".new"
                 with open(tmp_path, "wb") as f:
                     f.write(new_bytes)
+                os.chmod(tmp_path, 0o755)
                 os.replace(tmp_path, script_path)
             except Exception as exc:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
                 return {"ok": False, "error": "self_update failed: " + str(exc)}
             def _reexec():
                 time.sleep(0.5)

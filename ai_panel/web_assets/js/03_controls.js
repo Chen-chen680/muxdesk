@@ -968,6 +968,14 @@ function autoSizeComposer() {
   if (sendTa.value && sendTa.scrollHeight > minH) {
     sendTa.style.height = Math.min(sendTa.scrollHeight, maxH) + 'px';
   }
+  const autoPv = document.getElementById('sendAutoMdPreview');
+  if (autoPv && typeof scheduleAutoMdPreview === 'function') {
+    if (mdPreviewOn || !sendTa.value.trim()) {
+      if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(autoPv);
+    } else {
+      scheduleAutoMdPreview(sendTa, autoPv);
+    }
+  }
 }
 let mdPreviewOn = false;
 let mdBarOpen = (function(){ try { return localStorage.getItem('aip_md_bar') === '1'; } catch (_) { return false; } })();
@@ -1313,77 +1321,12 @@ sendTa.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { closeAc(); if (mdPreviewOn) setMdPreview(false); return; }
   if (e.isComposing || e.keyCode === 229) return;
   const mod = e.ctrlKey || e.metaKey;
-  if (mod && !e.altKey) {
-    const k = e.key.toLowerCase();
-    if (k === 'b' && !e.shiftKey) { e.preventDefault(); mdWrap('**', '**'); return; }
-    if (k === 'i' && !e.shiftKey) { e.preventDefault(); mdWrap('*', '*'); return; }
-    if (k === 'e' && !e.shiftKey) { e.preventDefault(); mdWrap('`', '`'); return; }
-    if (k === 'k' && !e.shiftKey) {
-      e.preventDefault();
-      if ((sendTa.selectionEnd || 0) > (sendTa.selectionStart || 0)) mdInsertLink();
-      else openCmdPalette();
-      return;
-    }
-    if (k === 'p' && e.shiftKey) { e.preventDefault(); toggleMdPreview(); return; }
+  if (mod && !e.altKey && e.key.toLowerCase() === 'p' && e.shiftKey) {
+    e.preventDefault(); toggleMdPreview(); return;
   }
-  // Tab / Shift+Tab 2-space indent inside Markdown input
-  if (e.key === 'Tab' && !mod && !e.altKey) {
-    e.preventDefault();
-    const s = sendTa.selectionStart || 0, end = sendTa.selectionEnd || 0;
-    const val = sendTa.value;
-    if (e.shiftKey) {
-      const lineStart = val.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
-      const lineEnd = val.indexOf('\n', end);
-      const endPos = lineEnd === -1 ? val.length : lineEnd;
-      const lines = val.slice(lineStart, endPos).split('\n');
-      const next = lines.map(ln => ln.replace(/^ {1,2}/, '')).join('\n');
-      mdReplaceRange(lineStart, endPos, next, lineStart, lineStart + next.length);
-    } else if (s === end) {
-      mdReplaceRange(s, end, '  ', s + 2, s + 2);
-    } else {
-      const lineStart = val.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
-      const lineEnd = val.indexOf('\n', end);
-      const endPos = lineEnd === -1 ? val.length : lineEnd;
-      const lines = val.slice(lineStart, endPos).split('\n');
-      const next = lines.map(ln => '  ' + ln).join('\n');
-      mdReplaceRange(lineStart, endPos, next, lineStart, lineStart + next.length);
-    }
-    return;
-  }
-  // Smart wrap when typing Markdown delimiters over a selection
-  if (!mod && !e.altKey && (sendTa.selectionEnd || 0) > (sendTa.selectionStart || 0)) {
-    const pairMap = { '`': '`', '*': '*', '~': '~', '(': ')', '[': ']', '"': '"' };
-    if (pairMap[e.key]) {
-      e.preventDefault();
-      mdWrap(e.key, pairMap[e.key]);
-      return;
-    }
-  }
-  // Shift+Enter smart Markdown list / blockquote continuation
-  if (e.key === 'Enter' && e.shiftKey) {
-    const s = sendTa.selectionStart || 0, end = sendTa.selectionEnd || 0;
-    if (s === end) {
-      const val = sendTa.value;
-      const lineStart = val.lastIndexOf('\n', Math.max(0, s - 1)) + 1;
-      const before = val.slice(lineStart, s);
-      const mt = before.match(/^(\s*)(- \[[ xX]\] |[-*+] |\d+\. |>\s?)(.*)$/);
-      if (mt) {
-        e.preventDefault();
-        const indent = mt[1], marker = mt[2], rest = mt[3];
-        if (!rest.trim()) {
-          // Empty list item: exit list cleanly
-          mdReplaceRange(lineStart, s, indent, lineStart + indent.length, lineStart + indent.length);
-        } else {
-          let nextMarker = marker;
-          if (/^- \[[ xX]\] $/.test(marker)) nextMarker = '- [ ] ';
-          else if (/^\d+\. $/.test(marker)) nextMarker = (parseInt(marker, 10) + 1) + '. ';
-          const ins = '\n' + indent + nextMarker;
-          mdReplaceRange(s, end, ins, s + ins.length, s + ins.length);
-        }
-        return;
-      }
-    }
-  }
+  if (typeof handleSmartMdKeydown === 'function' && handleSmartMdKeydown(e, sendTa, () => {
+    histIdx = -1; autoSizeComposer(); updateAutocomplete();
+  }, true)) return;
   if (e.key === 'ArrowUp' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
     const beforeCaret = sendTa.value.slice(0, sendTa.selectionStart || 0);
     if (histIdx >= 0 || !sendTa.value || beforeCaret.indexOf('\n') === -1) {

@@ -25,8 +25,17 @@ _SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9_.\-/]{1,80}$")
 _UPDATE_CACHE_LOCK = threading.Lock()
 _UPDATE_CACHE: Dict[str, Any] = {"ts": 0.0, "key": "", "data": None}
-_OVERLAY_DIRS = ("ai_panel", "scripts", "bin")
-_OVERLAY_FILES = ("pyproject.toml", "README.md", "README_zh.md", "config.example.json", "LICENSE")
+_OVERLAY_DIRS = ("ai_panel", "scripts", "bin", "deploy")
+_OVERLAY_FILES = (
+    "pyproject.toml",
+    "README.md",
+    "README.zh-CN.md",
+    "config.example.json",
+    "LICENSE",
+    "Dockerfile",
+    "docker-compose.yml",
+)
+_EXEC_FILES = ("bin/ai-panel", "bin/muxdesk", "scripts/ai_panel_agent.py", "scripts/install_hooks.py")
 
 
 def parse_version(raw: str) -> Tuple[int, ...]:
@@ -123,6 +132,88 @@ def _build_ssl_context() -> Any:
     return ssl.create_default_context()
 
 
+def _detect_install_mode(root: str = PROJECT_ROOT) -> str:
+    if os.path.exists(os.path.join(root, ".git")):
+        return "git"
+    norm = os.path.abspath(root).replace("\\", "/")
+    if "/site-packages/" in norm or "/dist-packages/" in norm or not os.access(root, os.W_OK):
+        return "pip"
+    return "tarball"
+
+
+def _download_bytes(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 60.0, max_bytes: int = 50 * 1024 * 1024) -> Tuple[bool, bytes, str]:
+    req_headers = dict(headers or {})
+    req = urllib.request.Request(url, headers=req_headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_build_ssl_context()) as resp:
+            return True, resp.read(max_bytes), ""
+    except Exception as urllib_exc:
+        # Fallback to system curl (preserves TLS verification, works on legacy OpenSSL/Python 3.7).
+        curl_bin = which_tool("curl")
+        if not curl_bin:
+            return False, b"", str(urllib_exc)
+        cmd = [curl_bin, "-fsSL", "--max-time", str(int(max(10, timeout)))]
+        for k, v in req_headers.items():
+            cmd.extend(["-H", "{}: {}".format(k, v)])
+        cmd.append(url)
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout + 5.0)
+            if proc.returncode == 0 and proc.stdout:
+                return True, proc.stdout[:max_bytes], ""
+            err_txt = proc.stderr.decode("utf-8", errors="replace").strip()
+            return False, b"", err_txt or str(urllib_exc)
+        except Exception as curl_exc:
+            return False, b"", "{} (curl: {})".format(urllib_exc, curl_exc)
+
+
+def _compile_check_tree(src_root: str) -> Tuple[bool, str]:
+    import py_compile
+
+    for dname in ("ai_panel", "scripts"):
+        sdir = os.path.join(src_root, dname)
+        if not os.path.isdir(sdir):
+            continue
+        for cur, subdirs, files in os.walk(sdir):
+            subdirs[:] = [s for s in subdirs if s != "__pycache__"]
+            for fn in files:
+                if not fn.endswith(".py"):
+                    continue
+                fp = os.path.join(cur, fn)
+                try:
+                    py_compile.compile(fp, doraise=True)
+                except py_compile.PyCompileError as exc:
+                    return False, "语法检查失败 ({}): {}".format(os.path.relpath(fp, src_root), exc.msg)
+    return True, ""
+
+
+def _backup_overlay(dst_root: str, backup_root: str) -> None:
+    for dname in _OVERLAY_DIRS:
+        ddir = os.path.join(dst_root, dname)
+        if os.path.isdir(ddir):
+            shutil.copytree(ddir, os.path.join(backup_root, dname), ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for fname in _OVERLAY_FILES:
+        df = os.path.join(dst_root, fname)
+        if os.path.isfile(df):
+            shutil.copy2(df, os.path.join(backup_root, fname))
+
+
+def _verify_sha256_manifest(raw_bytes: bytes, filename: str, sums_text: str) -> Tuple[bool, str]:
+    import hashlib
+
+    expected = ""
+    for ln in sums_text.splitlines():
+        parts = ln.strip().split()
+        if len(parts) >= 2 and parts[1].lstrip("*") == filename:
+            expected = parts[0].strip().lower()
+            break
+    if not expected:
+        return True, ""
+    actual = hashlib.sha256(raw_bytes).hexdigest().lower()
+    if actual != expected:
+        return False, "SHA256 校验失败（{}）：期望 {}，实际 {}".format(filename, expected[:12], actual[:12])
+    return True, ""
+
+
 def _github_get_json(url: str, timeout: float = 10.0) -> Tuple[bool, Any, str]:
     headers = {
         "Accept": "application/vnd.github+json",
@@ -131,19 +222,17 @@ def _github_get_json(url: str, timeout: float = 10.0) -> Tuple[bool, Any, str]:
     tok = os.environ.get("GITHUB_TOKEN", "").strip()
     if tok:
         headers["Authorization"] = "Bearer " + tok
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_build_ssl_context()) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        return True, data, ""
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+    ok, raw, err = _download_bytes(url, headers=headers, timeout=timeout, max_bytes=4 * 1024 * 1024)
+    if not ok:
+        if "404" in err:
             return False, None, "未找到 GitHub Release (404)"
-        if exc.code == 403:
+        if "403" in err:
             return False, None, "GitHub API 访问受限或触发限流 (403)"
-        return False, None, "GitHub API 错误 (HTTP {})".format(exc.code)
-    except Exception as exc:
-        return False, None, "无法连接 GitHub：{}".format(exc)
+        return False, None, "无法连接 GitHub：{}".format(err)
+    try:
+        return True, json.loads(raw.decode("utf-8", errors="replace")), ""
+    except ValueError as exc:
+        return False, None, "GitHub API 返回异常 JSON：{}".format(exc)
 
 
 def _git_latest_tag(root: str, repo: str) -> Tuple[bool, str]:
@@ -178,39 +267,57 @@ def check_update(
     now = time.time()
     if not force:
         with _UPDATE_CACHE_LOCK:
-            if _UPDATE_CACHE["data"] is not None and _UPDATE_CACHE["key"] == cache_key and (now - _UPDATE_CACHE["ts"]) < 60.0:
-                return dict(_UPDATE_CACHE["data"])
+            cached = _UPDATE_CACHE["data"]
+            ttl = 300.0 if (cached and cached.get("online_checked")) else 60.0
+            if cached is not None and _UPDATE_CACHE["key"] == cache_key and (now - _UPDATE_CACHE["ts"]) < ttl:
+                return dict(cached)
 
     cur_ver = get_local_version(root)
     git_info = get_git_info(root)
-    mode = "git" if git_info.get("is_git") else "tarball"
+    mode = _detect_install_mode(root)
+    repo_url = "https://github.com/{}".format(r)
     api_url = "https://api.github.com/repos/{}/releases/latest".format(r)
     ok, rel, err = _github_get_json(api_url, timeout=10.0)
     latest_ver = ""
-    rel_url = "https://github.com/{}/releases".format(r)
+    rel_url = "{}/releases".format(repo_url)
     rel_notes = ""
     tarball_url = ""
+    asset_tar_url = ""
+    checksums_url = ""
     if ok and isinstance(rel, dict):
         tag = str(rel.get("tag_name") or "").strip()
         latest_ver = tag.lstrip("vV")
         rel_url = str(rel.get("html_url") or rel_url)
-        rel_notes = str(rel.get("body") or "")[:1200]
+        rel_notes = str(rel.get("body") or "")[:1800]
         tarball_url = str(rel.get("tarball_url") or "")
+        for asset in (rel.get("assets") or []):
+            if not isinstance(asset, dict):
+                continue
+            anm = str(asset.get("name") or "")
+            aurl = str(asset.get("browser_download_url") or "")
+            if anm == "muxdesk-{}.tar.gz".format(latest_ver) and aurl:
+                asset_tar_url = aurl
+            elif anm == "SHA256SUMS.txt" and aurl:
+                checksums_url = aurl
         if not tarball_url and tag:
-            tarball_url = "https://api.github.com/repos/{}/tarball/{}".format(r, tag)
-    elif git_info.get("is_git"):
+            tarball_url = "{}/archive/refs/tags/{}.tar.gz".format(repo_url, tag)
+    else:
         ok_tag, g_tag = _git_latest_tag(root, r)
         if ok_tag and g_tag:
             ok = True
             err = ""
             latest_ver = g_tag
-            rel_url = "https://github.com/{}/releases/tag/v{}".format(r, g_tag)
+            rel_url = "{}/releases/tag/v{}".format(repo_url, g_tag)
+            asset_tar_url = "{}/releases/download/v{}/muxdesk-{}.tar.gz".format(repo_url, g_tag, g_tag)
+            checksums_url = "{}/releases/download/v{}/SHA256SUMS.txt".format(repo_url, g_tag)
+            tarball_url = "{}/archive/refs/tags/v{}.tar.gz".format(repo_url, g_tag)
     has_update = bool(latest_ver and parse_version(latest_ver) > parse_version(cur_ver))
     res = {
         "ok": True,
         "online_checked": bool(ok),
         "error": "" if ok else err,
         "repo": r,
+        "repo_url": repo_url,
         "branch": b,
         "mode": mode,
         "current_version": cur_ver,
@@ -219,6 +326,9 @@ def check_update(
         "release_url": rel_url,
         "release_notes": rel_notes,
         "tarball_url": tarball_url,
+        "asset_tar_url": asset_tar_url,
+        "checksums_url": checksums_url,
+        "install_cmd": "curl -fsSL {}/releases/latest/download/install.sh | sh".format(repo_url),
         "git": git_info,
         "checked_at": now,
     }
@@ -280,6 +390,13 @@ def _copy_overlay(src_root: str, dst_root: str) -> None:
         sf = os.path.join(src_root, fname)
         if os.path.isfile(sf):
             shutil.copy2(sf, os.path.join(dst_root, fname))
+    for rel_exec in _EXEC_FILES:
+        ef = os.path.join(dst_root, rel_exec)
+        if os.path.isfile(ef):
+            try:
+                os.chmod(ef, 0o755)
+            except OSError:
+                pass
 
 
 def _schedule_restart(root: str = PROJECT_ROOT) -> None:
@@ -313,6 +430,19 @@ def apply_update(
     r, b = _get_update_settings(cfg, repo=repo, branch=branch)
     old_ver = get_local_version(root)
     git_info = get_git_info(root)
+    mode = _detect_install_mode(root)
+
+    if mode == "pip":
+        info = check_update(cfg, repo=r, branch=b, force=True, root=root)
+        ver_tag = "v{}".format(info.get("latest_version") or old_ver)
+        return {
+            "ok": False,
+            "mode": "pip",
+            "error": "当前为只读或 pip 安装模式，请执行：pip install --upgrade https://github.com/{}/releases/download/{}/muxdesk-{}-py3-none-any.whl".format(
+                r, ver_tag, (info.get("latest_version") or old_ver)
+            ),
+            "release_url": info.get("release_url") or "https://github.com/{}/releases".format(r),
+        }
 
     if git_info.get("is_git"):
         git_bin = which_tool("git")
@@ -327,12 +457,20 @@ def apply_update(
                 ),
             }
         old_sha = str(git_info.get("sha") or "")
+        rc_full, full_sha, _ = _run_cmd([git_bin, "rev-parse", "HEAD"], cwd=root, timeout=5.0)
+        if git_info.get("branch") == "HEAD":
+            return {"ok": False, "error": "当前仓库处于游离 HEAD 状态，请先切换到分支 '{}' 后再拉取更新".format(b)}
         rc_f, _, err_f = _run_cmd([git_bin, "fetch", "--tags", "origin", b], cwd=root, timeout=60.0)
         if rc_f != 0:
             return {"ok": False, "error": "git fetch 失败: {}".format(err_f or rc_f)}
         rc_p, out_p, err_p = _run_cmd([git_bin, "pull", "--ff-only", "origin", b], cwd=root, timeout=60.0)
         if rc_p != 0:
             return {"ok": False, "error": "git pull --ff-only 失败: {}".format(err_p or out_p or rc_p)}
+        ok_c, err_c = _compile_check_tree(root)
+        if not ok_c:
+            if rc_full == 0 and full_sha:
+                _run_cmd([git_bin, "reset", "--hard", full_sha], cwd=root, timeout=15.0)
+            return {"ok": False, "error": "新版本{}，已自动回滚到 {}".format(err_c, old_sha or "旧提交")}
         _, new_sha, _ = _run_cmd([git_bin, "rev-parse", "--short", "HEAD"], cwd=root, timeout=5.0)
         new_ver = get_local_version(root)
         changed = (new_sha != old_sha) or (new_ver != old_ver)
@@ -363,9 +501,11 @@ def apply_update(
     info = check_update(cfg, repo=r, branch=b, force=True, root=root)
     if not info.get("online_checked"):
         return {"ok": False, "error": info.get("error") or "无法获取 GitHub Release"}
+    asset_tar_url = str(info.get("asset_tar_url") or "")
+    checksums_url = str(info.get("checksums_url") or "")
     tar_url = str(info.get("tarball_url") or "")
     new_ver = str(info.get("latest_version") or "")
-    if not tar_url or not new_ver:
+    if (not asset_tar_url and not tar_url) or not new_ver:
         return {"ok": False, "error": "GitHub Release 未提供可下载源码包"}
     if not info.get("has_update"):
         return {
@@ -384,20 +524,50 @@ def apply_update(
         headers["Authorization"] = "Bearer " + tok
     with tempfile.TemporaryDirectory(prefix="muxdesk_upd_") as td:
         tar_path = os.path.join(td, "release.tar.gz")
-        try:
-            req = urllib.request.Request(tar_url, headers=headers)
-            with urllib.request.urlopen(req, timeout=60.0) as resp:
-                raw = resp.read(50 * 1024 * 1024)
-            with open(tar_path, "wb") as f:
-                f.write(raw)
-        except Exception as exc:
-            return {"ok": False, "error": "下载更新包失败: {}".format(exc)}
+        raw = b""
+        chosen_name = ""
+        last_err = ""
+        candidates = []
+        if asset_tar_url:
+            candidates.append((asset_tar_url, "muxdesk-{}.tar.gz".format(new_ver), True))
+        if tar_url and tar_url != asset_tar_url:
+            candidates.append((tar_url, "", False))
+        for cand_url, cand_name, verify_sum in candidates:
+            ok_dl, dl_bytes, dl_err = _download_bytes(cand_url, headers=headers, timeout=60.0)
+            if ok_dl and dl_bytes:
+                raw = dl_bytes
+                chosen_name = cand_name
+                if verify_sum and checksums_url:
+                    ok_s, s_bytes, _ = _download_bytes(checksums_url, headers=headers, timeout=15.0, max_bytes=64 * 1024)
+                    if ok_s and s_bytes:
+                        ok_chk, err_chk = _verify_sha256_manifest(raw, chosen_name, s_bytes.decode("utf-8", errors="replace"))
+                        if not ok_chk:
+                            return {"ok": False, "error": err_chk}
+                break
+            last_err = dl_err
+        if not raw:
+            return {"ok": False, "error": "下载更新包失败: {}".format(last_err or "empty response")}
+        with open(tar_path, "wb") as f:
+            f.write(raw)
         extract_dir = os.path.join(td, "ext")
         os.makedirs(extract_dir, exist_ok=True)
         ok_x, src_root, err_x = _safe_extract_tar(tar_path, extract_dir)
         if not ok_x:
             return {"ok": False, "error": err_x}
-        _copy_overlay(src_root, root)
+        ok_c, err_c = _compile_check_tree(src_root)
+        if not ok_c:
+            return {"ok": False, "error": "更新包{}".format(err_c)}
+        backup_dir = os.path.join(td, "backup")
+        os.makedirs(backup_dir, exist_ok=True)
+        try:
+            _backup_overlay(root, backup_dir)
+            _copy_overlay(src_root, root)
+        except Exception as exc:
+            try:
+                _copy_overlay(backup_dir, root)
+            except Exception:
+                pass
+            return {"ok": False, "error": "覆盖更新失败并已尝试回滚: {}".format(exc)}
     with _UPDATE_CACHE_LOCK:
         _UPDATE_CACHE["ts"] = 0.0
     restarting = False
@@ -494,12 +664,13 @@ def run_doctor(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     upd_repo, upd_branch = _get_update_settings(cfg)
     git_info = get_git_info(PROJECT_ROOT)
+    upd_mode = _detect_install_mode(PROJECT_ROOT)
     checks.append({
         "name": "update",
         "ok": True,
         "detail": "v{} mode={} repo={} branch={} dirty={}".format(
             get_local_version(PROJECT_ROOT),
-            "git" if git_info.get("is_git") else "tarball",
+            upd_mode,
             upd_repo,
             upd_branch,
             bool(git_info.get("dirty")),

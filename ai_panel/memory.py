@@ -680,9 +680,10 @@ class MemoryService:
         source_kind = str(payload.get("source_kind") or ("agent" if is_bearer else "manual")).strip()[:24]
         source_ref = payload.get("source_ref") if isinstance(payload.get("source_ref"), dict) else {}
         clean_sref: Dict[str, Any] = {}
-        for k in ("node_id", "tool", "session", "source_file", "msg_ts", "bookmark_id"):
+        for k in ("node_id", "tool", "session", "source_file", "msg_ts", "bookmark_id", "evidence_quote", "conflict_with", "engine"):
             if k in source_ref and source_ref[k] is not None:
-                clean_sref[k] = sanitizer.redact_secrets(str(source_ref[k]))[:160]
+                max_len = 280 if k == "evidence_quote" else 160
+                clean_sref[k] = sanitizer.redact_secrets(str(source_ref[k]))[:max_len]
 
         now = time.time()
         expires_at = None
@@ -730,7 +731,7 @@ class MemoryService:
         supersedes_id = str(payload.get("supersedes_id") or "").strip() if not is_bearer else ""
         if supersedes_id and status == "active":
             old_it = self.store.get_memory(supersedes_id, username)
-            if old_it:
+            if old_it and old_it.get("status") != "archived":
                 self.store.update_memory_cas(
                     supersedes_id, username, int(old_it["version"]),
                     {"status": "archived", "superseded_by": mem_id, "updated_by": actor, "updated_at": now},
@@ -816,7 +817,7 @@ class MemoryService:
         supersedes_id = str(payload.get("supersedes_id") or "").strip()
         if supersedes_id and supersedes_id != mem_id and updated.get("status") == "active":
             old_it = self.store.get_memory(supersedes_id, username)
-            if old_it:
+            if old_it and old_it.get("status") != "archived":
                 self.store.update_memory_cas(
                     supersedes_id, username, int(old_it["version"]),
                     {"status": "archived", "superseded_by": mem_id, "updated_by": actor, "updated_at": now},

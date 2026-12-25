@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from . import a2a
-from . import ku_doc, memory, transcript, updater, uploads
+from . import ku_doc, memory, memory_extract, transcript, updater, uploads
 from .config import PROJECT_ROOT
 from .hub import NodeHub
 from .router import CommandRouter
@@ -583,6 +583,23 @@ class WebConsoleServer:
                             ctype,
                             extra_headers=[("Content-Disposition", 'attachment; filename="{}"'.format(fn))],
                         )
+                        return
+
+                    if path == "/api/memories/sessions":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+                            return
+                        pk_q = (qs.get("project_key", [""])[0] or "").strip()
+                        try:
+                            lim_s = int(qs.get("limit", ["50"])[0])
+                        except ValueError:
+                            lim_s = 50
+                        rows = app.store.list_session_index(project_key=pk_q, limit=lim_s) if app.store is not None else []
+                        self._send_json(200, {
+                            "ok": True,
+                            "engines": memory_extract.detect_available_engines(),
+                            "items": rows,
+                        })
                         return
 
                     self._send_json(404, {"ok": False, "error": "unknown memory endpoint"})
@@ -1195,6 +1212,65 @@ class WebConsoleServer:
                             return
                         app.memory.record_hit(str(data.get("id") or ""))
                         self._send_json(200, {"ok": True})
+                        return
+
+                    if path == "/api/memories/scan_history":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+                            return
+                        try:
+                            days_v = int(data.get("days", 30))
+                        except (TypeError, ValueError):
+                            days_v = 30
+                        res = memory_extract.scan_local_session_history(
+                            app.store,
+                            days=days_v,
+                            node_id="local",
+                            aliases=app.memory.aliases,
+                            dry_run=bool(data.get("dry_run", False)),
+                        )
+                        self._send_json(200, res)
+                        return
+
+                    if path == "/api/memories/extract":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+                            return
+                        node_e = str(data.get("node") or "local").strip() or "local"
+                        tool_e = str(data.get("tool") or "").strip().lower()
+                        target_e = str(data.get("target") or data.get("session") or "").strip()
+                        cwd_e = str(data.get("cwd") or "").strip()
+                        engine_e = str(data.get("engine") or "auto").strip().lower()
+                        dry_e = bool(data.get("dry_run", False))
+                        if node_e != "local":
+                            tr_res = app.hub.call_node(
+                                node_e, "transcript",
+                                {"tool": tool_e, "target": target_e, "cwd": cwd_e, "limit": 80},
+                                timeout_sec=20.0,
+                            )
+                        else:
+                            tr_res = app.router.execute(
+                                "transcript",
+                                {"tool": tool_e, "target": target_e, "cwd": cwd_e, "limit": 80},
+                                source="web:{}".format(mem_user),
+                            )
+                        msgs = tr_res.get("messages") if isinstance(tr_res, dict) else []
+                        if not msgs:
+                            self._send_json(400, {"ok": False, "error": (tr_res or {}).get("message") or "未读取到可提炼的对话消息"})
+                            return
+                        code, res = memory_extract.distill_messages(
+                            app.memory,
+                            mem_user,
+                            msgs,
+                            cwd=cwd_e,
+                            node_id=node_e,
+                            tool=tool_e,
+                            session=target_e,
+                            source_file=str((tr_res or {}).get("source_file") or ""),
+                            engine=engine_e,
+                            dry_run=dry_e,
+                        )
+                        self._send_json(code, res)
                         return
 
                     self._send_json(404, {"ok": False, "error": "unknown memory endpoint"})

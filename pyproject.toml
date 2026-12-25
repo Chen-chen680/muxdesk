@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "muxdesk"
-version = "0.3.11"
+version = "0.3.12"
 description = "Zero-dependency tmux mission control for AI coding CLIs (Claude Code, Codex, agy, Cursor Agent)."
 readme = "README.md"
 license = { file = "LICENSE" }

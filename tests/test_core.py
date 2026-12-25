@@ -3104,7 +3104,7 @@ class TestAnsiSkillsHub(unittest.TestCase):
             db_p = os.path.join(td, "state.db")
             st1 = StateStore(db_p)
             uv = st1._conn.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(int(uv), 2)
+            self.assertEqual(int(uv), 3)
             cfg = json.loads(json.dumps(DEFAULT_CONFIG))
             cfg["notifiers"]["tmux_message"]["enabled"] = False
             cfg["notifiers"]["log_file"]["enabled"] = False
@@ -3300,6 +3300,184 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertIn("openMemoryFromBookmark", APP_HTML)
         self.assertIn("openMemoryFromSelection", APP_HTML)
         self.assertIn("mlFocusedSlot", APP_HTML)
+
+    def test_v0312_memory_phase1_mcp_and_distill(self):
+        import io
+        import urllib.error
+        import urllib.request
+        from contextlib import redirect_stdout
+        from http.cookiejar import CookieJar
+        from ai_panel import memory as mem_mod, memory_extract as mx, memory_mcp as mmcp
+        from ai_panel.web_static import APP_HTML
+        from scripts import ai_panel_agent as agent
+
+        # 1) Line-delimited JSON-RPC 2.0 stdio MCP server
+        in_lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "memory_search", "arguments": {"query": "sqlite"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "memory_propose", "arguments": {"content": "avoid WAL on 3.6.20", "title": "sqlite wal"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 6, "method": "unknown/method"}),
+            "{bad json",
+        ]
+        out_buf = io.StringIO()
+        mmcp.serve_mcp_stdio(
+            search_fn=lambda a: {"ok": True, "context_block": '<muxdesk_memory_context role="reference_only">\n- ok\n</muxdesk_memory_context>'},
+            propose_fn=lambda a: {"ok": True, "deduped": False},
+            in_stream=io.StringIO("\n".join(in_lines) + "\n"),
+            out_stream=out_buf,
+            version="0.3.12",
+        )
+        raw_out = out_buf.getvalue()
+        self.assertNotIn("Content-Length", raw_out)
+        resps = [json.loads(ln) for ln in raw_out.splitlines() if ln.strip()]
+        # 7 responses (notification produces NO response!)
+        self.assertEqual(len(resps), 7)
+        self.assertEqual(resps[0]["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(resps[1]["result"], {})
+        self.assertEqual({t["name"] for t in resps[2]["result"]["tools"]}, {"memory_search", "memory_propose"})
+        self.assertIn('role="reference_only"', resps[3]["result"]["content"][0]["text"])
+        self.assertFalse(resps[3]["result"]["isError"])
+        self.assertIn("pending review queue", resps[4]["result"]["content"][0]["text"])
+        self.assertEqual(resps[5]["error"]["code"], -32601)
+        self.assertEqual(resps[6]["error"]["code"], -32700)
+
+        # 2) Digest redaction + private key drop + code collapse + JSON fence parsing
+        long_code = "```python\n" + "".join("x = {}\n".format(i) for i in range(12)) + "```"
+        msgs = [
+            {"role": "user", "text": "部署失败了 token=sk-1234567890abcdefghij"},
+            {"role": "assistant", "text": "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"},
+            {"role": "assistant", "text": "原因找到了：SQLite 3.6.20 无 WAL。\n" + long_code},
+        ]
+        dig, kept = mx.build_digest_from_messages(msgs)
+        self.assertEqual(kept, 2)
+        self.assertNotIn("1234567890abcdefghij", dig)
+        self.assertNotIn("PRIVATE KEY", dig)
+        self.assertIn("长代码块已省略", dig)
+
+        raw_llm = "```json\n" + json.dumps([
+            {"title": "SQLite 3.6.20 禁用 WAL", "content": "该环境 SQLite 3.6.20 不支持 WAL 模式，请用内存缓冲批写", "scope": "global", "kind": "gotcha", "tags": ["sqlite", "wal"], "evidence_quote": "SQLite 3.6.20 无 WAL", "confidence": 0.9},
+            {"title": "bad", "content": "-----BEGIN EC PRIVATE KEY-----\nzz\n-----END EC PRIVATE KEY-----", "scope": "global", "kind": "gotcha"},
+            {"title": "c2", "content": "lesson 2", "scope": "invalid_scope", "kind": "invalid_kind", "confidence": 5.0},
+        ]) + "\n```"
+        parsed = mx.parse_candidates_json(raw_llm)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[2]["scope"], "project")
+        self.assertEqual(parsed[2]["kind"], "gotcha")
+        self.assertEqual(parsed[2]["confidence"], 1.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            # 3) Distillation dry_run + real pending insert + conflict_with + dedup + PEM block
+            store = StateStore(os.path.join(td, "state.db"))
+            msvc = mem_mod.MemoryService(store)
+            msvc.create("admin", {
+                "title": "SQLite 3.6.20 无 WAL 坑", "content": "SQLite 3.6.20 不支持 WAL 模式，需注意锁竞争",
+                "scope": "global", "kind": "gotcha", "tags": ["sqlite", "wal"],
+            }, is_bearer=False, actor="web:admin")
+            rev_before = msvc.memories_rev
+
+            fake_runner = lambda eng, pr: (True, "claude", raw_llm)
+            c_dry, r_dry = mx.distill_messages(msvc, "admin", msgs, engine="auto", dry_run=True, runner_fn=fake_runner)
+            self.assertEqual(c_dry, 200)
+            self.assertTrue(r_dry["dry_run"])
+            self.assertEqual(len(r_dry["candidates"]), 3)
+            self.assertEqual(store.count_pending_memories("admin")[1], 0)
+
+            c_real, r_real = mx.distill_messages(msvc, "admin", msgs, tool="claude", session="s1", engine="auto", runner_fn=fake_runner)
+            self.assertEqual(c_real, 200)
+            self.assertEqual(r_real["blocked"], 1)  # PEM key blocked!
+            self.assertEqual(len(r_real["created"]), 2)
+            # Pending writes must NOT bump active memories_rev!
+            self.assertEqual(msvc.memories_rev, rev_before)
+            first_c = r_real["created"][0]
+            self.assertEqual(first_c["status"], "pending")
+            self.assertEqual(first_c["source_kind"], "transcript")
+            self.assertEqual(first_c["source_ref"]["evidence_quote"], "SQLite 3.6.20 无 WAL")
+            self.assertTrue(first_c["source_ref"].get("conflict_with"))
+
+            # Second identical run dedupes cleanly
+            _, r_dup = mx.distill_messages(msvc, "admin", msgs, tool="claude", session="s1", engine="auto", runner_fn=fake_runner)
+            self.assertEqual(len(r_dup["created"]), 0)
+            self.assertEqual(r_dup["deduped"], 2)
+
+            # 4) L0 session_index scan + HTTP auth matrix (Bearer forbidden on Phase 1 endpoints)
+            fake_home = os.path.join(td, "home")
+            cl_dir = os.path.join(fake_home, ".claude", "projects", "demo-proj")
+            os.makedirs(cl_dir)
+            with open(os.path.join(cl_dir, "sess1.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "user", "cwd": td, "message": {"content": "修复 token=sk-9999999999abcdefgh"}}) + "\n")
+            with mock.patch.dict(os.environ, {"HOME": fake_home}):
+                sc_res = mx.scan_local_session_history(store, days=30, dry_run=False)
+                self.assertEqual(sc_res["indexed"], 1)
+                idx_rows = store.list_session_index(limit=10)
+                self.assertEqual(len(idx_rows), 1)
+                self.assertNotIn("9999999999abcdefgh", idx_rows[0]["topic"])
+
+            # Remote agent offline MCP stdio search (multi-token match!)
+            with mock.patch.dict(os.environ, {"HOME": fake_home}):
+                agent._write_memory_snapshot({
+                    "ok": True, "rev": "b1:1", "node_id": "n-mcp",
+                    "items": [{"id": "m1", "scope": "node", "scope_key": "n-mcp", "kind": "fact", "title": "gpu proxy", "content": "use port 8888 for docker", "tags": ["proxy"], "updated_at": time.time()}],
+                })
+                mcp_in = "\n".join([
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "memory_search", "arguments": {"query": "gpu docker"}}}),
+                ]) + "\n"
+                mcp_out = io.StringIO()
+                with mock.patch("sys.stdin", io.StringIO(mcp_in)), redirect_stdout(mcp_out):
+                    rc_m = agent.memory_cli_main(["--hub", "http://127.0.0.1:1", "--token", "t", "--node", "n-mcp", "mcp"])
+                self.assertEqual(rc_m, 0)
+                m_resps = [json.loads(ln) for ln in mcp_out.getvalue().splitlines() if ln.strip()]
+                self.assertEqual(len(m_resps), 2)
+                self.assertIn("port 8888", m_resps[1]["result"]["content"][0]["text"])
+
+            # HTTP auth check: Bearer gets 403 on sessions/scan_history/extract; Cookie+CSRF gets 200
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg, store, Notifier(cfg, store))
+            srv = WebConsoleServer({"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")}, router)
+            srv.start()
+            base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+            b_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            c_op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
+
+            def req_j(op, method, path, body=None, hdrs=None):
+                h = dict(hdrs or {})
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                if data is not None:
+                    h["Content-Type"] = "application/json"
+                rq = urllib.request.Request(base + path, data=data, headers=h, method=method)
+                try:
+                    with op.open(rq, timeout=5) as rp:
+                        return rp.status, json.loads(rp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read().decode("utf-8"))
+
+            try:
+                bh = {"Authorization": "Bearer " + srv.agent_token}
+                self.assertEqual(req_j(b_op, "GET", "/api/memories/sessions", hdrs=bh)[0], 403)
+                self.assertEqual(req_j(b_op, "POST", "/api/memories/scan_history", {}, hdrs=bh)[0], 403)
+                self.assertEqual(req_j(b_op, "POST", "/api/memories/extract", {"tool": "claude", "cwd": td}, hdrs=bh)[0], 403)
+
+                self.assertEqual(req_j(c_op, "POST", "/api/auth/login", {"username": "admin", "password": "pw123"})[0], 200)
+                self.assertEqual(req_j(c_op, "POST", "/api/memories/scan_history", {})[0], 403)
+                code_s, data_s = req_j(c_op, "GET", "/api/memories/sessions")
+                self.assertEqual(code_s, 200)
+                self.assertEqual(len(data_s["items"]), 1)
+                with mock.patch.dict(os.environ, {"HOME": fake_home}):
+                    code_sc, data_sc = req_j(c_op, "POST", "/api/memories/scan_history", {"days": 30}, hdrs={"X-Requested-With": "ai-panel"})
+                self.assertEqual(code_sc, 200)
+                self.assertTrue(data_sc["ok"])
+            finally:
+                srv.stop()
+                store.close()
+
+        # 5) Frontend markers
+        for marker in ("memExtractBtn", "memEngineSel", "copyMemoryMcpConfig", "memScanHistory", "mem-evidence"):
+            self.assertIn(marker, APP_HTML)
 
 
 if __name__ == "__main__":

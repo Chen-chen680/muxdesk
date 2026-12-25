@@ -149,9 +149,26 @@ CREATE TABLE IF NOT EXISTS memories (
 
 CREATE INDEX IF NOT EXISTS idx_mem_scope_status ON memories(username, scope, scope_key, status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mem_hash ON memories(content_hash);
+
+CREATE TABLE IF NOT EXISTS session_index (
+    id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    session TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    project_key TEXT NOT NULL DEFAULT '',
+    source_file TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL DEFAULT '',
+    msg_count INTEGER NOT NULL DEFAULT 0,
+    file_mtime REAL NOT NULL DEFAULT 0,
+    indexed_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_sidx_proj ON session_index(project_key, file_mtime DESC);
+CREATE INDEX IF NOT EXISTS idx_sidx_mtime ON session_index(file_mtime DESC);
 """
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class StateStore:
@@ -945,3 +962,48 @@ class StateStore:
                 stats["purged_archived"] = max(0, c3.rowcount or 0)
             self._conn.commit()
         return stats
+
+    # --- L0 session metadata index (never stores full raw transcripts) ---
+    def upsert_session_index_batch(self, records: List[Dict[str, Any]]) -> int:
+        if not records:
+            return 0
+        rows = [
+            (
+                str(r["id"])[:160],
+                str(r.get("node_id") or "local")[:64],
+                str(r.get("tool") or "")[:24],
+                str(r.get("session") or "")[:80],
+                str(r.get("cwd") or "")[:400],
+                str(r.get("project_key") or "")[:180],
+                str(r.get("source_file") or "")[:500],
+                str(r.get("topic") or "")[:160],
+                int(r.get("msg_count") or 0),
+                float(r.get("file_mtime") or 0.0),
+                float(r.get("indexed_at") or time.time()),
+            )
+            for r in records
+        ]
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO session_index "
+                "(id, node_id, tool, session, cwd, project_key, source_file, topic, msg_count, file_mtime, indexed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            self._conn.commit()
+        return len(rows)
+
+    def list_session_index(self, project_key: str = "", limit: int = 50) -> List[Dict[str, Any]]:
+        lim = max(1, min(int(limit or 50), 200))
+        with self._lock:
+            if project_key:
+                rows = self._conn.execute(
+                    "SELECT * FROM session_index WHERE project_key = ? ORDER BY file_mtime DESC LIMIT ?",
+                    (project_key, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM session_index ORDER BY file_mtime DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            return [dict(r) for r in rows]

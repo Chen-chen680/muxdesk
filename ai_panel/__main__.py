@@ -274,6 +274,22 @@ def main(argv=None) -> int:
     pm_ex.add_argument("--format", dest="fmt", default="md", choices=("md", "json"))
     pm_ex.add_argument("--no-node", action="store_true", help="Exclude node-specific memories")
 
+    pm_mcp = mem_sub.add_parser("mcp", help="Run zero-dep line-delimited JSON-RPC 2.0 MCP server on stdio")
+    pm_mcp.add_argument("--cwd", default="")
+    pm_mcp.add_argument("--node", default="local")
+
+    pm_sc = mem_sub.add_parser("scan-history", help="Scan local CLI transcripts into L0 session_index (no LLM calls)")
+    pm_sc.add_argument("--days", type=int, default=30)
+    pm_sc.add_argument("--dry-run", action="store_true")
+    pm_sc.add_argument("--json", action="store_true")
+
+    pm_xt = mem_sub.add_parser("extract", help="On-demand distill pending memory candidates from a transcript")
+    pm_xt.add_argument("--tool", default="claude", choices=("claude", "codex", "agy"))
+    pm_xt.add_argument("--cwd", default="")
+    pm_xt.add_argument("--engine", default="auto", choices=("auto", "claude", "codex", "agy"))
+    pm_xt.add_argument("--dry-run", action="store_true")
+    pm_xt.add_argument("--json", action="store_true")
+
     p_d = sub.add_parser("_daemon", help=argparse.SUPPRESS)
     p_d.add_argument("--config", dest="d_config", default="")
 
@@ -692,6 +708,55 @@ def main(argv=None) -> int:
                 st_obj.close()
             return 0
 
+        if mc == "scan-history":
+            from . import memory_extract as _mx
+            db_p = get_db_path()
+            st_obj = StateStore(db_p)
+            try:
+                mem_cfg = cfg.get("memory") if isinstance(cfg.get("memory"), dict) else {}
+                res = _mx.scan_local_session_history(
+                    st_obj, days=args.days, node_id="local",
+                    aliases=mem_cfg.get("project_aliases") if isinstance(mem_cfg.get("project_aliases"), dict) else {},
+                    dry_run=args.dry_run,
+                )
+            finally:
+                st_obj.close()
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print("Scanned {} transcripts ({} indexed, dry_run={}).".format(res["scanned"], res["indexed"], res["dry_run"]))
+            return 0
+
+        if mc == "extract":
+            from . import memory_extract as _mx, transcript as _tr
+            cwd_v = args.cwd or os.getcwd()
+            tr_res = _tr.read_transcript(args.tool, cwd_v, limit=80)
+            msgs = tr_res.get("messages") or []
+            if not msgs:
+                print("Error: {}".format(tr_res.get("message") or "no transcript messages found"), file=sys.stderr)
+                return 1
+            st_obj = StateStore(get_db_path())
+            try:
+                ms = _mem_mod.MemoryService(st_obj)
+                u_name = str((cfg.get("web") or {}).get("username") or "admin").strip() or "admin"
+                code, res = _mx.distill_messages(
+                    ms, u_name, msgs, cwd=cwd_v, node_id="local", tool=args.tool,
+                    source_file=str(tr_res.get("source_file") or ""),
+                    engine=args.engine, dry_run=args.dry_run,
+                )
+            finally:
+                st_obj.close()
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif res.get("ok"):
+                if args.dry_run:
+                    print("Dry-run ({}): {} candidates from {} msgs.".format(res.get("engine"), len(res.get("candidates") or []), res.get("kept_msgs")))
+                else:
+                    print("Extracted ({}): {} created into pending, {} deduped.".format(res.get("engine"), len(res.get("created") or []), res.get("deduped")))
+            else:
+                print("Error: {}".format(res.get("error")), file=sys.stderr)
+            return 0 if code == 200 else 1
+
         web_cfg = cfg.get("web") or {}
         hub_url = (args.hub or os.environ.get("AI_PANEL_HUB") or "http://127.0.0.1:{}".format(int(web_cfg.get("port", 8455)))).rstrip("/")
         token = (args.token or os.environ.get("AI_PANEL_TOKEN") or str(web_cfg.get("agent_token", ""))).strip()
@@ -784,6 +849,43 @@ def main(argv=None) -> int:
             else:
                 print("Error: {}".format(res.get("error")), file=sys.stderr)
             return 0 if res.get("ok") else 1
+
+        if mc == "mcp":
+            from . import memory_mcp as _mmcp
+            default_cwd = args.cwd or os.getcwd()
+
+            def _mcp_search(a_obj):
+                cv = str(a_obj.get("cwd") or default_cwd)
+                pk_v, m_f = _mem_mod.normalize_project_key(cwd=cv, node_id=args.node, run_git=True)
+                qs = urllib.parse.urlencode({
+                    "q": str(a_obj.get("query") or ""),
+                    "project_key": pk_v if m_f else "",
+                    "node": args.node,
+                    "limit": str(max(1, min(int(a_obj.get("limit") or 5), 10))),
+                    "record_hit": "1",
+                })
+                return a2a.a2a_http_call(hub_url, token, "GET", "/api/memories?" + qs, timeout=15.0)
+
+            def _mcp_propose(a_obj):
+                cv = str(a_obj.get("cwd") or default_cwd)
+                pk_v, m_f = _mem_mod.normalize_project_key(cwd=cv, node_id=args.node, run_git=True)
+                sc_in = str(a_obj.get("scope") or "project")
+                sc = sc_in if (sc_in != "project" or m_f) else "node"
+                sk = "" if sc == "global" else (pk_v if pk_v else args.node)
+                return a2a.a2a_http_call(
+                    hub_url, token, "POST", "/api/memories",
+                    {
+                        "title": str(a_obj.get("title") or ""),
+                        "content": str(a_obj.get("content") or ""),
+                        "scope": sc, "scope_key": sk,
+                        "kind": str(a_obj.get("kind") or "gotcha"),
+                        "tags": str(a_obj.get("tags") or ""),
+                        "node_id": args.node, "tool": "mcp", "run_git": False,
+                    },
+                    timeout=15.0,
+                )
+
+            return _mmcp.serve_mcp_stdio(_mcp_search, _mcp_propose, version=updater.get_local_version())
 
         p_mem.print_help()
         return 1

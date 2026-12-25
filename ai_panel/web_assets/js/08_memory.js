@@ -7,6 +7,9 @@ let memState = {
   activeOptions: [],
   pendingCount: 0,
   nativeItems: [],
+  sessionItems: [],
+  engines: [],
+  extracting: false,
   projectKey: '',
   projectMatched: false,
   loading: false,
@@ -67,12 +70,12 @@ function _memBuildCtxBlock(it) {
 }
 
 function memSwitchSub(sub) {
-  memState.sub = (sub === 'pending' || sub === 'archived' || sub === 'native') ? sub : 'active';
+  memState.sub = (sub === 'pending' || sub === 'archived' || sub === 'native' || sub === 'sessions') ? sub : 'active';
   document.querySelectorAll('#rpMemoryBody .mem-sub-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.memSub === memState.sub);
   });
   const filterRow = document.getElementById('memFilterBar');
-  if (filterRow) filterRow.style.display = memState.sub === 'native' ? 'none' : 'flex';
+  if (filterRow) filterRow.style.display = (memState.sub === 'native' || memState.sub === 'sessions') ? 'none' : 'flex';
   loadMemoryPanel(true);
 }
 function memOnScopeChange(val) {
@@ -97,6 +100,20 @@ async function loadMemoryPanel(force) {
   if (memState.loading && !force) return;
   memState.loading = true;
   const ctx = _memCurrentPaneCtx();
+  if (memState.sub === 'sessions') {
+    listEl.innerHTML = '<div class="empty" style="padding:20px">正在加载 L0 会话索引...</div>';
+    const d = await apiGet('/api/memories/sessions?limit=50');
+    memState.loading = false;
+    if (!d || !d.ok) {
+      listEl.innerHTML = `<div class="empty" style="padding:20px">${esc((d && d.error) || '加载失败')}</div>`;
+      return;
+    }
+    memState.sessionItems = Array.isArray(d.items) ? d.items : [];
+    memState.engines = Array.isArray(d.engines) ? d.engines : [];
+    _memRenderSessionIndex(listEl);
+    return;
+  }
+
   if (memState.sub === 'native') {
     listEl.innerHTML = '<div class="empty" style="padding:20px">正在读取原生记忆文件...</div>';
     const qs = new URLSearchParams({ node: ctx.node_id || 'local', cwd: ctx.cwd || '' });
@@ -167,6 +184,11 @@ function _memRenderItems(listEl) {
       acts.push(`<button type="button" class="btn btn-sm btn-danger" onclick="memDelete('${idSafe}',true)">删除</button>`);
     }
     const supNote = it.superseded_by ? `<span class="mem-chip warn">已被替代</span>` : '';
+    const conflictNote = (it.source_ref && it.source_ref.conflict_with) ? `<span class="mem-chip warn" title="与现有记忆相似">疑似重复</span>` : '';
+    const srcChip = it.source_kind === 'transcript' ? `<span class="mem-chip">提炼</span>` : '';
+    const evQuote = (it.source_ref && it.source_ref.evidence_quote)
+      ? `<div class="mem-evidence">证据：${esc(it.source_ref.evidence_quote)}</div>`
+      : '';
     const scoreChip = (memState.query.trim() && it.score != null) ? `<span class="mem-chip">${Number(it.score).toFixed(2)}</span>` : '';
     return `<div class="mem-card${it.pinned ? ' pinned' : ''}">
       <div class="mem-card-head">
@@ -174,10 +196,11 @@ function _memRenderItems(listEl) {
         <div class="mem-chips">
           <span class="mem-chip kind-${esc(it.kind || 'gotcha')}">${esc(_memKindLabel(it.kind))}</span>
           <span class="mem-chip">${esc(_memScopeLabel(it.scope))}</span>
-          ${supNote}${scoreChip}
+          ${srcChip}${conflictNote}${supNote}${scoreChip}
         </div>
       </div>
       <div class="mem-card-body">${esc(it.content || '')}</div>
+      ${evQuote}
       <div class="mem-card-meta">
         <span>验证: ${esc(dt)}</span>
         <span>命中: ${Number(it.hit_count) || 0}</span>
@@ -301,9 +324,20 @@ function openMemEditModal(memId, prefill) {
   if (warnBox) { warnBox.style.display = 'none'; warnBox.innerHTML = ''; }
   const supSel = document.getElementById('memInpSupersede');
   if (supSel) {
-    const opts = memState.activeOptions.filter(x => x.id !== e.id);
-    supSel.innerHTML = '<option value="">（不替代旧记忆）</option>' + opts.map(x => `<option value="${esc(x.id)}">${esc((x.title || '').slice(0, 48))}</option>`).join('');
-    supSel.value = '';
+    const _fillSup = () => {
+      const opts = memState.activeOptions.filter(x => x.id !== e.id);
+      supSel.innerHTML = '<option value="">（不替代旧记忆）</option>' + opts.map(x => `<option value="${esc(x.id)}">${esc((x.title || '').slice(0, 48))}</option>`).join('');
+      supSel.value = '';
+    };
+    _fillSup();
+    if (!memState.activeOptions.length) {
+      apiGet('/api/memories?status=active&limit=40').then(d => {
+        if (d && d.ok && Array.isArray(d.items)) {
+          memState.activeOptions = d.items.slice(0, 60);
+          _fillSup();
+        }
+      });
+    }
   }
   const btnSave = document.getElementById('memSaveBtn');
   if (btnSave) btnSave.textContent = (e.id && e.status === 'pending') ? '保存并批准' : '保存';
@@ -406,6 +440,93 @@ async function saveMemEditModal(forceDup) {
   }
   if (typeof openRightPanel === 'function' && rightPanelOpen && rightPanelTab === 'memory') loadMemoryPanel(true);
   else refreshMemBadgeQuiet();
+}
+
+function _memRenderSessionIndex(listEl) {
+  const hdr = `<div class="mem-note" style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+    <span>L0 轻量索引（仅存元数据指针，零正文复制）</span>
+    <button type="button" class="btn btn-sm mem-act-primary" onclick="memScanHistory()">扫描本机 30 天</button>
+  </div>`;
+  if (!memState.sessionItems.length) {
+    listEl.innerHTML = hdr + '<div class="empty" style="padding:24px">暂无索引记录，点击上方「扫描本机 30 天」建立元数据索引</div>';
+    return;
+  }
+  const cards = memState.sessionItems.map((it, idx) => {
+    const dt = _memFormatDate(it.file_mtime);
+    return `<div class="mem-card">
+      <div class="mem-card-head">
+        <div class="mem-card-title">${esc(it.topic || it.session || '未命名会话')}</div>
+        <div class="mem-chips">
+          <span class="mem-chip">${esc(it.tool || 'cli')}</span>
+          <span class="mem-chip">${Number(it.msg_count) || 0} 轮</span>
+        </div>
+      </div>
+      <div class="mem-native-path">${esc(it.cwd || '-')}</div>
+      <div class="mem-card-meta"><span>${esc(dt)}</span>${it.project_key ? `<span>${esc(it.project_key)}</span>` : ''}</div>
+      <div class="mem-card-acts">
+        <button type="button" class="btn btn-sm mem-act-primary" onclick="memExtractFromIndex(${idx})">提炼候选</button>
+      </div>
+    </div>`;
+  }).join('');
+  listEl.innerHTML = hdr + cards;
+}
+
+async function memScanHistory() {
+  toast('正在扫描本机历史会话元数据...');
+  const res = await apiPostJson('/api/memories/scan_history', { days: 30, dry_run: false });
+  if (!res || !res.ok) { toast((res && res.error) || '扫描失败', true); return; }
+  toast(`已索引 ${Number(res.indexed) || 0} 份会话元数据（零 LLM 消耗）`);
+  loadMemoryPanel(true);
+}
+
+async function _memRunExtract(payload) {
+  if (memState.extracting) { toast('正在提炼中，请稍候...'); return; }
+  memState.extracting = true;
+  const btn = document.getElementById('memExtractBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '提炼中...'; }
+  const engEl = document.getElementById('memEngineSel');
+  const engine = (engEl && engEl.value) || 'auto';
+  try {
+    toast(`正在调用 ${engine} 按需提炼（仅写入待审队列）...`);
+    const res = await apiPostJson('/api/memories/extract', Object.assign({ engine }, payload));
+    if (!res || !res.ok) {
+      toast((res && res.error) || '提炼失败', true);
+      return;
+    }
+    const createdN = (res.created || []).length;
+    const dedN = Number(res.deduped) || 0;
+    toast(`提炼完成(${res.engine}): 新增 ${createdN} 条待审${dedN ? '，去重跳过 ' + dedN + ' 条' : ''}`);
+    memSwitchSub('pending');
+  } finally {
+    memState.extracting = false;
+    if (btn) { btn.disabled = false; btn.textContent = '提炼会话'; }
+  }
+}
+function memExtractCurrent() {
+  const ctx = _memCurrentPaneCtx();
+  if (!ctx.cwd && !ctx.session) { toast('请先选择一个会话', true); return; }
+  _memRunExtract({ node: ctx.node_id || 'local', tool: ctx.tool || '', target: ctx.session || '', cwd: ctx.cwd || '' });
+}
+function memExtractFromIndex(idx) {
+  const it = memState.sessionItems[idx];
+  if (!it) return;
+  _memRunExtract({ node: it.node_id || 'local', tool: it.tool || '', target: it.session || '', cwd: it.cwd || '' });
+}
+
+function copyMemoryMcpConfig() {
+  const cfg = JSON.stringify({
+    mcpServers: {
+      'muxdesk-memory': {
+        command: 'muxdesk',
+        args: ['memory', 'mcp'],
+      },
+      'muxdesk-memory-remote': {
+        command: 'python3',
+        args: ['~/ai_panel_agent.py', 'memory', 'mcp'],
+      },
+    },
+  }, null, 2);
+  copyText(cfg, '已复制 MCP stdio 配置（按本机或远端节点选用其一）');
 }
 
 function copyMemoryGuide() {

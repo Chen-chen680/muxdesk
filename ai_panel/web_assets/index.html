@@ -403,6 +403,7 @@
         <button type="button" class="mem-sub-btn active" data-mem-sub="active" onclick="memSwitchSub('active')">生效中</button>
         <button type="button" class="mem-sub-btn" data-mem-sub="pending" onclick="memSwitchSub('pending')">待审 <span id="memSubPendingCnt">0</span></button>
         <button type="button" class="mem-sub-btn" data-mem-sub="archived" onclick="memSwitchSub('archived')">归档</button>
+        <button type="button" class="mem-sub-btn" data-mem-sub="sessions" onclick="memSwitchSub('sessions')">索引</button>
         <button type="button" class="mem-sub-btn" data-mem-sub="native" onclick="memSwitchSub('native')">原生文件</button>
       </div>
       <div class="mem-filter-bar" id="memFilterBar">
@@ -417,10 +418,18 @@
         <button type="button" class="btn btn-sm" onclick="openMemEditModal('')">+ 记忆</button>
       </div>
       <div class="mem-tools-row">
-        <button type="button" class="btn btn-sm btn-ghost" onclick="copyMemoryGuide()">接入指引</button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('md',true)">导出MD</button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('json',true)">备份JSON</button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('json',false)" title="剔除 node 私有记忆">可分享导出</button>
+        <button type="button" class="btn btn-sm mem-act-primary" id="memExtractBtn" onclick="memExtractCurrent()" title="用本机 CLI 按需提炼当前会话记忆候选（仅进待审队列）">提炼会话</button>
+        <select class="select mem-eng-sel" id="memEngineSel" title="提炼引擎">
+          <option value="auto">auto</option>
+          <option value="claude">claude</option>
+          <option value="codex">codex</option>
+          <option value="agy">agy</option>
+        </select>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="copyMemoryMcpConfig()">MCP 配置</button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="copyMemoryGuide()">指引</button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('md',true)">MD</button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('json',true)">JSON</button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('json',false)" title="剔除 node 私有记忆">分享导出</button>
       </div>
       <div class="mem-list" id="memListBody"></div>
     </div>

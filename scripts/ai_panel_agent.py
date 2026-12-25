@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.11"
+AGENT_VERSION = "0.3.12"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -3232,6 +3232,8 @@ def memory_cli_main(argv):
     pa.add_argument("--cwd", default="")
     pa.add_argument("--tool", default="cli")
     sub.add_parser("sync")
+    pm = sub.add_parser("mcp")
+    pm.add_argument("--cwd", default="")
     args = p.parse_args(argv)
     fcfg = _load_agent_cfg(args.config)
     hub_u = (args.hub or os.environ.get("AI_PANEL_HUB") or str(fcfg.get("hub") or "")).strip()
@@ -3252,6 +3254,107 @@ def memory_cli_main(argv):
         except Exception as exc:
             sys.stderr.write("Error syncing snapshot: {}\n".format(exc))
             return 1
+    if args.subcmd == "mcp":
+        default_cwd = args.cwd or os.getcwd()
+        tools_spec = [
+            {
+                "name": "memory_search",
+                "description": "Search MuxDesk cross-agent long-term memories (returns reference_only facts).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "cwd": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "memory_propose",
+                "description": "Propose a memory candidate into MuxDesk pending review queue (never activates automatically).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string"},
+                        "title": {"type": "string"},
+                        "scope": {"type": "string", "enum": ["global", "project", "node"], "default": "project"},
+                        "kind": {"type": "string", "enum": ["gotcha", "preference", "decision", "fact", "procedure"], "default": "gotcha"},
+                        "tags": {"type": "string"},
+                        "cwd": {"type": "string"},
+                    },
+                    "required": ["content"],
+                },
+            },
+        ]
+        for raw_ln in sys.stdin:
+            ln = (raw_ln or "").strip()
+            if not ln:
+                continue
+            try:
+                msg = json.loads(ln)
+            except ValueError:
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}) + "\n")
+                sys.stdout.flush()
+                continue
+            if not isinstance(msg, dict):
+                continue
+            meth = str(msg.get("method") or "")
+            if "id" not in msg or meth.startswith("notifications/"):
+                continue
+            rid = msg.get("id")
+            prms = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            if meth == "initialize":
+                resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": str(prms.get("protocolVersion") or "2024-11-05"), "capabilities": {"tools": {}}, "serverInfo": {"name": "muxdesk-memory", "version": AGENT_VERSION}}}
+            elif meth == "ping":
+                resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+            elif meth == "tools/list":
+                resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools_spec}}
+            elif meth == "tools/call":
+                tn = str(prms.get("name") or "")
+                ta = prms.get("arguments") if isinstance(prms.get("arguments"), dict) else {}
+                c_dir = str(ta.get("cwd") or default_cwd)
+                if tn == "memory_search":
+                    qv = str(ta.get("query") or "").strip()
+                    lim_v = max(1, min(int(ta.get("limit") or 5), 10))
+                    pk, matched = _norm_git_remote_key(c_dir, node_n)
+                    qs = urllib.parse.urlencode({"q": qv, "project_key": pk if matched else "", "node": node_n, "limit": str(lim_v), "record_hit": "1"})
+                    try:
+                        r_obj = _mem_http(hub_u, tok, "GET", "/api/memories?" + qs, timeout=8.0)
+                        if not r_obj.get("ok"):
+                            raise RuntimeError(r_obj.get("error") or "search failed")
+                        txt = str(r_obj.get("context_block") or "").strip() or "No matching active memories found."
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": txt}], "isError": False}}
+                    except Exception:
+                        cp = _mem_cache_path()
+                        if os.path.isfile(cp):
+                            with open(cp, "r", encoding="utf-8") as f:
+                                sn = json.load(f)
+                            sn_nid = str(sn.get("node_id") or "")
+                            qtks = [x for x in qv.lower().split() if x]
+                            hits = [it for it in (sn.get("items") or []) if not (it.get("scope") == "node" and sn_nid != node_n) and qtks and all(x in "{} {} {}".format(it.get("title", ""), " ".join(it.get("tags") or []), it.get("content", "")).lower() for x in qtks)][:lim_v]
+                            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": _fmt_mem_ctx(hits) or "No matching active memories found."}], "isError": False}}
+                        else:
+                            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "Error: Hub unreachable and no local snapshot"}], "isError": True}}
+                elif tn == "memory_propose":
+                    pk, matched = _norm_git_remote_key(c_dir, node_n)
+                    sc_in = str(ta.get("scope") or "project")
+                    sc = sc_in if (sc_in != "project" or matched) else "node"
+                    sk = "" if sc == "global" else (pk if pk else node_n)
+                    try:
+                        r_obj = _mem_http(hub_u, tok, "POST", "/api/memories", {"title": str(ta.get("title") or ""), "content": str(ta.get("content") or ""), "scope": sc, "scope_key": sk, "kind": str(ta.get("kind") or "gotcha"), "tags": str(ta.get("tags") or ""), "node_id": node_n, "tool": "mcp", "run_git": False})
+                        ok_f = bool(r_obj.get("ok"))
+                        txt = ("Deduped: identical memory already exists." if r_obj.get("deduped") else "Submitted memory candidate into pending review queue.") if ok_f else ("Error: " + str(r_obj.get("error") or "propose failed"))
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": txt}], "isError": not ok_f}}
+                    except Exception as exc:
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "Error: Hub unreachable: {}".format(exc)}], "isError": True}}
+                else:
+                    resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Unknown tool: " + tn}}
+            else:
+                resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found: " + meth}}
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        return 0
     if args.subcmd == "add":
         cwd_v = args.cwd or os.getcwd()
         pk, matched = _norm_git_remote_key(cwd_v, node_n)
@@ -3290,13 +3393,13 @@ def memory_cli_main(argv):
             with open(cp, "r", encoding="utf-8") as f:
                 snap = json.load(f)
             snap_nid = str(snap.get("node_id") or "")
-            ql = args.query.lower()
+            q_toks = [t for t in args.query.lower().split() if t]
             items = []
             for it in snap.get("items") or []:
                 if it.get("scope") == "node" and snap_nid != node_n:
                     continue
                 hay = "{} {} {}".format(it.get("title", ""), " ".join(it.get("tags") or []), it.get("content", "")).lower()
-                if ql in hay:
+                if q_toks and all(t in hay for t in q_toks):
                     items.append(it)
             items = items[:max(1, args.limit)]
             ctx_blk = _fmt_mem_ctx(items)

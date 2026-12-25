@@ -570,7 +570,7 @@ function copyHandoffMd() {
   const ta = document.getElementById('handoffText');
   if (ta && ta.value) copyText(ta.value, '已复制交接摘要 Markdown');
 }
-async let _lastTabBadgeSig = '';
+let _lastTabBadgeSig = '';
 function updateTabTitleAndFavicon(counts) {
   const c = counts || {};
   const urgent = (c.waiting_input || 0) + (c.error || 0);

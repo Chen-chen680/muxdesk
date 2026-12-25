@@ -13,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from ai_panel import detector, fs_browser, skills, transcript  # noqa: E402
+from ai_panel import detector, fs_browser, sanitizer, skills, transcript  # noqa: E402
 from scripts import ai_panel_agent as agent  # noqa: E402
 
 
@@ -113,6 +113,15 @@ def main() -> int:
     ag_inj = set(agent._INJECTED_PREFIXES)
     if hub_inj != ag_inj:
         errors.append("Injected user prefix mismatch: hub_only={} agent_only={}".format(sorted(hub_inj - ag_inj), sorted(ag_inj - hub_inj)))
+
+    hub_sec = {spec[0] for spec in sanitizer.SECRET_PATTERN_SPECS}
+    ag_sec = {p.pattern for p, _ in agent.SECRET_PATTERNS}
+    if hub_sec != ag_sec:
+        errors.append("SECRET_PATTERNS mismatch: hub_only={} agent_only={}".format(sorted(hub_sec - ag_sec), sorted(ag_sec - hub_sec)))
+
+    pk_sample = "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"
+    if not sanitizer.contains_private_key(pk_sample) or not agent.contains_private_key(pk_sample):
+        errors.append("contains_private_key parity failed on PEM sample")
 
     if errors:
         for e in errors:

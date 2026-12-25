@@ -73,9 +73,20 @@ class MonitorDaemon:
             self.http_server = HttpControlServer(cfg["http"], self.router)
         self.web_server: Optional[WebConsoleServer] = None
         if cfg.get("web", {}).get("enabled"):
-            self.web_server = WebConsoleServer(cfg["web"], self.router)
+            self.web_server = WebConsoleServer(cfg["web"], self.router, full_cfg=cfg)
         self._stop = False
         self._last_prune_at = 0.0
+        self._last_mem_flush_at = 0.0
+
+    def _maybe_flush_memory_hits(self, now: float) -> None:
+        if (now - self._last_mem_flush_at) < 60.0:
+            return
+        self._last_mem_flush_at = now
+        if self.web_server is not None and getattr(self.web_server, "memory", None) is not None:
+            try:
+                self.web_server.memory.flush_hits()
+            except Exception as exc:
+                logger.warning("memory hit flush failed: %s", exc)
 
     def _maybe_prune_storage(self, now: float) -> None:
         if (now - self._last_prune_at) < 3600.0:
@@ -91,6 +102,17 @@ class MonitorDaemon:
                 logger.info("pruned %d old event rows", pruned)
         except Exception as exc:
             logger.warning("event prune failed: %s", exc)
+        try:
+            mstats = self.store.prune_old_memories(
+                pending_days=int(ret.get("memory_pending_days", 14)),
+                archived_days=int(ret.get("memory_archived_days", 90)),
+            )
+            if any(mstats.values()):
+                logger.info("pruned memories: %s", mstats)
+                if self.web_server is not None and getattr(self.web_server, "memory", None) is not None and mstats.get("archived_expired"):
+                    self.web_server.memory._bump_rev()
+        except Exception as exc:
+            logger.warning("memory prune failed: %s", exc)
         if up_days > 0:
             try:
                 db_dir = os.path.dirname(os.path.abspath(get_db_path()))
@@ -386,6 +408,7 @@ class MonitorDaemon:
                 t0 = time.time()
                 try:
                     self.poll_once()
+                    self._maybe_flush_memory_hits(time.time())
                 except Exception as exc:
                     logger.exception("poll_once error: %s", exc)
                 elapsed = time.time() - t0

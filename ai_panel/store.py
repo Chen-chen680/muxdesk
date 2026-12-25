@@ -4,7 +4,7 @@ import json
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS panes (
@@ -114,13 +114,51 @@ CREATE TABLE IF NOT EXISTS bookmarks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bookmarks_user ON bookmarks(username, saved_at DESC);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'project',
+    scope_key TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'gotcha',
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    confidence REAL NOT NULL DEFAULT 1.0,
+    source_kind TEXT NOT NULL DEFAULT 'manual',
+    source_ref_json TEXT NOT NULL DEFAULT '{}',
+    content_hash TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_by TEXT NOT NULL DEFAULT '',
+    superseded_by TEXT NOT NULL DEFAULT '',
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at REAL NOT NULL DEFAULT 0,
+    last_verified_at REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    expires_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mem_scope_status ON memories(username, scope, scope_key, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mem_hash ON memories(content_hash);
 """
+
+SCHEMA_VERSION = 2
 
 
 class StateStore:
     def __init__(self, db_path: str):
         self.db_path = db_path
         self._lock = threading.RLock()
+        self._on_close_callbacks: List[Any] = []
         self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -132,9 +170,48 @@ class StateStore:
                 pass
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_schema()
             self._conn.commit()
 
+    def register_close_callback(self, fn: Any) -> None:
+        with self._lock:
+            if fn not in self._on_close_callbacks:
+                self._on_close_callbacks.append(fn)
+
+    def _table_columns(self, table: str) -> List[str]:
+        rows = self._conn.execute("PRAGMA table_info({})".format(table)).fetchall()
+        return [str(r["name"]) for r in rows]
+
+    def _migrate_schema(self) -> None:
+        row = self._conn.execute("PRAGMA user_version").fetchone()
+        cur_ver = int(row[0]) if row else 0
+        # Ensure columns exist idempotently even if user_version lagged behind.
+        mem_cols = set(self._table_columns("memories"))
+        if mem_cols:
+            additions = [
+                ("version", "INTEGER NOT NULL DEFAULT 1"),
+                ("updated_by", "TEXT NOT NULL DEFAULT ''"),
+                ("superseded_by", "TEXT NOT NULL DEFAULT ''"),
+                ("last_verified_at", "REAL NOT NULL DEFAULT 0"),
+                ("source_ref_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("expires_at", "REAL"),
+            ]
+            for col_name, col_def in additions:
+                if col_name not in mem_cols:
+                    self._conn.execute(
+                        "ALTER TABLE memories ADD COLUMN {} {}".format(col_name, col_def)
+                    )
+        if cur_ver < SCHEMA_VERSION:
+            self._conn.execute("PRAGMA user_version={}".format(int(SCHEMA_VERSION)))
+
     def close(self) -> None:
+        with self._lock:
+            callbacks = list(self._on_close_callbacks)
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception:
+                pass
         with self._lock:
             self._conn.close()
 
@@ -641,3 +718,230 @@ class StateStore:
         with self._lock:
             self._conn.execute("DELETE FROM bookmarks WHERE username = ?", (username,))
             self._conn.commit()
+
+    # --- Internal app metadata (never exposed to browser) ---
+    def get_meta(self, key: str, default: str = "") -> str:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM app_meta WHERE key = ?", (str(key),)
+            ).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)",
+                (str(key), str(value), time.time()),
+            )
+            self._conn.commit()
+
+    # --- Cross-agent long-term memory persistence (no INSERT OR REPLACE) ---
+    def _row_to_memory(self, row: Any) -> Dict[str, Any]:
+        d = dict(row)
+        d["pinned"] = bool(d.get("pinned", 0))
+        try:
+            tags = json.loads(d.pop("tags_json", "[]") or "[]")
+            d["tags"] = tags if isinstance(tags, list) else []
+        except ValueError:
+            d["tags"] = []
+        try:
+            sref = json.loads(d.pop("source_ref_json", "{}") or "{}")
+            d["source_ref"] = sref if isinstance(sref, dict) else {}
+        except ValueError:
+            d["source_ref"] = {}
+        return d
+
+    def get_memory(self, mem_id: str, username: str = "") -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if username:
+                row = self._conn.execute(
+                    "SELECT * FROM memories WHERE id = ? AND username = ?",
+                    (mem_id, username),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM memories WHERE id = ?", (mem_id,)
+                ).fetchone()
+            return self._row_to_memory(row) if row else None
+
+    def list_memories_raw(
+        self,
+        username: str,
+        statuses: Optional[List[str]] = None,
+        limit: int = 2000,
+    ) -> List[Dict[str, Any]]:
+        with self._lock:
+            if statuses:
+                ph = ",".join("?" for _ in statuses)
+                params: List[Any] = [username] + list(statuses) + [max(1, min(int(limit), 5000))]
+                rows = self._conn.execute(
+                    "SELECT * FROM memories WHERE username = ? AND status IN ({}) "
+                    "ORDER BY pinned DESC, updated_at DESC LIMIT ?".format(ph),
+                    params,
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM memories WHERE username = ? "
+                    "ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                    (username, max(1, min(int(limit), 5000))),
+                ).fetchall()
+            return [self._row_to_memory(r) for r in rows]
+
+    def count_pending_memories(
+        self, username: str, scope: str = "", scope_key: str = ""
+    ) -> Tuple[int, int]:
+        """Return (scope_pending_count, global_pending_count)."""
+        with self._lock:
+            g_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM memories WHERE username = ? AND status = 'pending'",
+                (username,),
+            ).fetchone()
+            g_cnt = int(g_row["cnt"]) if g_row else 0
+            s_cnt = g_cnt
+            if scope:
+                s_row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM memories "
+                    "WHERE username = ? AND status = 'pending' AND scope = ? AND scope_key = ?",
+                    (username, scope, scope_key),
+                ).fetchone()
+                s_cnt = int(s_row["cnt"]) if s_row else 0
+            return s_cnt, g_cnt
+
+    def find_memory_by_hash(
+        self, username: str, content_hash: str, statuses: Optional[List[str]] = None
+    ) -> Optional[Dict[str, Any]]:
+        st_list = statuses or ["active", "pending"]
+        ph = ",".join("?" for _ in st_list)
+        params: List[Any] = [username, content_hash] + list(st_list)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM memories WHERE username = ? AND content_hash = ? "
+                "AND status IN ({}) LIMIT 1".format(ph),
+                params,
+            ).fetchone()
+            return self._row_to_memory(row) if row else None
+
+    def insert_memory(self, rec: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO memories ("
+                "id, username, scope, scope_key, kind, title, content, tags_json, "
+                "status, pinned, confidence, source_kind, source_ref_json, content_hash, "
+                "version, updated_by, superseded_by, hit_count, last_used_at, "
+                "last_verified_at, created_at, updated_at, expires_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    rec["id"],
+                    rec["username"],
+                    rec["scope"],
+                    rec["scope_key"],
+                    rec["kind"],
+                    rec["title"],
+                    rec["content"],
+                    json.dumps(rec.get("tags") or [], ensure_ascii=False),
+                    rec["status"],
+                    1 if rec.get("pinned") else 0,
+                    float(rec.get("confidence", 1.0)),
+                    rec.get("source_kind", "manual"),
+                    json.dumps(rec.get("source_ref") or {}, ensure_ascii=False),
+                    rec.get("content_hash", ""),
+                    int(rec.get("version", 1)),
+                    rec.get("updated_by", ""),
+                    rec.get("superseded_by", ""),
+                    int(rec.get("hit_count", 0)),
+                    float(rec.get("last_used_at", 0.0)),
+                    float(rec.get("last_verified_at", 0.0)),
+                    float(rec.get("created_at", 0.0)),
+                    float(rec.get("updated_at", 0.0)),
+                    rec.get("expires_at"),
+                ),
+            )
+            self._conn.commit()
+        return self.get_memory(rec["id"], rec["username"]) or rec
+
+    def update_memory_cas(
+        self, mem_id: str, username: str, expected_version: int, fields: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Optimistic-lock conditional UPDATE. Returns None if version mismatched."""
+        allowed = {
+            "scope", "scope_key", "kind", "title", "content", "tags_json",
+            "status", "pinned", "confidence", "content_hash", "updated_by",
+            "superseded_by", "last_verified_at", "updated_at", "expires_at",
+        }
+        sets: List[str] = []
+        vals: List[Any] = []
+        for k, v in fields.items():
+            if k in allowed:
+                sets.append("{} = ?".format(k))
+                vals.append(v)
+        sets.append("version = version + 1")
+        sql = "UPDATE memories SET {} WHERE id = ? AND username = ? AND version = ?".format(
+            ", ".join(sets)
+        )
+        vals.extend([mem_id, username, int(expected_version)])
+        with self._lock:
+            cur = self._conn.execute(sql, vals)
+            if (cur.rowcount or 0) != 1:
+                self._conn.rollback()
+                return None
+            self._conn.commit()
+        return self.get_memory(mem_id, username)
+
+    def delete_memory(self, mem_id: str, username: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM memories WHERE id = ? AND username = ?",
+                (mem_id, username),
+            )
+            self._conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    def batch_flush_memory_hits(self, deltas: Dict[str, Dict[str, Any]]) -> int:
+        """Apply buffered (count, last_used_at) deltas in a single SQLite transaction."""
+        if not deltas:
+            return 0
+        rows = [
+            (int(v["count"]), float(v["ts"]), float(v["ts"]), mid)
+            for mid, v in deltas.items()
+            if int(v.get("count", 0)) > 0
+        ]
+        if not rows:
+            return 0
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE memories SET hit_count = hit_count + ?, "
+                "last_used_at = CASE WHEN last_used_at < ? THEN ? ELSE last_used_at END "
+                "WHERE id = ?",
+                rows,
+            )
+            self._conn.commit()
+        return len(rows)
+
+    def prune_old_memories(self, pending_days: int = 14, archived_days: int = 90) -> Dict[str, int]:
+        """Archive stale pending items and delete expired/long-archived records."""
+        now = time.time()
+        stats = {"archived_pending": 0, "archived_expired": 0, "purged_archived": 0}
+        with self._lock:
+            if pending_days > 0:
+                p_cut = now - (float(pending_days) * 86400.0)
+                c1 = self._conn.execute(
+                    "UPDATE memories SET status = 'archived', updated_at = ? "
+                    "WHERE status = 'pending' AND updated_at < ?",
+                    (now, p_cut),
+                )
+                stats["archived_pending"] = max(0, c1.rowcount or 0)
+            c2 = self._conn.execute(
+                "UPDATE memories SET status = 'archived', updated_at = ? "
+                "WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?",
+                (now, now),
+            )
+            stats["archived_expired"] = max(0, c2.rowcount or 0)
+            if archived_days > 0:
+                a_cut = now - (float(archived_days) * 86400.0)
+                c3 = self._conn.execute(
+                    "DELETE FROM memories WHERE status = 'archived' AND updated_at < ?",
+                    (a_cut,),
+                )
+                stats["purged_archived"] = max(0, c3.rowcount or 0)
+            self._conn.commit()
+        return stats

@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from . import a2a
-from . import ku_doc, transcript, updater, uploads
+from . import ku_doc, memory, transcript, updater, uploads
 from .config import PROJECT_ROOT
 from .hub import NodeHub
 from .router import CommandRouter
@@ -194,6 +194,7 @@ _REMOTE_ALLOWED_COMMANDS = {
     "mkdir",
     "read_file",
     "read_image",
+    "list_native_memories",
     "models",
     "cli_status",
     "switch_model",
@@ -204,21 +205,40 @@ _REMOTE_ALLOWED_COMMANDS = {
 
 
 class WebConsoleServer:
-    def __init__(self, web_cfg: Dict[str, Any], router: CommandRouter):
+    def __init__(self, web_cfg: Dict[str, Any], router: CommandRouter, full_cfg: Optional[Dict[str, Any]] = None):
         self.host = str(web_cfg.get("host", "0.0.0.0"))
         self.port = int(web_cfg.get("port", 8455))
         self.username = str(web_cfg.get("username", "admin")).strip() or "admin"
         self.password_hash = str(web_cfg.get("password_hash", "")).strip()
-        self.agent_token = str(web_cfg.get("agent_token", "")).strip() or secrets.token_urlsafe(24)
+        # Explicit config / env always wins; otherwise persist generated token in state.db app_meta
+        # (never write runtime/config.json, which may be mounted read-only).
+        explicit_tok = str(web_cfg.get("agent_token") or os.environ.get("AI_PANEL_TOKEN") or "").strip()
+        if explicit_tok:
+            self.agent_token = explicit_tok
+        elif router.store is not None and hasattr(router.store, "get_meta"):
+            stored_tok = router.store.get_meta("agent_token", "").strip()
+            if not stored_tok:
+                stored_tok = secrets.token_urlsafe(24)
+                router.store.set_meta("agent_token", stored_tok)
+            self.agent_token = stored_tok
+        else:
+            self.agent_token = secrets.token_urlsafe(24)
         self.sessions = _SessionManager(int(web_cfg.get("session_ttl_sec", 604800)), store=router.store)
         self.router = router
         self.store = router.store
+        mem_cfg = (full_cfg or {}).get("memory") if isinstance((full_cfg or {}).get("memory"), dict) else {}
+        mem_aliases = mem_cfg.get("project_aliases") if isinstance(mem_cfg.get("project_aliases"), dict) else {}
+        self.memory = memory.MemoryService(router.store, aliases=mem_aliases) if router.store is not None else None
         # Shared SSE snapshot cache + condition variable so state changes push immediately.
         self._sse_lock = threading.Lock()
         self._sse_cond = threading.Condition(self._sse_lock)
         self._sse_version = 0
         self._sse_cache: Optional[Dict[str, Any]] = None
-        self.hub = NodeHub(store=router.store, on_change=self.notify_state_change)
+        self.hub = NodeHub(
+            store=router.store,
+            on_change=self.notify_state_change,
+            memories_rev_fn=(lambda: self.memory.memories_rev) if self.memory is not None else None,
+        )
         db_p = getattr(router.store, "db_path", "") if router.store is not None else ""
         if db_p and os.path.isabs(db_p):
             self.uploads_dir = os.path.join(os.path.dirname(db_p), "uploads")
@@ -474,6 +494,98 @@ class WebConsoleServer:
                         self._send_json(200 if res.get("ok") else 400, res)
                         return
                     self._send_json(404, {"ok": False, "error": "unknown a2a endpoint"})
+                    return
+
+                # Cross-agent memory GET endpoints (strict dual-track auth).
+                if path == "/api/memories" or path.startswith("/api/memories/"):
+                    if app.memory is None:
+                        self._send_json(503, {"ok": False, "error": "memory service unavailable"})
+                        return
+                    has_auth_hdr = bool((self.headers.get("Authorization") or "").strip())
+                    if has_auth_hdr:
+                        if not self._agent_authorized():
+                            self._send_json(401, {"ok": False, "error": "invalid agent token"})
+                            return
+                        is_bearer = True
+                        mem_user = app.username
+                    else:
+                        u_cookie = self._current_user()
+                        if not u_cookie:
+                            self._send_json(401, {"ok": False, "error": "unauthorized"})
+                            return
+                        is_bearer = False
+                        mem_user = u_cookie
+
+                    if path == "/api/memories":
+                        q_val = (qs.get("q", [""])[0] or "")
+                        cwd_val = (qs.get("cwd", [""])[0] or "")
+                        pk_val = (qs.get("project_key", [""])[0] or "")
+                        node_val = (qs.get("node", qs.get("node_id", [""]))[0] or "").strip()
+                        if not node_val and not is_bearer:
+                            node_val = "local"
+                        scope_val = (qs.get("scope", [""])[0] or "").strip().lower()
+                        status_val = (qs.get("status", ["active"])[0] or "active").strip().lower()
+                        rec_hit = qs.get("record_hit", ["0"])[0] in ("1", "true", "yes")
+                        try:
+                            lim_val = int(qs.get("limit", ["20" if not q_val else "8"])[0])
+                        except ValueError:
+                            lim_val = 8
+                        res = app.memory.search(
+                            mem_user,
+                            query=q_val,
+                            cwd=cwd_val,
+                            project_key=pk_val,
+                            node_id=node_val,
+                            scope_filter=scope_val,
+                            status_filter=status_val,
+                            is_bearer=is_bearer,
+                            limit=lim_val,
+                            record_hit=rec_hit,
+                        )
+                        self._send_json(200, res)
+                        return
+
+                    if path == "/api/memories/snapshot":
+                        node_val = (qs.get("node_id", qs.get("node", [""]))[0] or "").strip()
+                        snap = app.memory.get_snapshot(mem_user, node_val)
+                        self._send_json(200, snap)
+                        return
+
+                    if path == "/api/memories/native":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+                            return
+                        node_val = (qs.get("node", ["local"])[0] or "local").strip() or "local"
+                        cwd_val = (qs.get("cwd", [""])[0] or "").strip()
+                        if node_val != "local":
+                            rem = app.hub.call_node(node_val, "list_native_memories", {"cwd": cwd_val}, timeout_sec=15.0)
+                            if not rem.get("ok"):
+                                err_s = str(rem.get("error") or "远端节点读取原生记忆失败")
+                                if "unsupported" in err_s.lower() or "unknown" in err_s.lower():
+                                    err_s = "远端节点版本较旧，请在「节点」弹窗升级至 v0.3.11"
+                                self._send_json(200, {"ok": False, "error": err_s, "items": []})
+                                return
+                            self._send_json(200, {"ok": True, "node": node_val, "items": rem.get("items") or []})
+                            return
+                        self._send_json(200, {"ok": True, "node": "local", "items": memory.list_native_memories(cwd=cwd_val)})
+                        return
+
+                    if path == "/api/memories/export":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+                            return
+                        fmt_v = (qs.get("format", ["json"])[0] or "json").strip().lower()
+                        inc_node = qs.get("include_node", ["1"])[0] not in ("0", "false", "no")
+                        fn, ctype, body_txt = app.memory.export_memories(mem_user, fmt=fmt_v, include_node=inc_node)
+                        self._send_bytes(
+                            200,
+                            body_txt.encode("utf-8"),
+                            ctype,
+                            extra_headers=[("Content-Disposition", 'attachment; filename="{}"'.format(fn))],
+                        )
+                        return
+
+                    self._send_json(404, {"ok": False, "error": "unknown memory endpoint"})
                     return
 
                 if path == "/manifest.json":
@@ -1016,6 +1128,76 @@ class WebConsoleServer:
                         self._send_json(200 if res.get("ok") else 400, res)
                         return
                     self._send_json(404, {"ok": False, "error": "unknown a2a endpoint"})
+                    return
+
+                # Cross-agent memory POST endpoints (strict dual-track auth).
+                if path == "/api/memories" or path.startswith("/api/memories/"):
+                    if app.memory is None:
+                        self._send_json(503, {"ok": False, "error": "memory service unavailable"})
+                        return
+                    has_auth_hdr = bool((self.headers.get("Authorization") or "").strip())
+                    if has_auth_hdr:
+                        if not self._agent_authorized():
+                            self._send_json(401, {"ok": False, "error": "invalid agent token"})
+                            return
+                        is_bearer = True
+                        mem_user = app.username
+                    else:
+                        u_cookie = self._current_user()
+                        if not u_cookie:
+                            self._send_json(401, {"ok": False, "error": "unauthorized"})
+                            return
+                        if self.headers.get("X-Requested-With") != "ai-panel":
+                            self._send_json(403, {"ok": False, "error": "missing X-Requested-With header"})
+                            return
+                        is_bearer = False
+                        mem_user = u_cookie
+
+                    data = self._read_json()
+                    if not isinstance(data, dict):
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+
+                    if path == "/api/memories":
+                        actor = (
+                            "agent:{}:{}".format(
+                                str(data.get("node_id") or "remote")[:24],
+                                str(data.get("tool") or "cli")[:16],
+                            )
+                            if is_bearer
+                            else "web:{}".format(mem_user)
+                        )
+                        code, res = app.memory.create(mem_user, data, is_bearer=is_bearer, actor=actor)
+                        self._send_json(code, res)
+                        return
+
+                    if path == "/api/memories/update":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "agent token cannot modify memories"})
+                            return
+                        code, res = app.memory.update(mem_user, data, actor="web:{}".format(mem_user))
+                        self._send_json(code, res)
+                        return
+
+                    if path == "/api/memories/delete":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "agent token cannot delete memories"})
+                            return
+                        code, res = app.memory.delete(
+                            mem_user, str(data.get("id") or ""), hard=bool(data.get("hard", False))
+                        )
+                        self._send_json(code, res)
+                        return
+
+                    if path == "/api/memories/hit":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+                            return
+                        app.memory.record_hit(str(data.get("id") or ""))
+                        self._send_json(200, {"ok": True})
+                        return
+
+                    self._send_json(404, {"ok": False, "error": "unknown memory endpoint"})
                     return
 
                 if path == "/api/auth/login":

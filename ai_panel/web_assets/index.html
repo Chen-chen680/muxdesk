@@ -381,6 +381,7 @@
       <div class="rp-tabs">
         <button type="button" class="rp-tab active" id="rpTabOverview" onclick="switchRightTab('overview')">概览</button>
         <button type="button" class="rp-tab" id="rpTabPrompts" onclick="switchRightTab('prompts')">提问 <span class="rp-tab-cnt" id="promptCount">0</span></button>
+        <button type="button" class="rp-tab" id="rpTabMemory" onclick="switchRightTab('memory')">记忆 <span class="rp-tab-cnt" id="memPendingBadge" style="display:none;background:var(--warn,#d97706);color:#fff">0</span></button>
         <button type="button" class="rp-tab" id="rpTabReader" onclick="switchRightTab('reader')">阅读</button>
       </div>
       <div class="row" style="gap:4px">
@@ -396,6 +397,32 @@
         <button type="button" class="btn btn-sm" onclick="startNewConvCurrent(event)" title="在当前工作目录开启新对话">+ 对话</button>
       </div>
       <div class="rp-prompts-list" id="promptList"></div>
+    </div>
+    <div class="rp-memory" id="rpMemoryBody" style="display:none">
+      <div class="mem-sub-tabs">
+        <button type="button" class="mem-sub-btn active" data-mem-sub="active" onclick="memSwitchSub('active')">生效中</button>
+        <button type="button" class="mem-sub-btn" data-mem-sub="pending" onclick="memSwitchSub('pending')">待审 <span id="memSubPendingCnt">0</span></button>
+        <button type="button" class="mem-sub-btn" data-mem-sub="archived" onclick="memSwitchSub('archived')">归档</button>
+        <button type="button" class="mem-sub-btn" data-mem-sub="native" onclick="memSwitchSub('native')">原生文件</button>
+      </div>
+      <div class="mem-filter-bar" id="memFilterBar">
+        <input class="input" id="memSearchInput" placeholder="搜索记忆..." oninput="memOnSearchInput(this.value)">
+        <select class="select" id="memScopeSel" onchange="memOnScopeChange(this.value)">
+          <option value="current">当前上下文</option>
+          <option value="global">全局</option>
+          <option value="project">项目</option>
+          <option value="node">本节点</option>
+          <option value="all">全部</option>
+        </select>
+        <button type="button" class="btn btn-sm" onclick="openMemEditModal('')">+ 记忆</button>
+      </div>
+      <div class="mem-tools-row">
+        <button type="button" class="btn btn-sm btn-ghost" onclick="copyMemoryGuide()">接入指引</button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('md',true)">导出MD</button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('json',true)">备份JSON</button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('json',false)" title="剔除 node 私有记忆">可分享导出</button>
+      </div>
+      <div class="mem-list" id="memListBody"></div>
     </div>
     <div class="rp-reader" id="rpReaderBody" style="display:none">
       <div class="rp-reader-hdr">
@@ -802,9 +829,45 @@
   <div id="statsModalBody" style="max-height:64vh;overflow-y:auto"></div>
 </div></div>
 
+<div class="modal-bg" id="memEditModal"><div class="modal wide" style="max-width:600px">
+  <h3><span id="memModalTitle">新增长期记忆</span><button type="button" class="btn btn-sm" onclick="closeModals()">关闭</button></h3>
+  <div id="memDupWarn" class="dv-notice warn" style="display:none;margin-bottom:8px"></div>
+  <div class="mem-form">
+    <label>标题（≤120 字）<input class="input" id="memInpTitle" maxlength="120" placeholder="例如：SQLite 3.6.20 无 WAL，禁读时写库"></label>
+    <label>正文（≤2000 字，自动脱敏，私钥块拒收）<textarea class="textarea" id="memInpContent" rows="5" maxlength="2000" placeholder="写下关键踩坑、约束或决策..."></textarea></label>
+    <div class="mem-form-grid">
+      <label>作用域
+        <select class="select" id="memInpScope">
+          <option value="project">项目（跨机共享）</option>
+          <option value="global">全局（跨项目共享）</option>
+          <option value="node">本节点（机器环境）</option>
+        </select>
+      </label>
+      <label>类型
+        <select class="select" id="memInpKind">
+          <option value="gotcha">踩坑 gotcha</option>
+          <option value="preference">偏好 preference</option>
+          <option value="decision">决策 decision</option>
+          <option value="fact">事实 fact</option>
+          <option value="procedure">步骤 procedure</option>
+        </select>
+      </label>
+    </div>
+    <label>自定义作用域键（可选，留空自动按 git remote 归一化）<input class="input" id="memInpScopeKey" placeholder="留空自动识别"></label>
+    <label>标签（逗号分隔，最多 8 个，可用中英双语词辅助检索）<input class="input" id="memInpTags" placeholder="例如：sqlite, tool:claude, 锁冲突"></label>
+    <label>替代旧记忆（可选，保存后将旧条标为归档）<select class="select" id="memInpSupersede"></select></label>
+    <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="memInpPinned"> 置顶此记忆</label>
+    <div class="row" style="justify-content:flex-end;gap:8px;margin-top:8px">
+      <button type="button" class="btn" onclick="closeModals()">取消</button>
+      <button type="button" class="btn btn-primary" id="memSaveBtn" onclick="saveMemEditModal(false)">保存</button>
+    </div>
+  </div>
+</div></div>
+
 <div class="sel-ask-pop" id="selAskPop" role="toolbar" aria-label="选中文字操作" onmousedown="event.preventDefault()">
   <button type="button" class="sel-ask-btn primary" onclick="askFromSelection('chat')" title="引用选中文字到输入框追问">追问</button>
   <button type="button" class="sel-ask-btn btw" onclick="askFromSelection('btw')" title="针对选中文字发起 /btw 旁路追问">旁路 /btw</button>
+  <button type="button" class="sel-ask-btn" onclick="askFromSelection('memory')" title="记为长期记忆">记记忆</button>
   <button type="button" class="sel-ask-btn fav" onclick="askFromSelection('fav')" title="收藏选中文字">☆ 收藏</button>
   <button type="button" class="sel-ask-btn" onclick="askFromSelection('copy')" title="复制选中文字">复制</button>
 </div>

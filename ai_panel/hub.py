@@ -23,10 +23,17 @@ class _PendingRPC:
 class NodeHub:
     """In-memory coordinator for remote ai_panel_agent.py instances using outbound long-poll."""
 
-    def __init__(self, offline_after_sec: float = 20.0, store: Any = None, on_change: Any = None):
+    def __init__(
+        self,
+        offline_after_sec: float = 20.0,
+        store: Any = None,
+        on_change: Any = None,
+        memories_rev_fn: Any = None,
+    ):
         self.offline_after_sec = offline_after_sec
         self.store = store
         self._on_change = on_change
+        self._memories_rev_fn = memories_rev_fn
         self._lock = threading.RLock()
         self._nodes: Dict[str, Dict[str, Any]] = {}
         self._node_persist_meta: Dict[str, Any] = {}
@@ -113,7 +120,13 @@ class NodeHub:
                 self._on_change()
             except Exception:
                 pass
-        return {"ok": True, "node_id": node_id, "server_ts": now}
+        resp: Dict[str, Any] = {"ok": True, "node_id": node_id, "server_ts": now}
+        if self._memories_rev_fn is not None:
+            try:
+                resp["memories_rev"] = str(self._memories_rev_fn() or "")
+            except Exception:
+                pass
+        return resp
 
     def poll_command(self, node_id: str, timeout_sec: float = 20.0) -> Optional[Dict[str, Any]]:
         timeout_sec = max(1.0, min(float(timeout_sec), 30.0))

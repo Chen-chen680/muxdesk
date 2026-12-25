@@ -1928,15 +1928,19 @@ function _syncRightPanelClasses() {
   if (btn) btn.classList.toggle('btn-active', rightPanelOpen);
   const tOv = document.getElementById('rpTabOverview');
   const tPr = document.getElementById('rpTabPrompts');
+  const tMm = document.getElementById('rpTabMemory');
   const tRd = document.getElementById('rpTabReader');
   if (tOv) tOv.classList.toggle('active', rightPanelTab === 'overview');
   if (tPr) tPr.classList.toggle('active', rightPanelTab === 'prompts');
+  if (tMm) tMm.classList.toggle('active', rightPanelTab === 'memory');
   if (tRd) tRd.classList.toggle('active', rightPanelTab === 'reader');
   const ovB = document.getElementById('rpOverviewBody');
   const prB = document.getElementById('rpPromptsBody');
+  const mmB = document.getElementById('rpMemoryBody');
   const rdB = document.getElementById('rpReaderBody');
   if (ovB) ovB.style.display = rightPanelTab === 'overview' ? 'block' : 'none';
   if (prB) prB.style.display = rightPanelTab === 'prompts' ? 'flex' : 'none';
+  if (mmB) mmB.style.display = rightPanelTab === 'memory' ? 'flex' : 'none';
   if (rdB) rdB.style.display = rightPanelTab === 'reader' ? 'flex' : 'none';
   const wb = document.getElementById('rpWideBtn');
   if (wb) wb.textContent = rightPanelWide ? '还原' : '加宽';
@@ -1944,13 +1948,14 @@ function _syncRightPanelClasses() {
 function openRightPanel(tab) {
   const wasOpen = rightPanelOpen;
   rightPanelOpen = true;
-  if (tab === 'overview' || tab === 'prompts' || tab === 'reader') rightPanelTab = tab;
+  if (tab === 'overview' || tab === 'prompts' || tab === 'memory' || tab === 'reader') rightPanelTab = tab;
   try { localStorage.setItem('aip_rp_open', '1'); } catch (_) {}
   _syncRightPanelClasses();
   if (!wasOpen && typeof mobPushLayer === 'function') mobPushLayer('reader');
   if (typeof syncMobNavUI === 'function') syncMobNavUI();
   if (rightPanelTab === 'overview') renderRightOverview();
   else if (rightPanelTab === 'prompts') renderPromptOutline();
+  else if (rightPanelTab === 'memory' && typeof renderMemoryPanel === 'function') renderMemoryPanel();
 }
 function closeRightPanel() {
   const wasOpen = rightPanelOpen;
@@ -1967,10 +1972,11 @@ function toggleRightPanel() {
   else openRightPanel('overview');
 }
 function switchRightTab(tab) {
-  rightPanelTab = (tab === 'reader' || tab === 'prompts') ? tab : 'overview';
+  rightPanelTab = (tab === 'reader' || tab === 'prompts' || tab === 'memory') ? tab : 'overview';
   _syncRightPanelClasses();
   if (rightPanelTab === 'overview') renderRightOverview();
   else if (rightPanelTab === 'prompts') renderPromptOutline();
+  else if (rightPanelTab === 'memory' && typeof renderMemoryPanel === 'function') renderMemoryPanel();
 }
 function toggleRightWide() {
   rightPanelWide = !rightPanelWide;

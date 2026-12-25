@@ -3251,3 +3251,50 @@
     .ml-grid.ml-p-3l .ml-tile:first-child { grid-row: auto; }
     .ml-split-col, .ml-split-row { display: none !important; }
   }
+
+  /* Cross-agent long-term memory panel & modal */
+  .rp-memory { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+  .mem-sub-tabs { display: flex; gap: 4px; padding: 8px 10px 4px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .mem-sub-btn {
+    border: 1px solid var(--border); background: var(--btn-bg); color: var(--muted);
+    border-radius: 6px; padding: 4px 9px; font-size: 11.5px; cursor: pointer;
+  }
+  .mem-sub-btn.active { background: var(--accent-soft, rgba(59,130,246,0.16)); color: var(--heading); border-color: var(--accent); font-weight: 600; }
+  .mem-filter-bar { display: flex; gap: 6px; padding: 8px 10px 4px; align-items: center; flex-wrap: wrap; }
+  .mem-filter-bar .input { flex: 1; min-width: 110px; height: 28px; font-size: 12px; }
+  .mem-filter-bar .select { height: 28px; font-size: 11.5px; max-width: 116px; }
+  .mem-tools-row { display: flex; gap: 4px; padding: 2px 10px 6px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .mem-list { flex: 1; overflow-y: auto; padding: 8px 10px 16px; display: flex; flex-direction: column; gap: 8px; }
+  .mem-ctx-row { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); padding: 0 2px; }
+  .mem-ctx-tag { padding: 1px 6px; border-radius: 99px; background: rgba(34,197,94,0.14); color: var(--ok, #22c55e); font-size: 10.5px; }
+  .mem-ctx-tag.muted { background: var(--panel2); color: var(--muted); }
+  .mem-note { font-size: 11px; color: var(--muted); padding: 6px 8px; background: var(--panel2); border: 1px dashed var(--border); border-radius: 6px; }
+  .mem-card {
+    border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px;
+    background: var(--panel2); display: flex; flex-direction: column; gap: 6px;
+  }
+  .mem-card.pinned { border-color: var(--accent); }
+  .mem-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
+  .mem-card-title { font-size: 12.5px; font-weight: 600; color: var(--heading); word-break: break-word; }
+  .mem-chips { display: flex; gap: 4px; flex-wrap: wrap; flex-shrink: 0; }
+  .mem-chip { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--viewer-bg); color: var(--muted); border: 1px solid var(--border); }
+  .mem-chip.warn { color: var(--warn, #d97706); border-color: rgba(217,119,6,0.4); }
+  .mem-chip.kind-gotcha { color: var(--err, #ef4444); }
+  .mem-chip.kind-preference { color: var(--accent); }
+  .mem-card-body { font-size: 12px; line-height: 1.5; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 150px; overflow-y: auto; }
+  .mem-card-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 10.5px; color: var(--muted); }
+  .mem-tag { padding: 0 5px; border-radius: 4px; background: var(--btn-bg); border: 1px solid var(--border); color: var(--muted); font-size: 10px; }
+  .mem-card-acts { display: flex; gap: 5px; flex-wrap: wrap; padding-top: 2px; }
+  .mem-card-acts .btn-sm { min-height: 26px; padding: 2px 8px; font-size: 11px; }
+  .mem-act-primary { border-color: var(--accent) !important; color: var(--accent) !important; font-weight: 600; }
+  .mem-native-path { font-size: 10.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+  .mem-native-det summary { font-size: 11px; color: var(--accent); cursor: pointer; }
+  .mem-native-pre { margin: 6px 0 0; padding: 6px 8px; max-height: 180px; overflow: auto; background: var(--viewer-bg); border: 1px solid var(--border); border-radius: 6px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .mem-form { display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: var(--muted); }
+  .mem-form label { display: flex; flex-direction: column; gap: 4px; }
+  .mem-form .input, .mem-form .select, .mem-form .textarea { width: 100%; box-sizing: border-box; color: var(--text); }
+  .mem-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  @media (max-width: 640px) {
+    .mem-form-grid { grid-template-columns: 1fr; }
+    .mem-card-acts .btn-sm { min-height: 32px; padding: 4px 10px; }
+  }

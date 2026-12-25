@@ -211,7 +211,7 @@ function renderFavModal() {
     return `<div class="fav-card">
       <div class="fav-head">
         <span class="row" style="gap:6px"><b style="color:var(--heading)">${esc(b.session || '-')}</b><span class="tool-tag" data-tool="${esc(b.tool||'')}">${esc(b.tool||'cli')}</span>${b.snippet?'<span class="node-tag">摘录</span>':''}<span>${esc(dt)}</span></span>
-        <span class="row" style="gap:5px">${hasPane?`<button class="btn btn-sm" onclick="closeModals();selectPane('${esc(b.remote_key)}')">打开</button>`:''}<button class="btn btn-sm" onclick="copyBookmark('${esc(b.id)}')">复制</button><button class="btn btn-sm btn-danger" onclick="deleteBookmark('${esc(b.id)}')">删除</button></span>
+        <span class="row" style="gap:5px">${hasPane?`<button class="btn btn-sm" onclick="closeModals();selectPane('${esc(b.remote_key)}')">打开</button>`:''}<button class="btn btn-sm" onclick="closeModals();openMemoryFromBookmark('${esc(b.id)}')">记记忆</button><button class="btn btn-sm" onclick="copyBookmark('${esc(b.id)}')">复制</button><button class="btn btn-sm btn-danger" onclick="deleteBookmark('${esc(b.id)}')">删除</button></span>
       </div>
       <div class="fav-body md-view">${renderMarkdownRich(b.text || '', false)}</div>
     </div>`;
@@ -350,6 +350,9 @@ function buildCmdItems(qRaw) {
     { group: '快捷操作', label: '切换到对话视图', sub: 'Transcript', kw: 'chat transcript markdown', run: () => switchTab('transcript'), needPane: true },
     { group: '快捷操作', label: '切换到终端视图', sub: 'Terminal', kw: 'terminal tail raw', run: () => switchTab('tail'), needPane: true },
     { group: '快捷操作', label: '查看收藏', sub: `${bookmarks.length} 条`, kw: 'bookmark fav star', run: () => openFavModal() },
+    { group: '快捷操作', label: '打开长期记忆库', sub: '右侧面板 · 记忆', kw: 'memory memories gotcha 记忆 踩坑', run: () => openRightPanel('memory') },
+    { group: '快捷操作', label: '新增长期记忆', sub: 'Memory', kw: 'add memory new 记忆 新增', run: () => { if (typeof openMemEditModal === 'function') openMemEditModal(''); } },
+    { group: '快捷操作', label: '复制 Agent 记忆接入指引', sub: '3 行薄指引', kw: 'memory guide hook 记忆 指引', run: () => { if (typeof copyMemoryGuide === 'function') copyMemoryGuide(); } },
     { group: '快捷操作', label: '导出全部收藏 Markdown', sub: 'Copy MD', kw: 'export bookmark markdown', run: () => exportBookmarksMd() },
     { group: '快捷操作', label: '节点管理', sub: `${nodes.length || 1} 节点`, kw: 'node agent update', run: () => openNodesModal() },
     { group: '快捷操作', label: '检查 / 拉取 GitHub 更新', sub: 'Update', kw: 'update github pull upgrade release 更新 升级', run: () => { openNodesModal(); checkSystemUpdate(true); } },
@@ -456,7 +459,18 @@ function renderCmdPalette(resetIdx) {
   if (!inp || !list) return;
   const qv = inp.value || '';
   _scheduleCmdGlobalSearch(qv);
+  if (typeof _scheduleCmdMemSearch === 'function') _scheduleCmdMemSearch(qv);
   cmdPaletteItems = buildCmdItems(qv);
+  if (qv.trim().length >= 2 && typeof _cmdMemHits !== 'undefined' && _cmdMemLastQ === qv.trim() && _cmdMemHits.length) {
+    for (const mh of _cmdMemHits.slice(0, 6)) {
+      cmdPaletteItems.push({
+        group: '长期记忆（回车插入）',
+        label: `[${mh.kind || 'gotcha'}] ${mh.title || ''}`,
+        sub: String(mh.content || '').replace(/\s+/g, ' ').slice(0, 60),
+        run: () => { if (typeof insertMemoryIntoComposer === 'function') insertMemoryIntoComposer(mh); },
+      });
+    }
+  }
   if (qv.trim().length >= 2 && _cmdSearchLastQ === qv.trim() && _cmdSearchHits.length) {
     for (const h of _cmdSearchHits.slice(0, 12)) {
       cmdPaletteItems.push({
@@ -871,6 +885,12 @@ function askFromSelection(action) {
     const added = addBookmarkRecord(st.text, 'assistant', new Date().toISOString(), true, st.pane);
     toast(added ? '已收藏选中文字' : '已取消收藏');
     try { window.getSelection().removeAllRanges(); } catch (_) {}
+    return;
+  }
+  if (action === 'memory') {
+    if (st.inMdModal) closeModals();
+    try { window.getSelection().removeAllRanges(); } catch (_) {}
+    if (typeof openMemoryFromSelection === 'function') openMemoryFromSelection(st);
     return;
   }
   if (action === 'btw') {

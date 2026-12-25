@@ -13,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from ai_panel import detector, skills, transcript  # noqa: E402
+from ai_panel import detector, sanitizer, skills, transcript  # noqa: E402
 from scripts import ai_panel_agent as agent  # noqa: E402
 
 
@@ -42,6 +42,12 @@ def main() -> int:
         "_INJECTED_USER_PREFIXES",
         transcript._INJECTED_USER_PREFIXES,
         agent._INJECTED_PREFIXES,
+        errors,
+    )
+    _compare_list(
+        "SECRET_PATTERNS",
+        [spec[0] for spec in sanitizer.SECRET_PATTERN_SPECS],
+        [p.pattern for p, _ in agent.SECRET_PATTERNS],
         errors,
     )
 

@@ -13,22 +13,44 @@ _ANSI_RE = re.compile(
 )
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
-_SECRET_PATTERNS: List[Tuple[re.Pattern, str]] = [
-    (re.compile(r"\b(sk-[A-Za-z0-9_\-]{16,})\b"), r"sk-***REDACTED***"),
-    (re.compile(r"\b(ghp_[A-Za-z0-9]{20,})\b"), r"ghp_***REDACTED***"),
-    (re.compile(r"\b(glpat-[A-Za-z0-9_\-]{16,})\b"), r"glpat-***REDACTED***"),
-    (re.compile(r"\b(xox[bp]-[A-Za-z0-9\-]{16,})\b"), r"xox-***REDACTED***"),
-    (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/=]{12,}", re.IGNORECASE), r"\1***REDACTED***"),
+SECRET_PATTERN_SPECS: List[Tuple[str, int, str]] = [
     (
-        re.compile(
-            r"((?:api[_\-]?key|access[_\-]?token|auth[_\-]?token|secret[_\-]?key|"
-            r"app[_\-]?secret|password|passwd|cookie|token)"
-            r"\s*[:=]\s*['\"]?)([^'\"\s,;]{6,})",
-            re.IGNORECASE,
-        ),
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        0,
+        "[***PRIVATE KEY REDACTED***]",
+    ),
+    (r"\b(sk-[A-Za-z0-9_\-]{16,})\b", 0, r"sk-***REDACTED***"),
+    (r"\b(gh[pousr]_[A-Za-z0-9]{20,})\b", 0, r"gh_***REDACTED***"),
+    (r"\b(github_pat_[A-Za-z0-9_]{22,})\b", 0, r"github_pat_***REDACTED***"),
+    (r"\b(glpat-[A-Za-z0-9_\-]{16,})\b", 0, r"glpat-***REDACTED***"),
+    (r"\b(xox[bp]-[A-Za-z0-9\-]{16,})\b", 0, r"xox-***REDACTED***"),
+    (r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b", 0, r"AKIA***REDACTED***"),
+    (r"\b(eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})\b", 0, r"jwt.***REDACTED***"),
+    (r"((?:https?|ssh|git|postgres(?:ql)?|mysql|redis|mongodb)://)([^:@/\s]+:[^@/\s]+)@", re.IGNORECASE, r"\1***REDACTED***@"),
+    (r"(Bearer\s+)[A-Za-z0-9\-._~+/=]{12,}", re.IGNORECASE, r"\1***REDACTED***"),
+    (r"(Basic\s+)[A-Za-z0-9+/=]{12,}", re.IGNORECASE, r"\1***REDACTED***"),
+    (
+        r"((?:api[_\-]?key|access[_\-]?token|auth[_\-]?token|secret[_\-]?key|"
+        r"app[_\-]?secret|password|passwd|cookie|token)"
+        r"\s*[:=]\s*['\"]?)([^'\"\s,;]{6,})",
+        re.IGNORECASE,
         r"\1***REDACTED***",
     ),
 ]
+
+_SECRET_PATTERNS: List[Tuple[re.Pattern, str]] = [
+    (re.compile(pat, flags), repl) for pat, flags, repl in SECRET_PATTERN_SPECS
+]
+
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-", re.IGNORECASE
+)
+
+
+def contains_private_key(text: str) -> bool:
+    if not text:
+        return False
+    return bool(_PRIVATE_KEY_RE.search(text))
 
 
 def strip_ansi(text: str) -> str:

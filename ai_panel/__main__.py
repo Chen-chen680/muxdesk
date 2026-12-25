@@ -237,6 +237,43 @@ def main(argv=None) -> int:
     pa_sp.add_argument("--from", dest="caller", default="")
     pa_sp.add_argument("--json", action="store_true")
 
+    p_mem = sub.add_parser("memory", help="Search, list, propose, or export cross-agent long-term memories")
+    p_mem.add_argument("--hub", default="", help="Hub URL (default: env AI_PANEL_HUB or local web port)")
+    p_mem.add_argument("--token", default="", help="Bearer agent_token (default: env, config, or state.db)")
+    mem_sub = p_mem.add_subparsers(dest="mem_cmd")
+
+    pm_ls = mem_sub.add_parser("list", aliases=["ls"], help="List active memories")
+    pm_ls.add_argument("--cwd", default="")
+    pm_ls.add_argument("--node", default="local")
+    pm_ls.add_argument("--scope", default="")
+    pm_ls.add_argument("--limit", type=int, default=20)
+    pm_ls.add_argument("--json", action="store_true")
+
+    pm_sr = mem_sub.add_parser("search", help="Search active memories for prompt context")
+    pm_sr.add_argument("query")
+    pm_sr.add_argument("--cwd", default="")
+    pm_sr.add_argument("--project", dest="project_key", default="")
+    pm_sr.add_argument("--node", default="local")
+    pm_sr.add_argument("--limit", type=int, default=5)
+    pm_sr.add_argument("--prompt", action="store_true", help="Print isolated <muxdesk_memory_context> block")
+    pm_sr.add_argument("--json", action="store_true")
+
+    pm_ad = mem_sub.add_parser("add", help="Propose a candidate memory (enters pending review queue)")
+    pm_ad.add_argument("--title", default="")
+    pm_ad.add_argument("--content", required=True)
+    pm_ad.add_argument("--scope", default="project", choices=("global", "project", "node"))
+    pm_ad.add_argument("--scope-key", dest="scope_key", default="")
+    pm_ad.add_argument("--kind", default="gotcha", choices=("preference", "fact", "decision", "gotcha", "procedure"))
+    pm_ad.add_argument("--tags", default="")
+    pm_ad.add_argument("--cwd", default="")
+    pm_ad.add_argument("--node", default="local")
+    pm_ad.add_argument("--tool", default="cli")
+    pm_ad.add_argument("--json", action="store_true")
+
+    pm_ex = mem_sub.add_parser("export", help="Export memories directly from local state.db")
+    pm_ex.add_argument("--format", dest="fmt", default="md", choices=("md", "json"))
+    pm_ex.add_argument("--no-node", action="store_true", help="Exclude node-specific memories")
+
     p_d = sub.add_parser("_daemon", help=argparse.SUPPRESS)
     p_d.add_argument("--config", dest="d_config", default="")
 
@@ -631,6 +668,124 @@ def main(argv=None) -> int:
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get("ok") else 1
         p_a2a.print_help()
+        return 1
+
+    if cmd == "memory":
+        import urllib.parse
+        from . import memory as _mem_mod
+        from .config import get_db_path
+        from .store import StateStore
+
+        mc = args.mem_cmd or "list"
+        if mc == "export":
+            db_p = get_db_path()
+            if not os.path.isfile(db_p):
+                print("Error: state.db not found at {}".format(db_p), file=sys.stderr)
+                return 1
+            st_obj = StateStore(db_p)
+            try:
+                ms = _mem_mod.MemoryService(st_obj)
+                u_name = str((cfg.get("web") or {}).get("username") or "admin").strip() or "admin"
+                _, _, body = ms.export_memories(u_name, fmt=args.fmt, include_node=not args.no_node)
+                print(body)
+            finally:
+                st_obj.close()
+            return 0
+
+        web_cfg = cfg.get("web") or {}
+        hub_url = (args.hub or os.environ.get("AI_PANEL_HUB") or "http://127.0.0.1:{}".format(int(web_cfg.get("port", 8455)))).rstrip("/")
+        token = (args.token or os.environ.get("AI_PANEL_TOKEN") or str(web_cfg.get("agent_token", ""))).strip()
+        if not token:
+            db_p = get_db_path()
+            if os.path.isfile(db_p):
+                st_tmp = StateStore(db_p)
+                try:
+                    token = st_tmp.get_meta("agent_token", "").strip()
+                finally:
+                    st_tmp.close()
+        if not token:
+            print("Error: missing agent token (pass --token, set AI_PANEL_TOKEN, or start Hub once)", file=sys.stderr)
+            return 1
+
+        if mc in ("list", "ls"):
+            qs = urllib.parse.urlencode({
+                "cwd": args.cwd or os.getcwd(),
+                "node": args.node,
+                "scope": args.scope,
+                "limit": str(args.limit),
+            })
+            res = a2a.a2a_http_call(hub_url, token, "GET", "/api/memories?" + qs, timeout=15.0)
+            if not res.get("ok"):
+                print("Error: {}".format(res.get("error")), file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            for it in res.get("items") or []:
+                print("[{}|{}] {} — {}".format(it.get("kind"), it.get("scope"), it.get("title"), str(it.get("content", ""))[:100].replace("\n", " ")))
+            return 0
+
+        if mc == "search":
+            cwd_v = args.cwd or os.getcwd()
+            pk_v = args.project_key
+            if not pk_v and cwd_v:
+                pk_cand, matched = _mem_mod.normalize_project_key(cwd=cwd_v, node_id=args.node, run_git=True)
+                if matched:
+                    pk_v = pk_cand
+            qs = urllib.parse.urlencode({
+                "q": args.query,
+                "cwd": cwd_v,
+                "project_key": pk_v,
+                "node": args.node,
+                "limit": str(args.limit),
+                "record_hit": "1",
+            })
+            res = a2a.a2a_http_call(hub_url, token, "GET", "/api/memories?" + qs, timeout=15.0)
+            if not res.get("ok"):
+                print("Error: {}".format(res.get("error")), file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            if args.prompt:
+                print(res.get("context_block") or "")
+                return 0
+            if not res.get("project_matched"):
+                print("# project=unmatched (searching global+node only)", file=sys.stderr)
+            for it in res.get("items") or []:
+                print("({:.2f}) [{}|{}] {}: {}".format(
+                    float(it.get("score") or 0.0), it.get("kind"), it.get("scope"), it.get("title"), str(it.get("content", "")).replace("\n", " ")[:140]
+                ))
+            return 0
+
+        if mc == "add":
+            cwd_v = args.cwd or os.getcwd()
+            sk_v = args.scope_key
+            if args.scope == "project" and not sk_v and cwd_v:
+                pk_cand, _ = _mem_mod.normalize_project_key(cwd=cwd_v, node_id=args.node, run_git=True)
+                sk_v = pk_cand
+            payload = {
+                "title": args.title,
+                "content": args.content,
+                "scope": args.scope,
+                "scope_key": sk_v,
+                "kind": args.kind,
+                "tags": args.tags,
+                "cwd": cwd_v,
+                "node_id": args.node,
+                "tool": args.tool,
+                "run_git": False,
+            }
+            res = a2a.a2a_http_call(hub_url, token, "POST", "/api/memories", payload, timeout=15.0)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif res.get("ok"):
+                print("Deduped (already exists)." if res.get("deduped") else "Submitted memory candidate (pending review).")
+            else:
+                print("Error: {}".format(res.get("error")), file=sys.stderr)
+            return 0 if res.get("ok") else 1
+
+        p_mem.print_help()
         return 1
 
     parser.print_help()

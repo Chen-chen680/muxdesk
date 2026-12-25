@@ -3037,19 +3037,20 @@
     background: rgba(0,0,0,.68); color: #fff; line-height: 13px;
   }
   .ml-img-btn {
-    width: 28px; height: 28px; flex: 0 0 28px; border: 1px solid var(--border);
+    width: 34px; height: 34px; flex: 0 0 34px; border: 1px solid var(--border);
     border-radius: 6px; background: var(--btn-bg); color: var(--muted);
     cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
   }
   .ml-img-btn:hover { color: var(--heading); background: var(--btn-hover); border-color: var(--border-strong); }
   .ml-input {
-    flex: 1 1 auto; min-width: 0; max-height: 76px; min-height: 28px; height: 28px;
-    padding: 5px 8px; font-size: 12px; line-height: 1.35; resize: none;
+    flex: 1 1 auto; min-width: 0; max-height: 180px; min-height: 34px; height: 34px;
+    padding: 7px 9px; font-size: 12.5px; line-height: 1.45; resize: vertical;
     background: var(--panel2); border: 1px solid var(--border); border-radius: 6px;
     color: var(--text); outline: none; font-family: inherit;
+    display: block; box-sizing: border-box; overflow-y: auto;
   }
   .ml-input:focus { border-color: var(--accent); }
-  .ml-send-btn { height: 28px; padding: 0 10px; font-size: 11.5px; flex: 0 0 auto; }
+  .ml-send-btn { height: 34px; padding: 0 11px; font-size: 12px; flex: 0 0 auto; }
 
   /* Layout creation modal mini-grid previews */
   .lm-preset-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 4px; }

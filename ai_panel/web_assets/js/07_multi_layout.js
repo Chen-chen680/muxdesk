@@ -486,7 +486,7 @@ function _mlBuildTileInner(idx, slot) {
            <button type="button" class="ml-img-btn" onclick="mlPickImage(${idx})" title="添加/粘贴截图 (支持 Ctrl+V 粘贴或拖入图片)">
              <svg class="ico" viewBox="0 0 24 24" style="width:14px;height:14px"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
            </button>
-           <textarea class="ml-input" id="mlInput_${idx}" rows="1" placeholder="发消息或 Ctrl+V 粘贴图片到 ${esc(p.session)}（Enter 发送）" onkeydown="mlOnInputKey(event,${idx})" oninput="mlOnInputDraft(${idx},this.value,this)" onpaste="mlOnPaste(event,${idx})">${esc(draftVal)}</textarea>
+           <textarea class="ml-input" id="mlInput_${idx}" rows="1" placeholder="发消息或粘贴图片到 ${esc(p.session)}（Enter 发送 · Shift+Enter 换行）" onkeydown="mlOnInputKey(event,${idx})" oninput="mlOnInputDraft(${idx},this.value,this)" onpaste="mlOnPaste(event,${idx})">${esc(draftVal)}</textarea>
            <button type="button" class="btn btn-sm btn-primary ml-send-btn" onclick="mlSendFromSlot(${idx})">发送</button>
          </div>
        </div>`
@@ -855,7 +855,10 @@ function renderMultiLayout(forceRebuild) {
     }).join('');
     lay.slots.forEach((slot, idx) => {
       if (!slot.key) _mlFillEmptyPicks(idx);
-      else mlRenderImgStrip(idx);
+      else {
+        mlRenderImgStrip(idx);
+        _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
+      }
       const rt = mlRuntime[idx];
       if (rt) rt.paneListSig = allSessionPanes.map(p => `${p.remote_key}:${p.status}`).join('|');
     });
@@ -918,7 +921,10 @@ function mlAssignSlot(idx, key) {
   if (tile) {
     tile.innerHTML = _mlBuildTileInner(idx, lay.slots[idx]);
     if (!lay.slots[idx].key) _mlFillEmptyPicks(idx);
-    else mlRenderImgStrip(idx);
+    else {
+      mlRenderImgStrip(idx);
+      _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
+    }
   }
   mlRefreshSlot(idx, true);
 }
@@ -961,7 +967,10 @@ function mlSetSlotTab(idx, tab) {
   if (tile) {
     tile.innerHTML = _mlBuildTileInner(idx, lay.slots[idx]);
     if (!lay.slots[idx].key) _mlFillEmptyPicks(idx);
-    else mlRenderImgStrip(idx);
+    else {
+      mlRenderImgStrip(idx);
+      _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
+    }
   }
   mlRefreshSlot(idx, true);
 }
@@ -1035,22 +1044,28 @@ function mlMaximizeSlot(idx) {
   selectPane(key);
 }
 
+function _mlAutoSizeEl(el) {
+  if (!el) return;
+  const minH = 34, maxH = 180;
+  const val = String(el.value || '');
+  el.style.height = minH + 'px';
+  let targetH = minH;
+  if (val) {
+    const lineH = Math.ceil((parseFloat(getComputedStyle(el).lineHeight) || 18));
+    const nlCount = val.split('\n').length;
+    const minByNl = Math.min(maxH, nlCount * lineH + 16);
+    targetH = Math.min(maxH, Math.max(minH, el.scrollHeight, minByNl));
+  }
+  el.style.height = targetH + 'px';
+}
+
 function mlOnInputDraft(idx, val, el) {
   const rt = mlRuntime[idx];
   if (rt) rt.lastDraft = val;
   const lay = _mlActiveLayout();
   const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
   if (p && typeof saveComposerDraft === 'function') saveComposerDraft(p.remote_key, val);
-  if (el) {
-    if (rt && rt.resizeRaf) return;
-    const grow = () => {
-      if (rt) rt.resizeRaf = 0;
-      el.style.height = 'auto';
-      el.style.height = Math.min(96, Math.max(28, el.scrollHeight)) + 'px';
-    };
-    if (rt && typeof requestAnimationFrame === 'function') rt.resizeRaf = requestAnimationFrame(grow);
-    else grow();
-  }
+  if (el) _mlAutoSizeEl(el);
 }
 
 function mlOnInputKey(ev, idx) {
@@ -1140,7 +1155,7 @@ async function mlSendFromSlot(idx) {
   const optList = _mlOptList(p.remote_key);
   optList.push(optItem);
   if (optList.length > 8) optList.splice(0, optList.length - 8);
-  if (inp) { inp.value = ''; inp.style.height = '28px'; }
+  if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
   if (mlRuntime[idx]) { mlRuntime[idx].lastDraft = ''; mlRuntime[idx].hIdx = -1; }
   if (typeof clearComposerDraft === 'function') clearComposerDraft(p.remote_key);
   clearPendingImgs(p.remote_key);
@@ -1879,7 +1894,7 @@ async function mlSendBroadcast() {
     }
   }
   if (okCnt > 0) {
-    if (inp) inp.value = '';
+    if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
     mlBcImages = [];
     mlRenderBcImgStrip();
     fastPollUntil = Date.now() + 6000;

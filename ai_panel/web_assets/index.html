@@ -158,7 +158,7 @@
           <button type="button" class="ml-img-btn" onclick="mlPickBcImage()" title="添加/粘贴群发图片">
             <svg class="ico" viewBox="0 0 24 24" style="width:14px;height:14px"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
           </button>
-          <textarea class="ml-input" id="mlBcInput" rows="1" placeholder="向已勾选窗格同时发送指令（Enter 群发，支持 Ctrl+V 粘贴图片）" onkeydown="mlOnBcKey(event)" onpaste="mlOnBcPaste(event)"></textarea>
+          <textarea class="ml-input" id="mlBcInput" rows="1" placeholder="向已勾选窗格同时发送指令（Enter 群发 · Shift+Enter 换行，支持粘贴图片）" onkeydown="mlOnBcKey(event)" oninput="_mlAutoSizeEl(this)" onpaste="mlOnBcPaste(event)"></textarea>
           <button type="button" class="btn btn-sm btn-primary ml-send-btn" onclick="mlSendBroadcast()">群发发送</button>
           <button type="button" class="btn btn-sm btn-ghost" onclick="toggleMlBroadcast()" title="收起群发栏">✕</button>
         </div>

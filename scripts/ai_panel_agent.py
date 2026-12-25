@@ -11,6 +11,8 @@ central ai-panel Web console (outbound HTTP only — no open ports needed):
 import argparse
 import base64
 import binascii
+import collections
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import datetime
 import glob
@@ -20,6 +22,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -33,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.5"
+AGENT_VERSION = "0.3.6"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -43,6 +46,9 @@ INFO_OVERLAY_PATTERNS = [
     re.compile(r"←/→\s*tabs\b.*esc\s+close", re.IGNORECASE),
     re.compile(r"\bContext window:\s*\[", re.IGNORECASE),
     re.compile(r"\bWeekly limit:\s*\[", re.IGNORECASE),
+    re.compile(r"\bspace\s*,?\s*enter\s*,?\s*(?:or\s+)?esc\s+to\s+dismiss\b", re.IGNORECASE),
+    re.compile(r"\bpress\s+(?:space|enter|esc)\b.{0,24}\bto\s+dismiss\b", re.IGNORECASE),
+    re.compile(r"\bUsage:\s*/(?:btw|side)\b", re.IGNORECASE),
 ]
 WAITING_PATTERNS = [
     re.compile(r"\[\s*[Yy]\s*/\s*[Nn]\s*\]"),
@@ -66,6 +72,43 @@ WAITING_PATTERNS = [
     re.compile(r"(?:是否继续|确认执行|请确认是否|请输入你的选择|等待审批|等待确认|按回车继续)"),
 ]
 ALLOWED_TOOLS = {"": None, "bash": None, "claude": "claude", "ducc": "ducc", "codex": "codex", "agy": "agy", "agent": "agent"}
+
+
+def _resolve_tool_argv(tool):
+    t = (tool or "bash").strip().lower()
+    if t not in ALLOWED_TOOLS:
+        return False, None, "unsupported tool"
+    binary = ALLOWED_TOOLS[t]
+    if not binary:
+        return True, None, ""
+    raw_env = os.environ.get("AI_PANEL_TOOL_LAUNCH_JSON", "").strip()
+    if raw_env:
+        try:
+            overrides = json.loads(raw_env)
+        except ValueError:
+            overrides = {}
+        raw_ov = overrides.get(t) if isinstance(overrides, dict) else None
+        if raw_ov:
+            if isinstance(raw_ov, list):
+                parts = [str(x).strip() for x in raw_ov if str(x).strip()]
+            elif isinstance(raw_ov, str):
+                try:
+                    parts = shlex.split(raw_ov.strip())
+                except ValueError as exc:
+                    return False, None, "invalid AI_PANEL_TOOL_LAUNCH_JSON for '{}': {}".format(t, exc)
+            else:
+                return False, None, "invalid AI_PANEL_TOOL_LAUNCH_JSON type for '{}'".format(t)
+            if parts:
+                res = shutil.which(os.path.expanduser(parts[0]))
+                if not res:
+                    return False, None, "command not found: " + parts[0]
+                return True, [res] + parts[1:], ""
+    res = shutil.which(binary)
+    if not res:
+        return False, None, "command not found: " + binary
+    return True, [res], ""
+
+
 BUILTIN_CMDS = {
     "claude": [
         {"cmd": "/model", "desc": "查看或切换模型与推理强度", "cat": "view", "mode": "web", "usage": "[model]"},
@@ -198,6 +241,7 @@ BUILTIN_CMDS = {
         {"cmd": "/model", "desc": "切换模型", "cat": "view", "mode": "web"},
         {"cmd": "/diff", "desc": "查看当前 Git 改动", "cat": "view", "mode": "web"},
         {"cmd": "/export", "desc": "导出交接摘要 Markdown", "cat": "view", "mode": "web"},
+        {"cmd": "/btw", "desc": "补充旁路说明/提问（不打断主任务）", "cat": "workflow", "mode": "send", "usage": "<question>"},
         {"cmd": "/compact", "desc": "压缩上下文", "cat": "session", "mode": "send"},
         {"cmd": "/clear", "desc": "清空对话", "cat": "session", "mode": "send"},
         {"cmd": "/review", "desc": "代码评审", "cat": "workflow", "mode": "send"},
@@ -273,7 +317,7 @@ def proc_tree():
             pid, ppid = int(parts[0]), int(parts[1])
         except ValueError:
             continue
-        comm = parts[2]
+        comm = os.path.basename(parts[2])
         args = parts[3] if len(parts) > 3 else comm
         procs[pid] = (comm, args)
         children.setdefault(ppid, []).append(pid)
@@ -371,14 +415,74 @@ _INJECTED_PREFIXES = (
     "<turn_aborted>",
     "<subagent_notification>",
     "<system_message>",
+    "<SYSTEM_MESSAGE>",
+    "<context_summary>",
+    "<CONTEXT_SUMMARY>",
+    "<collaboration_mode>",
+    "<skills_instructions>",
+    "<codex_internal_context",
+    "<task-notification>",
+    "<task-notification ",
+    "<system-reminder>",
+    "<user-prompt-submit-hook>",
     "<local-command-caveat>",
     "<local-command-stdout>",
     "<local-command-stderr>",
+    "<bash-input>",
+    "<bash-stdout>",
+    "<bash-stderr>",
+    "<user_shell_command>",
     "<command-name>",
     "<command-message>",
     "<command-args>",
+    "Base directory for this skill:",
+    "This session is being continued from a previous conversation",
+    "Caveat: The messages below were generated",
+    "[Request interrupted by user",
+    "Side conversation boundary.",
 )
+_INJECTED_USER_RE = re.compile(r"^<skill>\s*<name>", re.IGNORECASE)
 _MAX_MSG_CHARS = 32000
+_TR_CACHE_LOCK = threading.Lock()
+_TR_CACHE = collections.OrderedDict()
+_TR_CACHE_MAX = 64
+
+
+def _tr_file_sig(fp):
+    try:
+        st = os.stat(fp)
+        with open(fp, "rb") as f:
+            if st.st_size > 256:
+                f.seek(st.st_size - 256)
+            tail = f.read(256)
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+        return (st.st_size, mtime_ns, getattr(st, "st_ino", 0), hash(tail))
+    except OSError:
+        return None
+
+
+def _tr_cache_get(tool, fp, limit):
+    sig = _tr_file_sig(fp)
+    if sig is None:
+        return None, None
+    key = (tool, fp, limit)
+    with _TR_CACHE_LOCK:
+        hit = _TR_CACHE.get(key)
+        if hit and hit[0] == sig:
+            _TR_CACHE.move_to_end(key)
+            return sig, hit[1]
+    return sig, None
+
+
+def _tr_cache_put(tool, fp, limit, sig, res):
+    if sig is None:
+        return
+    key = (tool, fp, limit)
+    with _TR_CACHE_LOCK:
+        _TR_CACHE[key] = (sig, res)
+        _TR_CACHE.move_to_end(key)
+        while len(_TR_CACHE) > _TR_CACHE_MAX:
+            _TR_CACHE.popitem(last=False)
 
 
 def _read_jsonl_tail_lines(path, max_bytes=4 * 1024 * 1024):
@@ -393,7 +497,84 @@ def _read_jsonl_tail_lines(path, max_bytes=4 * 1024 * 1024):
 
 def _is_injected_prompt(text):
     s = (text or "").lstrip()
-    return any(s.startswith(p) for p in _INJECTED_PREFIXES)
+    if not s:
+        return True
+    if any(s.startswith(p) for p in _INJECTED_PREFIXES):
+        return True
+    return bool(_INJECTED_USER_RE.match(s))
+
+
+def _is_claude_non_user_entry(obj):
+    if obj.get("isMeta") or obj.get("isCompactSummary") or obj.get("isVisibleInTranscriptOnly") or obj.get("sourceToolUseID"):
+        return True
+    org = obj.get("origin")
+    if isinstance(org, dict):
+        okind = str(org.get("kind") or "").strip().lower()
+        if okind and okind != "human":
+            return True
+    torg = str(obj.get("turnOrigin") or "").strip().lower()
+    if torg and torg != "human":
+        return True
+    return False
+
+
+def _extract_codex_user_text(payload):
+    content = payload.get("content")
+    meta = payload.get("internal_chat_message_metadata_passthrough")
+    if isinstance(meta, dict):
+        kinds = meta.get("content_item_kinds")
+        cmeta = meta.get("content_item_metadata")
+        if isinstance(content, list) and isinstance(cmeta, list) and len(cmeta) == len(content):
+            kept = []
+            for idx, c in enumerate(content):
+                if not isinstance(c, dict) or c.get("type") not in ("input_text", "output_text", "text"):
+                    continue
+                cm = cmeta[idx] if isinstance(cmeta[idx], dict) else {}
+                prov = cm.get("provenance") if isinstance(cm.get("provenance"), dict) else {}
+                ptype = str(prov.get("type") or "").strip().lower()
+                kind = str(kinds[idx]).strip().lower() if (isinstance(kinds, list) and idx < len(kinds)) else ""
+                if ptype and ptype != "user":
+                    continue
+                if kind and (not kind.startswith("user.") or kind == "user.goal"):
+                    continue
+                t = str(c.get("text", ""))
+                if t:
+                    kept.append(t)
+            return "\n".join(kept).strip()
+        if isinstance(cmeta, list) and cmeta:
+            provs = {
+                str((cm.get("provenance") or {}).get("type") or "").strip().lower()
+                for cm in cmeta
+                if isinstance(cm, dict)
+            }
+            provs.discard("")
+            if provs and "user" not in provs:
+                return ""
+        if isinstance(kinds, list) and kinds:
+            knorm = {str(k).strip().lower() for k in kinds if k}
+            if knorm and not any(k.startswith("user.") and k != "user.goal" for k in knorm):
+                return ""
+    if isinstance(content, list):
+        parts = [
+            str(c.get("text", ""))
+            for c in content
+            if isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text") and c.get("text")
+        ]
+        return "\n".join(parts).strip()
+    if isinstance(content, str):
+        return content.strip()
+    return ""
+
+
+def _clean_agy_user_content(raw):
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw or "", re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", raw or "", flags=re.DOTALL)
+    cleaned = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", "", cleaned, flags=re.DOTALL)
+    return cleaned.strip()
 
 
 def _extract_shell_summary(text):
@@ -406,7 +587,60 @@ def _extract_shell_summary(text):
     return "shell: " + cmd + code
 
 
-def _find_codex_rollout(cwd):
+def _tr_sig_token(sig, source_file):
+    raw = "{}|{}".format(source_file, sig)
+    return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _find_open_jsonl_for_pid(pane_pid, path_marker):
+    if pane_pid <= 0:
+        return None
+    try:
+        procs, children = proc_tree()
+    except Exception:
+        return None
+    q, seen, pids = [pane_pid], {pane_pid}, []
+    while q:
+        pid = q.pop(0)
+        pids.append(pid)
+        for cp in children.get(pid, []):
+            if cp not in seen:
+                seen.add(cp)
+                q.append(cp)
+    for pid in pids:
+        fd_dir = "/proc/{}/fd".format(pid)
+        if not os.path.isdir(fd_dir):
+            continue
+        try:
+            for fd in os.listdir(fd_dir):
+                try:
+                    target = os.readlink(os.path.join(fd_dir, fd))
+                except OSError:
+                    continue
+                if target.endswith(".jsonl") and path_marker in target and os.path.isfile(target):
+                    return target
+        except OSError:
+            continue
+    for pid in pids:
+        _, args = procs.get(pid, ("", ""))
+        m = re.search(r"(?:--resume|--session-id|-r)[=\s]+([0-9a-fA-F\-]{36})", args or "")
+        if not m:
+            continue
+        sid = m.group(1)
+        if ".codex" in path_marker:
+            hits = glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/*{}*.jsonl".format(sid)))
+        else:
+            hits = glob.glob(os.path.expanduser("~/.claude/projects/*/{}.jsonl".format(sid)))
+        if hits:
+            return hits[0]
+    return None
+
+
+def _find_codex_rollout(cwd, pane_pid=0):
+    if pane_pid > 0:
+        bound = _find_open_jsonl_for_pid(pane_pid, "/.codex/sessions/")
+        if bound:
+            return bound
     norm_cwd = os.path.normpath(os.path.expanduser(cwd or ""))
     if not norm_cwd:
         return None
@@ -427,10 +661,17 @@ def _find_codex_rollout(cwd):
     return None
 
 
-def _parse_codex_transcript(cwd, limit=80):
-    fp = _find_codex_rollout(cwd)
+def _parse_codex_transcript(cwd, limit=80, pane_pid=0, if_sig=""):
+    fp = _find_codex_rollout(cwd, pane_pid=pane_pid) if pane_pid else _find_codex_rollout(cwd)
     if not fp:
         return {"ok": True, "available": False, "tool": "codex", "messages": [], "message": "远端未找到匹配的 Codex 会话记录文件"}
+    cap = max(10, min(int(limit or 80), 200))
+    sig, cached = _tr_cache_get("codex", fp, cap)
+    tok = _tr_sig_token(sig, os.path.basename(fp)) if sig else ""
+    if if_sig and tok and if_sig == tok:
+        return {"ok": True, "available": True, "tool": "codex", "unchanged": True, "sig": tok}
+    if cached is not None:
+        return cached
     messages, pending_tools = [], []
     last_ts, last_model, last_tokens, turn_ended = "", "", {}, False
     for ln in _read_jsonl_tail_lines(fp):
@@ -521,7 +762,8 @@ def _parse_codex_transcript(cwd, limit=80):
             if sh_sum:
                 pending_tools.append(_redact_plain(sh_sum))
                 continue
-            if _is_injected_prompt(text):
+            text = _extract_codex_user_text(p)
+            if not text or _is_injected_prompt(text):
                 continue
             if messages and messages[-1]["role"] == "user" and messages[-1]["raw_head"] == text[:200]:
                 continue
@@ -550,15 +792,21 @@ def _parse_codex_transcript(cwd, limit=80):
             "started_at": (last_msg.get("ts") if last_msg and last_msg["role"] == "user" else ""),
             "last_update_at": last_ts,
         }
-    messages = messages[-max(10, min(int(limit or 80), 200)):]
-    return {
-        "ok": True, "available": True, "tool": "codex", "source_file": os.path.basename(fp),
+    messages = messages[-cap:]
+    res = {
+        "ok": True, "available": True, "tool": "codex", "source_file": os.path.basename(fp), "sig": tok,
         "message_count": len(messages), "messages": messages, "live_activity": live_activity,
         "meta": {"model": last_model, "tokens": last_tokens, "last_update_at": last_ts},
     }
+    _tr_cache_put("codex", fp, cap, sig, res)
+    return res
 
 
-def _find_claude_jsonl(cwd):
+def _find_claude_jsonl(cwd, pane_pid=0):
+    if pane_pid > 0:
+        bound = _find_open_jsonl_for_pid(pane_pid, "/.claude/projects/")
+        if bound:
+            return bound
     norm_cwd = os.path.normpath(os.path.expanduser(cwd or ""))
     if not norm_cwd:
         return None
@@ -587,10 +835,17 @@ def _find_claude_jsonl(cwd):
     return None
 
 
-def _parse_claude_transcript(cwd, limit=80):
-    fp = _find_claude_jsonl(cwd)
+def _parse_claude_transcript(cwd, limit=80, pane_pid=0, if_sig=""):
+    fp = _find_claude_jsonl(cwd, pane_pid=pane_pid) if pane_pid else _find_claude_jsonl(cwd)
     if not fp:
         return {"ok": True, "available": False, "tool": "claude", "messages": [], "message": "远端未找到匹配的 Claude Code 会话记录文件"}
+    cap = max(10, min(int(limit or 80), 200))
+    sig, cached = _tr_cache_get("claude", fp, cap)
+    tok = _tr_sig_token(sig, os.path.basename(fp)) if sig else ""
+    if if_sig and tok and if_sig == tok:
+        return {"ok": True, "available": True, "tool": "claude", "unchanged": True, "sig": tok}
+    if cached is not None:
+        return cached
     messages, pending_tools = [], []
     last_model, last_tokens, last_ts, last_thinking = "", {}, "", ""
     for ln in _read_jsonl_tail_lines(fp):
@@ -602,6 +857,10 @@ def _parse_claude_transcript(cwd, limit=80):
             continue
         typ = o.get("type")
         if typ not in ("user", "assistant"):
+            continue
+        if o.get("isSidechain"):
+            continue
+        if typ == "user" and _is_claude_non_user_entry(o):
             continue
         msg = o.get("message")
         if not isinstance(msg, dict):
@@ -679,12 +938,14 @@ def _parse_claude_transcript(cwd, limit=80):
             "started_at": (last_msg.get("ts") if last_msg and last_msg["role"] == "user" else ""),
             "last_update_at": last_ts, "thinking": last_thinking,
         }
-    messages = messages[-max(10, min(int(limit or 80), 200)):]
-    return {
-        "ok": True, "available": True, "tool": "claude", "source_file": os.path.basename(fp),
+    messages = messages[-cap:]
+    res = {
+        "ok": True, "available": True, "tool": "claude", "source_file": os.path.basename(fp), "sig": tok,
         "message_count": len(messages), "messages": messages, "live_activity": live_activity,
         "meta": {"model": last_model, "tokens": last_tokens, "last_update_at": last_ts},
     }
+    _tr_cache_put("claude", fp, cap, sig, res)
+    return res
 
 
 def _find_agy_transcript(cwd, pane_pid=0):
@@ -751,10 +1012,17 @@ def _find_agy_transcript(cwd, pane_pid=0):
     return None
 
 
-def _parse_agy_transcript(cwd, pane_pid=0, limit=80):
+def _parse_agy_transcript(cwd, pane_pid=0, limit=80, if_sig=""):
     fp = _find_agy_transcript(cwd, pane_pid=pane_pid)
     if not fp:
         return {"ok": True, "available": False, "tool": "agy", "messages": [], "message": "远端未找到匹配的 agy 对话记录"}
+    cap = max(10, min(int(limit or 80), 200))
+    sig, cached = _tr_cache_get("agy", fp, cap)
+    tok = _tr_sig_token(sig, fp) if sig else ""
+    if if_sig and tok and if_sig == tok:
+        return {"ok": True, "available": True, "tool": "agy", "unchanged": True, "sig": tok}
+    if cached is not None:
+        return cached
     messages, pending_tools = [], []
     last_model, last_tokens, last_step_ts = "", {}, ""
     for ln in _read_jsonl_tail_lines(fp):
@@ -766,16 +1034,20 @@ def _parse_agy_transcript(cwd, pane_pid=0, limit=80):
             continue
         tp = str(o.get("type") or "")
         if tp == "USER_INPUT":
-            txt = str(o.get("content") or "").strip()
-            txt = re.sub(r"<USER_REQUEST>\s*", "", txt)
-            txt = re.sub(r"\s*</USER_REQUEST>[\s\S]*$", "", txt).strip()
-            if not txt:
+            src = str(o.get("source") or "").strip().upper()
+            if src and src != "USER_EXPLICIT":
+                continue
+            txt = _clean_agy_user_content(str(o.get("content") or ""))
+            if not txt or _is_injected_prompt(txt):
                 continue
             pending_tools = []
             red = _redact_plain(txt)
+            trunc = len(red) > _MAX_MSG_CHARS
+            if trunc:
+                red = red[:_MAX_MSG_CHARS] + "\n...(内容过长已截断)"
             messages.append({
-                "role": "user", "text": red[:_MAX_MSG_CHARS], "tools": [],
-                "ts": str(o.get("created_at") or ""), "truncated": len(red) > _MAX_MSG_CHARS,
+                "role": "user", "text": red, "tools": [],
+                "ts": str(o.get("created_at") or ""), "truncated": trunc,
             })
         elif tp == "PLANNER_RESPONSE":
             if o.get("model"):
@@ -825,12 +1097,14 @@ def _parse_agy_transcript(cwd, pane_pid=0, limit=80):
             "last_update_at": last_step_ts, "last_model": last_model, "last_tokens": last_tokens,
         }
     conv_id = fp.split("/brain/")[1].split("/")[0] if "/brain/" in fp else os.path.basename(fp)
-    messages = messages[-max(10, min(int(limit or 80), 200)):]
-    return {
-        "ok": True, "available": True, "tool": "agy", "source_file": conv_id[:8] + "/transcript",
+    messages = messages[-cap:]
+    res = {
+        "ok": True, "available": True, "tool": "agy", "source_file": conv_id[:8] + "/transcript", "sig": tok,
         "message_count": len(messages), "messages": messages, "live_activity": live_activity,
         "meta": {"model": last_model, "tokens": last_tokens, "last_update_at": last_step_ts},
     }
+    _tr_cache_put("agy", fp, cap, sig, res)
+    return res
 
 
 def _dedupe_repeated_text(parts):
@@ -1054,14 +1328,14 @@ def extract_live_pane_status(pane_id, pane_status="idle"):
     return out
 
 
-def read_remote_transcript(tool, cwd, limit=80, pane_pid=0):
+def read_remote_transcript(tool, cwd, limit=80, pane_pid=0, if_sig=""):
     t = (tool or "").strip().lower()
     if t == "codex":
-        return _parse_codex_transcript(cwd, limit=limit)
+        return _parse_codex_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig)
     if t == "claude":
-        return _parse_claude_transcript(cwd, limit=limit)
+        return _parse_claude_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig)
     if t == "agy":
-        return _parse_agy_transcript(cwd, pane_pid=pane_pid, limit=limit)
+        return _parse_agy_transcript(cwd, pane_pid=pane_pid, limit=limit, if_sig=if_sig)
     return {"ok": True, "available": False, "tool": t, "messages": [], "message": "该工具暂无结构化对话记录，请切换到「终端」视图查看。"}
 
 
@@ -1647,13 +1921,20 @@ class RemoteAgent:
 
             if st != old_status:
                 status_since = now
+            if prev and not changed and prev.get("summary"):
+                last_summary = prev["summary"]
+            else:
+                last_summary = redact_preserving_ansi(tail)[:600]
             with self.lock:
-                self.state[pid] = {"hash": h, "last_change": last_change, "status": st, "status_since": status_since}
+                self.state[pid] = {
+                    "hash": h, "last_change": last_change, "status": st,
+                    "status_since": status_since, "summary": last_summary,
+                }
             result.append({
                 "pane_id": pid, "session": p["session"], "window_index": p["window_index"],
                 "pane_index": p["pane_index"], "target": p["target"], "tool": tool,
                 "status": st, "title": p["title"], "cwd": p["cwd"], "status_since": status_since,
-                "last_change_at": last_change, "tracked": True, "last_summary": redact_preserving_ansi(tail)[:600],
+                "last_change_at": last_change, "tracked": True, "last_summary": last_summary,
             })
         return result
 
@@ -1729,14 +2010,12 @@ class RemoteAgent:
             if not os.path.isdir(cwd):
                 return {"ok": False, "error": "cwd not found: " + cwd}
             tool = str(args.get("tool", "bash")).strip().lower()
-            if tool not in ALLOWED_TOOLS:
-                return {"ok": False, "error": "unsupported tool"}
+            ok_t, tool_argv, err_t = _resolve_tool_argv(tool)
+            if not ok_t:
+                return {"ok": False, "error": err_t}
             argv = ["tmux", "new-session", "-d", "-s", name, "-c", cwd]
-            if ALLOWED_TOOLS[tool]:
-                res = shutil.which(ALLOWED_TOOLS[tool])
-                if not res:
-                    return {"ok": False, "error": "command not found: " + ALLOWED_TOOLS[tool]}
-                argv.append(res)
+            if tool_argv:
+                argv.extend(tool_argv)
             rc, _, err = run_cmd(argv)
             return {"ok": rc == 0, "message": "created '{}'@{}".format(name, self.node_id), "error": err.strip()}
 
@@ -1761,16 +2040,16 @@ class RemoteAgent:
             win_name = str(args.get("window_name", "")).strip()
             cwd = os.path.expanduser(str(args.get("cwd", "")).strip())
             tool = str(args.get("tool", "bash")).strip().lower()
+            ok_t, tool_argv, err_t = _resolve_tool_argv(tool)
+            if not ok_t:
+                return {"ok": False, "error": err_t}
             argv = ["tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", session]
             if win_name and SESSION_NAME_RE.match(win_name):
                 argv.extend(["-n", win_name])
             if cwd and os.path.isdir(cwd):
                 argv.extend(["-c", cwd])
-            if ALLOWED_TOOLS.get(tool):
-                res = shutil.which(ALLOWED_TOOLS[tool])
-                if not res:
-                    return {"ok": False, "error": "command not found: " + ALLOWED_TOOLS[tool]}
-                argv.append(res)
+            if tool_argv:
+                argv.extend(tool_argv)
             rc, out, err = run_cmd(argv)
             return {"ok": rc == 0, "pane_id": out.strip(), "message": "new window in {}@{}".format(session, self.node_id), "error": err.strip()}
 
@@ -1779,14 +2058,14 @@ class RemoteAgent:
             flag = "-v" if str(args.get("direction", "h")).lower() == "v" else "-h"
             cwd = os.path.expanduser(str(args.get("cwd", "")).strip())
             tool = str(args.get("tool", "bash")).strip().lower()
+            ok_t, tool_argv, err_t = _resolve_tool_argv(tool)
+            if not ok_t:
+                return {"ok": False, "error": err_t}
             argv = ["tmux", "split-window", flag, "-d", "-P", "-F", "#{pane_id}", "-t", target]
             if cwd and os.path.isdir(cwd):
                 argv.extend(["-c", cwd])
-            if ALLOWED_TOOLS.get(tool):
-                res = shutil.which(ALLOWED_TOOLS[tool])
-                if not res:
-                    return {"ok": False, "error": "command not found: " + ALLOWED_TOOLS[tool]}
-                argv.append(res)
+            if tool_argv:
+                argv.extend(tool_argv)
             rc, out, err = run_cmd(argv)
             return {"ok": rc == 0, "pane_id": out.strip(), "message": "split {}@{}".format(target, self.node_id), "error": err.strip()}
 
@@ -2023,8 +2302,8 @@ class RemoteAgent:
                     st_rec = self.state.get(resolved_pane_id)
                     if st_rec:
                         pane_status_q = str(st_rec.get("status") or "idle")
-            res = read_remote_transcript(tool_q, cwd_q, limit=lim_q, pane_pid=pane_pid_q)
-            if resolved_pane_id:
+            res = read_remote_transcript(tool_q, cwd_q, limit=lim_q, pane_pid=pane_pid_q, if_sig=str(args.get("if_sig", "") or "").strip())
+            if resolved_pane_id and not res.get("unchanged"):
                 res["live_status"] = extract_live_pane_status(resolved_pane_id, pane_status=pane_status_q)
             return res
 
@@ -2629,18 +2908,28 @@ class RemoteAgent:
                 sys.stderr.write("[agent] heartbeat error: {}\n".format(exc))
             time.sleep(self.poll_sec)
 
+    def _run_rpc(self, cmd_obj):
+        try:
+            res = self.exec_command(cmd_obj.get("cmd", ""), cmd_obj.get("args") or {})
+        except Exception as exc:
+            res = {"ok": False, "error": "agent exec error: {}".format(exc)}
+        try:
+            self._http("POST", "/api/agent/result", {"req_id": cmd_obj["req_id"], "result": res}, timeout=10.0)
+        except Exception as exc:
+            sys.stderr.write("[agent] submit result error: {}\n".format(exc))
+
     def poll_loop(self):
         q = "/api/agent/poll?node={}&timeout=20".format(urllib.parse.quote(self.node_id))
-        while not self.stop_flag:
-            try:
-                resp = self._http("GET", q, timeout=28.0)
-                cmd_obj = resp.get("command")
-                if cmd_obj:
-                    res = self.exec_command(cmd_obj.get("cmd", ""), cmd_obj.get("args") or {})
-                    self._http("POST", "/api/agent/result", {"req_id": cmd_obj["req_id"], "result": res}, timeout=10.0)
-            except Exception as exc:
-                sys.stderr.write("[agent] poll error: {}\n".format(exc))
-                time.sleep(2.0)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            while not self.stop_flag:
+                try:
+                    resp = self._http("GET", q, timeout=28.0)
+                    cmd_obj = resp.get("command") if isinstance(resp, dict) else None
+                    if cmd_obj:
+                        pool.submit(self._run_rpc, cmd_obj)
+                except Exception as exc:
+                    sys.stderr.write("[agent] poll error: {}\n".format(exc))
+                    time.sleep(2.0)
 
     def run(self):
         print("[ai-panel agent] node={} hub={} started".format(self.node_id, self.hub_url), flush=True)
@@ -2653,13 +2942,39 @@ class RemoteAgent:
 
 
 def main():
+    home = os.path.expanduser("~")
+    cur_p = os.environ.get("PATH", "")
+    parts = [x for x in cur_p.split(os.pathsep) if x]
+    for d in (os.path.join(home, ".local", "bin"), os.path.join(home, ".npm-global", "bin"), os.path.join(home, ".cargo", "bin"), "/opt/homebrew/bin", "/usr/local/bin"):
+        if d not in parts and os.path.isdir(d):
+            parts.append(d)
+    os.environ["PATH"] = os.pathsep.join(parts)
     p = argparse.ArgumentParser(description="ai-panel remote node agent")
-    p.add_argument("--hub", required=True, help="Central Hub URL, e.g. http://<hub-host>:8455")
-    p.add_argument("--token", required=True, help="Agent auth token from Hub console")
-    p.add_argument("--node", default=socket.gethostname().split(".")[0], help="Unique node name")
-    p.add_argument("--interval", type=float, default=3.0, help="Heartbeat interval seconds")
+    p.add_argument("--config", default="", help="Optional JSON config path (default: ~/.config/muxdesk/agent.json)")
+    p.add_argument("--hub", default="", help="Central Hub URL, e.g. http://<hub-host>:8455")
+    p.add_argument("--token", default="", help="Agent auth token from Hub console")
+    p.add_argument("--node", default="", help="Unique node name")
+    p.add_argument("--interval", type=float, default=0.0, help="Heartbeat interval seconds")
     args = p.parse_args()
-    agent = RemoteAgent(args.hub, args.token, args.node, poll_sec=max(1.0, args.interval))
+    cfg_p = os.path.expanduser(args.config or "~/.config/muxdesk/agent.json")
+    file_cfg = {}
+    if os.path.isfile(cfg_p):
+        try:
+            with open(cfg_p, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                file_cfg = loaded
+        except (OSError, ValueError):
+            file_cfg = {}
+    hub_u = (args.hub or os.environ.get("AI_PANEL_HUB") or str(file_cfg.get("hub") or "")).strip()
+    tok = (args.token or os.environ.get("AI_PANEL_TOKEN") or str(file_cfg.get("token") or "")).strip()
+    node_n = (args.node or os.environ.get("AI_PANEL_NODE") or str(file_cfg.get("node") or socket.gethostname().split(".")[0])).strip()
+    interval = float(args.interval or file_cfg.get("interval") or 3.0)
+    if not os.environ.get("AI_PANEL_TOOL_LAUNCH_JSON") and isinstance(file_cfg.get("tool_launch_commands"), dict):
+        os.environ["AI_PANEL_TOOL_LAUNCH_JSON"] = json.dumps(file_cfg["tool_launch_commands"])
+    if not hub_u or not tok:
+        p.error("--hub and --token are required (or set them in ~/.config/muxdesk/agent.json)")
+    agent = RemoteAgent(hub_u, tok, node_n, poll_sec=max(1.0, interval))
     agent.run()
 
 

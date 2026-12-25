@@ -230,6 +230,7 @@ function openMobQuickSheet() {
     { cmd: '/status', sub: '状态用量' },
     { cmd: '/diff', sub: '代码改动' },
     { cmd: '/model', sub: '切换模型' },
+    { cmd: '/btw', sub: '旁路提问' },
     { cmd: '/compact', sub: '压缩上下文' },
     { cmd: '/skills', sub: '命令列表' },
     { cmd: '/help', sub: '查看帮助' },
@@ -266,6 +267,7 @@ async function runMobQuickCmd(cmd) {
   if (cmd === '/status') { openStatusModal(); return; }
   if (cmd === '/diff') { switchTab('git_diff'); return; }
   if (cmd === '/model') { toggleModelPop(); return; }
+  if (cmd === '/btw') { openBtwModal(); return; }
   if (cmd === '/skills') { openSkillsModal(); return; }
   if (cmd === '/artifact') { openArtifactBrowser(); return; }
   const res = await apiCmd('send', { target: p.pane_id, text: cmd, force: true }, p.node_id);

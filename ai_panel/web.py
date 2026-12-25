@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from . import a2a
-from . import ku_doc, uploads
+from . import ku_doc, transcript, updater, uploads
 from .config import PROJECT_ROOT
 from .hub import NodeHub
 from .router import CommandRouter
@@ -211,7 +211,12 @@ class WebConsoleServer:
         self.sessions = _SessionManager(int(web_cfg.get("session_ttl_sec", 604800)), store=router.store)
         self.router = router
         self.store = router.store
-        self.hub = NodeHub(store=router.store)
+        # Shared SSE snapshot cache + condition variable so state changes push immediately.
+        self._sse_lock = threading.Lock()
+        self._sse_cond = threading.Condition(self._sse_lock)
+        self._sse_version = 0
+        self._sse_cache: Optional[Dict[str, Any]] = None
+        self.hub = NodeHub(store=router.store, on_change=self.notify_state_change)
         db_p = getattr(router.store, "db_path", "") if router.store is not None else ""
         if db_p and os.path.isabs(db_p):
             self.uploads_dir = os.path.join(os.path.dirname(db_p), "uploads")
@@ -231,40 +236,43 @@ class WebConsoleServer:
         self._login_raw = LOGIN_HTML.encode("utf-8")
         self._login_gz = gzip.compress(self._login_raw, compresslevel=6)
         self._login_etag = '"{}"'.format(hashlib.sha1(self._login_raw).hexdigest()[:16])
-        # Shared SSE snapshot cache so N open tabs only query state once per window.
-        self._sse_lock = threading.Lock()
-        self._sse_cache: Optional[Dict[str, Any]] = None
+
+    def notify_state_change(self) -> None:
+        with self._sse_cond:
+            self._sse_cache = None
+            self._sse_version += 1
+            self._sse_cond.notify_all()
 
     def _invalidate_state_snapshot(self) -> None:
-        with self._sse_lock:
-            self._sse_cache = None
+        self.notify_state_change()
 
     def _get_state_snapshot(self, force: bool = False) -> Dict[str, Any]:
         now = time.time()
         with self._sse_lock:
             if not force and self._sse_cache is not None and (now - self._sse_cache["ts"]) < 0.65:
                 return self._sse_cache
-        local_res = self.router.execute("list", {}, source="sse")
-        local_panes = local_res.get("panes") or []
-        remote_panes = self.hub.get_remote_panes(include_all=False)
-        counts = self.hub.aggregate_counts(local_res.get("counts") or {})
-        parts: List[str] = []
-        for lp in local_panes:
-            parts.append("l:{}:{}:{}:{}".format(
-                lp.get("pane_id", ""), lp.get("status", ""),
-                lp.get("last_output_hash", ""), int(lp.get("muted", 0)),
-            ))
-        for rp in remote_panes:
-            parts.append("r:{}:{}:{}:{}".format(
-                rp.get("remote_key", ""), rp.get("status", ""),
-                str(rp.get("last_summary", ""))[-24:], 0,
-            ))
-        parts.sort()
-        sig = hashlib.sha1("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
-        snap = {"ts": now, "sig": sig, "counts": counts, "app_etag": self._app_etag}
-        with self._sse_lock:
-            self._sse_cache = snap
-        return snap
+            ver_before = self._sse_version
+            local_res = self.router.execute("list", {}, source="sse")
+            local_panes = local_res.get("panes") or []
+            remote_panes = self.hub.get_remote_panes(include_all=False)
+            counts = self.hub.aggregate_counts(local_res.get("counts") or {})
+            parts: List[str] = []
+            for lp in local_panes:
+                parts.append("l:{}:{}:{}:{}".format(
+                    lp.get("pane_id", ""), lp.get("status", ""),
+                    lp.get("last_output_hash", ""), int(lp.get("muted", 0)),
+                ))
+            for rp in remote_panes:
+                parts.append("r:{}:{}:{}:{}".format(
+                    rp.get("remote_key", ""), rp.get("status", ""),
+                    str(rp.get("last_summary", ""))[-24:], 0,
+                ))
+            parts.sort()
+            sig = hashlib.sha1("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
+            snap = {"ts": now, "sig": sig, "counts": counts, "app_etag": self._app_etag}
+            if self._sse_version == ver_before:
+                self._sse_cache = snap
+            return snap
 
     def start(self) -> None:
         if not self.password_hash:
@@ -306,7 +314,7 @@ class WebConsoleServer:
                         payload = gz_body
                         use_gz = True
                     elif not content_type.startswith("text/event-stream"):
-                        payload = gzip.compress(body, compresslevel=6)
+                        payload = gzip.compress(body, compresslevel=1)
                         use_gz = True
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
@@ -330,9 +338,19 @@ class WebConsoleServer:
                 code: int,
                 obj: Dict[str, Any],
                 extra_headers: Optional[List[Tuple[str, str]]] = None,
+                use_etag: bool = False,
+                cache_control: str = "no-store",
             ) -> None:
                 body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-                self._send_bytes(code, body, "application/json; charset=utf-8", extra_headers)
+                etag = '"{}"'.format(hashlib.sha1(body).hexdigest()[:16]) if (use_etag and code == 200) else ""
+                self._send_bytes(
+                    code,
+                    body,
+                    "application/json; charset=utf-8",
+                    extra_headers=extra_headers,
+                    etag=etag,
+                    cache_control=cache_control,
+                )
 
             def _send_html(
                 self,
@@ -563,7 +581,7 @@ class WebConsoleServer:
                         if node_filter in ("all", rp.get("node_id")):
                             panes.append(rp)
                     counts = app.hub.aggregate_counts(local_res.get("counts") or {})
-                    self._send_json(200, {"ok": True, "panes": panes, "counts": counts})
+                    self._send_json(200, {"ok": True, "panes": panes, "counts": counts}, use_etag=True, cache_control="private, no-cache")
                     return
 
                 if path == "/api/tail":
@@ -579,7 +597,7 @@ class WebConsoleServer:
                         res = app.router.execute(
                             "tail", {"target": target, "lines": lines}, source="web:{}".format(user)
                         )
-                    self._send_json(200 if res.get("ok") else 400, res)
+                    self._send_json(200 if res.get("ok") else 400, res, use_etag=bool(res.get("ok")), cache_control="private, no-cache")
                     return
 
                 if path == "/api/skills":
@@ -678,6 +696,7 @@ class WebConsoleServer:
                     tool = (qs.get("tool", [""])[0] or "").strip()
                     target = (qs.get("target", [""])[0] or "").strip()
                     cwd = (qs.get("cwd", [""])[0] or "").strip()
+                    if_sig = (qs.get("if_sig", [""])[0] or "").strip()
                     try:
                         limit = int(qs.get("limit", ["80"])[0])
                     except ValueError:
@@ -686,15 +705,57 @@ class WebConsoleServer:
                         res = app.hub.call_node(
                             node_id,
                             "transcript",
-                            {"tool": tool, "target": target, "cwd": cwd, "limit": limit},
+                            {"tool": tool, "target": target, "cwd": cwd, "limit": limit, "if_sig": if_sig},
                         )
                     else:
                         res = app.router.execute(
                             "transcript",
-                            {"tool": tool, "target": target, "cwd": cwd, "limit": limit},
+                            {"tool": tool, "target": target, "cwd": cwd, "limit": limit, "if_sig": if_sig},
                             source="web:{}".format(user),
                         )
-                    self._send_json(200 if res.get("ok") else 400, res)
+                    self._send_json(200 if res.get("ok") else 400, res, use_etag=bool(res.get("ok")), cache_control="private, no-cache")
+                    return
+
+                if path == "/api/search":
+                    q = (qs.get("q", [""])[0] or "").strip()
+                    if len(q) < 2:
+                        self._send_json(200, {"ok": True, "query": q, "hits": []})
+                        return
+                    local_panes = (app.router.execute("list", {}, source="web:{}".format(user)).get("panes") or [])
+                    for lp in local_panes:
+                        lp.setdefault("node_id", "local")
+                        lp.setdefault("remote_key", "local::{}".format(lp.get("pane_id", "")))
+                    hits = transcript.search_transcripts(local_panes, q, limit=24)
+                    # Also match remote pane titles/summaries/sessions in memory.
+                    ql = q.lower()
+                    for rp in app.hub.get_remote_panes(include_all=False):
+                        blob = "{} {} {}".format(rp.get("session", ""), rp.get("title", ""), rp.get("last_summary", ""))
+                        pos = blob.lower().find(ql)
+                        if pos >= 0 and len(hits) < 30:
+                            s = blob[max(0, pos - 30):min(len(blob), pos + len(q) + 70)].replace("\n", " ").strip()
+                            hits.append({
+                                "remote_key": rp.get("remote_key", ""),
+                                "node_id": rp.get("node_id", ""),
+                                "pane_id": rp.get("pane_id", ""),
+                                "session": rp.get("session", ""),
+                                "tool": rp.get("tool", ""),
+                                "role": "summary",
+                                "ts": "",
+                                "snippet": s,
+                                "msg_offset": -1,
+                            })
+                    self._send_json(200, {"ok": True, "query": q, "hits": hits})
+                    return
+
+                if path == "/api/stats":
+                    try:
+                        days = int(qs.get("days", ["7"])[0])
+                    except ValueError:
+                        days = 7
+                    st = app.store.get_stats_summary(days=days) if app.store is not None else {"days": days, "daily": [], "by_tool": [], "total_events": 0}
+                    local_res = app.router.execute("list", {}, source="web:{}".format(user))
+                    counts = app.hub.aggregate_counts(local_res.get("counts") or {})
+                    self._send_json(200, {"ok": True, "stats": st, "counts": counts})
                     return
 
                 if path == "/api/events":
@@ -782,6 +843,7 @@ class WebConsoleServer:
                     self.end_headers()
                     last_sig = ""
                     last_ping = time.time()
+                    last_ver = -1
                     deadline = time.time() + 1800.0  # recycle cleanly every 30 min
                     try:
                         while time.time() < deadline and app._server is not None:
@@ -791,7 +853,10 @@ class WebConsoleServer:
                             now = time.time()
                             if sig != last_sig:
                                 last_sig = sig
-                                payload = json.dumps({"sig": sig, "counts": counts, "ts": now}, ensure_ascii=False)
+                                payload = json.dumps(
+                                    {"sig": sig, "counts": counts, "app_etag": snap.get("app_etag", ""), "ts": now},
+                                    ensure_ascii=False,
+                                )
                                 self.wfile.write("event: state\ndata: {}\n\n".format(payload).encode("utf-8"))
                                 self.wfile.flush()
                                 last_ping = now
@@ -799,9 +864,18 @@ class WebConsoleServer:
                                 self.wfile.write(b": ping\n\n")
                                 self.wfile.flush()
                                 last_ping = now
-                            time.sleep(0.85)
+                            with app._sse_cond:
+                                if app._sse_version == last_ver:
+                                    app._sse_cond.wait(timeout=3.0)
+                                last_ver = app._sse_version
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         pass
+                    return
+
+                if path == "/api/update":
+                    force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+                    res = updater.check_update(app.router.cfg, force=force)
+                    self._send_json(200, res)
                     return
 
                 if path == "/api/cli_status":
@@ -950,8 +1024,23 @@ class WebConsoleServer:
                     if not isinstance(data, dict):
                         self._send_json(400, {"ok": False, "error": "invalid json"})
                         return
-                    allowed_keys = ("theme", "font_fam", "font_size", "md_bar", "prompts_open", "pinned_keys", "sort_mode")
+                    allowed_keys = ("theme", "font_fam", "font_size", "md_bar", "prompts_open", "pinned_keys", "sort_mode", "prompt_templates")
                     clean = {k: data[k] for k in allowed_keys if k in data}
+                    if "prompt_templates" in clean:
+                        raw_pt = clean["prompt_templates"]
+                        if isinstance(raw_pt, list):
+                            norm_pt: List[Dict[str, str]] = []
+                            for it in raw_pt[:30]:
+                                if not isinstance(it, dict):
+                                    continue
+                                nm = str(it.get("name") or "").strip()[:40]
+                                tx = str(it.get("text") or "").strip()[:4000]
+                                tid = str(it.get("id") or "").strip()[:40] or "tpl_{}".format(len(norm_pt) + 1)
+                                if nm and tx:
+                                    norm_pt.append({"id": tid, "name": nm, "text": tx})
+                            clean["prompt_templates"] = norm_pt
+                        else:
+                            del clean["prompt_templates"]
                     if "sort_mode" in clean:
                         sm = str(clean["sort_mode"] or "").strip()
                         if sm in ("smart", "name", "recent", "node"):
@@ -975,6 +1064,14 @@ class WebConsoleServer:
                             del clean["pinned_keys"]
                     prefs = app.store.set_user_prefs(user, clean) if app.store is not None else clean
                     self._send_json(200, {"ok": True, "prefs": prefs})
+                    return
+
+                if path == "/api/update":
+                    data = self._read_json() or {}
+                    restart = bool(data.get("restart", True)) if isinstance(data, dict) else True
+                    branch = str(data.get("branch", "") or "").strip() if isinstance(data, dict) else ""
+                    res = updater.apply_update(app.router.cfg, branch=branch, restart=restart)
+                    self._send_json(200 if res.get("ok") else 400, res)
                     return
 
                 if path == "/api/nodes/delete":

@@ -145,6 +145,7 @@ BUILTIN_COMMANDS: Dict[str, List[Dict[str, str]]] = {
         {"cmd": "/model", "desc": "切换模型", "cat": "view", "mode": "web"},
         {"cmd": "/diff", "desc": "查看当前 Git 改动", "cat": "view", "mode": "web"},
         {"cmd": "/export", "desc": "导出交接摘要 Markdown", "cat": "view", "mode": "web"},
+        {"cmd": "/btw", "desc": "补充旁路说明/提问（不打断主任务）", "cat": "workflow", "mode": "send", "usage": "<question>"},
         {"cmd": "/compact", "desc": "压缩上下文", "cat": "session", "mode": "send"},
         {"cmd": "/clear", "desc": "清空对话", "cat": "session", "mode": "send"},
         {"cmd": "/review", "desc": "代码评审", "cat": "workflow", "mode": "send"},

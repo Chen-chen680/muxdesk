@@ -263,9 +263,129 @@ function _syncMultiModeUI() {
 
 function _mlEnsureRuntime(count) {
   while (mlRuntime.length < count) {
-    mlRuntime.push({ reqSeq: 0, busy: false, sig: '', lastDraft: '', paneListSig: '', lastPaneHash: '' });
+    mlRuntime.push({
+      reqSeq: 0, busy: false, sig: '', serverSig: '', lastDraft: '',
+      paneListSig: '', lastPaneHash: '', lastData: null, scrollRaf: 0,
+      renderedKeys: [], lastKey: '', lastTab: '',
+    });
   }
   if (mlRuntime.length > count) mlRuntime.length = count;
+}
+
+const mlOptimisticMap = {}; // remote_key -> [{ id, text, images, ts, state, errMsg, payloadText }]
+const _mlMsgHtmlCache = new Map();
+const _ML_HTML_CACHE_MAX = 320;
+let _mlRefreshTimer = null;
+let _mlLastRefreshAt = 0;
+
+function _mlOptList(key) {
+  if (!key) return [];
+  if (!Array.isArray(mlOptimisticMap[key])) mlOptimisticMap[key] = [];
+  return mlOptimisticMap[key];
+}
+
+function _mlHumanStatusLine(rawLine, pendList) {
+  const s = String(rawLine || '').trim();
+  const isQueuedHint = /press\s+up\s+to\s+edit\s+queued|queued\s+messages?/i.test(s);
+  if (!isQueuedHint) return s;
+  if (pendList && pendList.length) {
+    const latest = String(pendList[pendList.length - 1].text || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+    return `排队中（${pendList.length} 条）· ${latest}`;
+  }
+  return '有排队消息等待处理（终端按 ↑ 可编辑）';
+}
+
+function _mlNormMatchText(s) {
+  return String(s || '').replace(/\s+/g, ' ').trim();
+}
+
+function _mlReconcileOptimistic(p, msgs, rawStatusLine) {
+  if (!p || !p.remote_key) return [];
+  const list = _mlOptList(p.remote_key);
+  if (!list.length) return list;
+  const now = Date.now();
+  const isQueued = p.status === 'running' || /queued/i.test(String(rawStatusLine || ''));
+  const ttl = isQueued ? 180000 : 45000;
+  const recentUsers = (msgs || []).slice(-10).filter(m => m.role === 'user').map(m => _mlNormMatchText(m.text));
+  const kept = list.filter(it => {
+    if (it.state === 'error') return true;
+    const tNorm = _mlNormMatchText(it.text);
+    const pNorm = _mlNormMatchText(it.payloadText || '');
+    const matched = recentUsers.some(u => (tNorm && (u === tNorm || (tNorm.length >= 6 && u.includes(tNorm)))) || (pNorm && u === pNorm));
+    if (matched) return false;
+    return (now - it.ts) <= ttl;
+  });
+  mlOptimisticMap[p.remote_key] = kept;
+  return kept;
+}
+
+function _mlBuildOptHtml(idx, pendList) {
+  if (!pendList || !pendList.length) return '';
+  return pendList.map(it => {
+    const imgs = Array.isArray(it.images) && it.images.length
+      ? `<div class="msg-imgs-row" style="margin-bottom:5px">${it.images.map(im => `<img class="msg-img-thumb" src="${esc(im.url || im.previewUrl || '')}" alt="${esc(im.name || 'image')}">`).join('')}</div>`
+      : '';
+    const isErr = it.state === 'error';
+    if (isErr) {
+      return `<div class="ml-msg user optimistic is-err" data-opt-id="${esc(it.id)}">${imgs}<div class="ml-user-txt">${esc(it.text)}</div><div class="ml-opt-row"><span class="ml-opt-tag">发送失败：${esc(it.errMsg || '请检查会话状态')}</span><button type="button" class="btn btn-sm" onclick="mlRetryOpt(${idx},'${esc(it.id)}')">重试</button><button type="button" class="btn btn-sm btn-ghost" onclick="mlDismissOpt(${idx},'${esc(it.id)}')">忽略</button></div></div>`;
+    }
+    return `<div class="ml-msg user optimistic" data-opt-id="${esc(it.id)}">${imgs}<div class="ml-user-txt">${esc(it.text)}</div><div class="ml-opt-tag">${esc(it.state || '已送达，等待处理…')}</div></div>`;
+  }).join('');
+}
+
+function _mlSyncOptDom(idx, p) {
+  const body = document.getElementById('mlBody_' + idx);
+  if (!body || !p) return;
+  const near = (body.scrollHeight - body.scrollTop - body.clientHeight) < 110;
+  let wrap = body.querySelector('.ml-opt-wrap');
+  const pend = _mlOptList(p.remote_key);
+  if (!pend.length) {
+    if (wrap) wrap.remove();
+    return;
+  }
+  if (!wrap) {
+    // Drop empty placeholder text once user sends an optimistic message.
+    const emptyEl = body.querySelector('.ml-loading');
+    if (emptyEl && /暂无对话记录/.test(emptyEl.textContent || '')) emptyEl.remove();
+    wrap = document.createElement('div');
+    wrap.className = 'ml-opt-wrap';
+    body.appendChild(wrap);
+  }
+  wrap.innerHTML = _mlBuildOptHtml(idx, pend);
+  if (near) body.scrollTop = body.scrollHeight;
+  const rt = mlRuntime[idx];
+  _mlUpdateLiveBars(idx, p, rt ? rt.lastData : null);
+}
+
+async function mlRetryOpt(idx, optId) {
+  const lay = _mlActiveLayout();
+  const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
+  if (!p) return;
+  const list = _mlOptList(p.remote_key);
+  const it = list.find(x => x.id === optId);
+  if (!it) return;
+  it.state = p.status === 'running' ? '重试排队中…' : '重试发送中…';
+  it.errMsg = '';
+  it.ts = Date.now();
+  _mlSyncOptDom(idx, p);
+  const res = await apiCmd('send', { target: p.pane_id, text: it.payloadText || it.text, force: true }, p.node_id, true);
+  if (!res || !res.ok) {
+    it.state = 'error';
+    it.errMsg = (res && res.error) || '发送失败';
+  } else {
+    it.state = p.status === 'running' ? '排队中，等待当前轮完成…' : '已送达，等待响应…';
+    fastPollUntil = Date.now() + 6000;
+    setTimeout(() => { mlRefreshSlot(idx, false); fetchPanes(); }, 450);
+  }
+  _mlSyncOptDom(idx, p);
+}
+
+function mlDismissOpt(idx, optId) {
+  const lay = _mlActiveLayout();
+  const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
+  if (!p) return;
+  mlOptimisticMap[p.remote_key] = _mlOptList(p.remote_key).filter(x => x.id !== optId);
+  _mlSyncOptDom(idx, p);
 }
 
 function _mlEnsureSlots(layout) {
@@ -349,6 +469,16 @@ function _mlBuildTileInner(idx, slot) {
        </div></div>`;
   const compHtml = p
     ? `<div class="ml-status-strip" id="mlAct_${idx}" style="display:none"></div>
+       <div class="ml-btw-bar" id="mlBtw_${idx}" style="display:${mlBtwSlots.has(idx) ? 'flex' : 'none'}">
+         <span>旁路 /btw</span>
+         <span class="row" style="gap:3px">
+           <button type="button" class="kbtn" onclick="mlSendBtwDismiss(${idx},'space',false)">Space</button>
+           <button type="button" class="kbtn" onclick="mlSendBtwDismiss(${idx},'enter',false)">Enter</button>
+           <button type="button" class="kbtn" onclick="mlSendBtwDismiss(${idx},'esc',true)">Esc</button>
+           <button type="button" class="kbtn" onclick="mlSetBtwBar(${idx},false);mlSetSlotTab(${idx},'transcript')">话</button>
+           <button type="button" class="kbtn" onclick="mlSetBtwBar(${idx},false)">×</button>
+         </span>
+       </div>
        <div class="ml-ip-bar" id="mlIp_${idx}" style="display:none"></div>
        <div class="ml-comp" ondragover="mlOnFileDragOver(event,${idx})" ondragleave="mlOnFileDragLeave(event,${idx})" ondrop="mlOnFileDrop(event,${idx})">
          <div class="ml-img-strip" id="mlImgStrip_${idx}"></div>
@@ -653,11 +783,21 @@ function mlRemoveImg(idx, id, ev) {
   }
 }
 function mlOnBodyScroll(idx) {
-  const body = document.getElementById('mlBody_' + idx);
-  const btn = document.getElementById('mlJump_' + idx);
-  if (!body || !btn) return;
-  const near = (body.scrollHeight - body.scrollTop - body.clientHeight) < 90;
-  btn.classList.toggle('show', !near && body.scrollHeight > body.clientHeight + 60);
+  const rt = mlRuntime[idx];
+  if (rt && rt.scrollRaf) return;
+  const run = () => {
+    if (rt) rt.scrollRaf = 0;
+    const body = document.getElementById('mlBody_' + idx);
+    const btn = document.getElementById('mlJump_' + idx);
+    if (!body || !btn) return;
+    const near = (body.scrollHeight - body.scrollTop - body.clientHeight) < 90;
+    btn.classList.toggle('show', !near && body.scrollHeight > body.clientHeight + 60);
+  };
+  if (rt && typeof requestAnimationFrame === 'function') {
+    rt.scrollRaf = requestAnimationFrame(run);
+  } else {
+    run();
+  }
 }
 function mlScrollToBottom(idx) {
   const body = document.getElementById('mlBody_' + idx);
@@ -772,7 +912,7 @@ function mlAssignSlot(idx, key) {
   if (key) ensureWsTab(key);
   mlFocusedSlot = idx;
   const rt = mlRuntime[idx];
-  if (rt) { rt.reqSeq++; rt.busy = false; rt.sig = ''; rt.lastDraft = ''; }
+  if (rt) { rt.reqSeq++; rt.busy = false; rt.sig = ''; rt.serverSig = ''; rt.lastData = null; rt.renderedKeys = []; rt.lastDraft = ''; }
   _mlSaveState();
   const tile = document.getElementById('mlTile_' + idx);
   if (tile) {
@@ -797,12 +937,25 @@ function mlAssignFocusedSlot(key) {
   return true;
 }
 
+const mlBtwSlots = new Set();
+function mlSetBtwBar(idx, on) {
+  if (on) mlBtwSlots.add(idx);
+  else mlBtwSlots.delete(idx);
+  const el = document.getElementById('mlBtw_' + idx);
+  if (el) el.style.display = on ? 'flex' : 'none';
+}
+async function mlSendBtwDismiss(idx, keyName, hide) {
+  await mlSendKey(idx, keyName);
+  if (hide) mlSetBtwBar(idx, false);
+}
+
 function mlSetSlotTab(idx, tab) {
   const lay = _mlActiveLayout();
   if (!lay || !lay.slots[idx]) return;
   lay.slots[idx].tab = tab === 'tail' ? 'tail' : 'transcript';
+  if (lay.slots[idx].tab !== 'tail') mlBtwSlots.delete(idx);
   const rt = mlRuntime[idx];
-  if (rt) { rt.reqSeq++; rt.busy = false; rt.sig = ''; }
+  if (rt) { rt.reqSeq++; rt.busy = false; rt.sig = ''; rt.serverSig = ''; rt.lastData = null; rt.renderedKeys = []; }
   _mlSaveState();
   const tile = document.getElementById('mlTile_' + idx);
   if (tile) {
@@ -883,13 +1036,20 @@ function mlMaximizeSlot(idx) {
 }
 
 function mlOnInputDraft(idx, val, el) {
-  if (mlRuntime[idx]) mlRuntime[idx].lastDraft = val;
+  const rt = mlRuntime[idx];
+  if (rt) rt.lastDraft = val;
   const lay = _mlActiveLayout();
   const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
   if (p && typeof saveComposerDraft === 'function') saveComposerDraft(p.remote_key, val);
   if (el) {
-    el.style.height = 'auto';
-    el.style.height = Math.min(96, Math.max(28, el.scrollHeight)) + 'px';
+    if (rt && rt.resizeRaf) return;
+    const grow = () => {
+      if (rt) rt.resizeRaf = 0;
+      el.style.height = 'auto';
+      el.style.height = Math.min(96, Math.max(28, el.scrollHeight)) + 'px';
+    };
+    if (rt && typeof requestAnimationFrame === 'function') rt.resizeRaf = requestAnimationFrame(grow);
+    else grow();
   }
 }
 
@@ -936,6 +1096,22 @@ async function mlSendFromSlot(idx) {
   if (curImgs.some(im => im.status === 'error')) { toast('存在上传失败的图片，请先移除', true); return; }
   if (!txt.trim() && !curImgs.length) return;
   const trimmed = txt.trim();
+  if (!curImgs.length && trimmed.startsWith('/')) {
+    const sp = trimmed.indexOf(' ');
+    const scmd = (sp === -1 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
+    const sarg = sp === -1 ? '' : trimmed.slice(sp + 1).trim();
+    if (scmd === '/btw' || (scmd === '/side' && p.tool === 'codex')) {
+      if (inp) { inp.value = ''; inp.style.height = '28px'; }
+      if (mlRuntime[idx]) { mlRuntime[idx].lastDraft = ''; mlRuntime[idx].hIdx = -1; }
+      if (typeof clearComposerDraft === 'function') clearComposerDraft(p.remote_key);
+      if (sarg && typeof sendBtwQuestion === 'function') {
+        await sendBtwQuestion(sarg, scmd, p, idx);
+      } else if (typeof openBtwModal === 'function') {
+        openBtwModal(p, scmd, idx);
+      }
+      return;
+    }
+  }
   if (!curImgs.length && (trimmed === '/model' || trimmed === '/status' || trimmed === '/artifact')) {
     if (inp) { inp.value = ''; inp.style.height = '28px'; }
     mlMaximizeSlot(idx);
@@ -950,17 +1126,41 @@ async function mlSendFromSlot(idx) {
       ? `请查看以下图片：\n${imgLines}\n\n${txt}`
       : `请查看以下图片并回复：\n${imgLines}`;
   }
-  const res = await apiCmd('send', { target: p.pane_id, text: payloadText, force: true }, p.node_id, true);
-  if (!res || !res.ok) { toast((res && res.error) || '发送失败', true); return; }
-  if (typeof pushPromptHistory === 'function') pushPromptHistory(p.remote_key, txt || payloadText);
+  const snapImgs = readyImgs.map(im => ({ url: im.url || im.previewUrl || '', name: im.name || 'image', path: im.path || '', mime: im.mime || 'image/png' }));
+  const optId = 'mopt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+  const optItem = {
+    id: optId,
+    text: txt.trim() || `（已发送 ${readyImgs.length} 张图片）`,
+    payloadText,
+    images: snapImgs,
+    ts: Date.now(),
+    state: p.status === 'running' ? '发送中（排队）…' : '发送中…',
+    errMsg: '',
+  };
+  const optList = _mlOptList(p.remote_key);
+  optList.push(optItem);
+  if (optList.length > 8) optList.splice(0, optList.length - 8);
   if (inp) { inp.value = ''; inp.style.height = '28px'; }
   if (mlRuntime[idx]) { mlRuntime[idx].lastDraft = ''; mlRuntime[idx].hIdx = -1; }
   if (typeof clearComposerDraft === 'function') clearComposerDraft(p.remote_key);
   clearPendingImgs(p.remote_key);
   mlRenderAllImgStripsForKey(p.remote_key);
-  toast(`已发送到 ${p.session}`);
+  _mlSyncOptDom(idx, p);
+  const res = await apiCmd('send', { target: p.pane_id, text: payloadText, force: true }, p.node_id, true);
+  if (!res || !res.ok) {
+    optItem.state = 'error';
+    optItem.errMsg = (res && res.error) || '发送失败';
+    toast(optItem.errMsg, true);
+    _mlSyncOptDom(idx, p);
+    return;
+  }
+  if (typeof pushPromptHistory === 'function') pushPromptHistory(p.remote_key, txt || payloadText);
+  optItem.state = res.queued
+    ? '已加入服务端队列'
+    : (p.status === 'running' ? '已送达 · 排队等待当前轮完成…' : '已送达，等待响应…');
+  _mlSyncOptDom(idx, p);
   fastPollUntil = Date.now() + 6000;
-  setTimeout(() => { mlRefreshSlot(idx, true); fetchPanes(); }, 420);
+  setTimeout(() => { mlRefreshSlot(idx, false); fetchPanes(); }, 420);
 }
 
 async function mlQuickKey(idx, keyName) {
@@ -974,19 +1174,19 @@ async function mlQuickKey(idx, keyName) {
 
 const mlMsgStore = {}; // slotIdx -> [{ text, role, ts }]
 
-function _mlRenderTranscriptHtml(msgs, idx, paneObj) {
-  const slice = (msgs || []).slice(-32);
-  mlMsgStore[idx] = [];
-  if (!slice.length) return '<div class="ml-loading">暂无对话记录，可切到「终」查看实时终端</div>';
-  return slice.map((m, mi) => {
-    const role = m.role === 'user' ? 'user' : 'assistant';
-    const raw = String(m.text || '').trim();
-    if (!raw) return '';
-    const mid = mlMsgStore[idx].length;
-    mlMsgStore[idx].push({ text: raw, role, ts: m.ts || '' });
+function _mlRenderOneMsg(m, mi, idx, paneObj, storeArr) {
+  const role = m.role === 'user' ? 'user' : 'assistant';
+  const raw = String(m.text || '').trim();
+  if (!raw) return null;
+  const mid = storeArr.length;
+  storeArr.push({ text: raw, role, ts: m.ts || '' });
+  const tcnt = (m.tools && m.tools.length) ? (m.tool_count || m.tools.length) : 0;
+  const favOn = !!(paneObj && typeof isBookmarked === 'function' && isBookmarked(paneObj.remote_key, raw));
+  const cKey = `${role}|${raw.length}|${raw.slice(0, 32)}|${raw.slice(-32)}|${tcnt}|${favOn ? 1 : 0}|${idx}`;
+  let inner = _mlMsgHtmlCache.get(cKey);
+  if (!inner) {
     let toolHtml = '';
     if (m.tools && m.tools.length) {
-      const tcnt = m.tool_count || m.tools.length;
       const tfKey = `${m.ts || mi}|${tcnt}|${String(m.tools[0] || '').slice(0, 40)}`;
       const tfOpen = (typeof expandedToolFolds !== 'undefined' && expandedToolFolds.has(tfKey)) ? ' open' : '';
       toolHtml = `<details class="tool-fold" data-tf-key="${esc(tfKey)}" ontoggle="onToolFoldToggle(this)"${tfOpen}><summary>已调用 ${tcnt} 个工具</summary><div class="tool-list">${m.tools.map(t => `<div title="${esc(t)}">${esc(t)}</div>`).join('')}</div></details>`;
@@ -1007,14 +1207,36 @@ function _mlRenderTranscriptHtml(msgs, idx, paneObj) {
       if (ths.length) thumbsHtml = `<div class="msg-imgs-row" style="margin-bottom:5px">${ths.join('')}</div>`;
     }
     const body = role === 'assistant' ? `<div class="md-view">${renderMarkdownRich(raw, false)}</div>` : `<div class="ml-user-txt">${esc(raw)}</div>`;
-    const favOn = paneObj && typeof isBookmarked === 'function' && isBookmarked(paneObj.remote_key, raw);
-    const acts = `<div class="ml-msg-acts">
-      <button type="button" class="ml-msg-act" onclick="mlCopyMsg(${idx},${mid})">复制</button>
-      <button type="button" class="ml-msg-act${favOn ? ' active' : ''}" onclick="mlFavMsg(${idx},${mid},this)">${favOn ? '★' : '☆'}</button>
-      <button type="button" class="ml-msg-act" onclick="mlOpenHandoffMenu(${idx},${mid},event)">转交</button>
-    </div>`;
-    return `<div class="ml-msg ${role}">${toolHtml}${thumbsHtml}${body}${acts}</div>`;
-  }).join('');
+    inner = `${toolHtml}${thumbsHtml}${body}`;
+    if (_mlMsgHtmlCache.size >= _ML_HTML_CACHE_MAX) {
+      const oldest = _mlMsgHtmlCache.keys().next().value;
+      _mlMsgHtmlCache.delete(oldest);
+    }
+    _mlMsgHtmlCache.set(cKey, inner);
+  }
+  const acts = `<div class="ml-msg-acts">
+    <button type="button" class="ml-msg-act" onclick="mlCopyMsg(${idx},${mid})">复制</button>
+    <button type="button" class="ml-msg-act${favOn ? ' active' : ''}" onclick="mlFavMsg(${idx},${mid},this)">${favOn ? '★' : '☆'}</button>
+    <button type="button" class="ml-msg-act" onclick="mlOpenHandoffMenu(${idx},${mid},event)">转交</button>
+  </div>`;
+  const sig = `${role}|${raw.length}|${raw.slice(-48)}|${tcnt}`;
+  return { sig, html: `<div class="ml-msg ${role}" data-msig="${esc(sig)}">${inner}${acts}</div>` };
+}
+
+function _mlRenderTranscriptHtml(msgs, idx, paneObj, pendList) {
+  const slice = (msgs || []).slice(-32);
+  mlMsgStore[idx] = [];
+  const parts = [];
+  const sigs = [];
+  slice.forEach((m, mi) => {
+    const out = _mlRenderOneMsg(m, mi, idx, paneObj, mlMsgStore[idx]);
+    if (out) { parts.push(out.html); sigs.push(out.sig); }
+  });
+  const optHtml = _mlBuildOptHtml(idx, pendList);
+  const rt = mlRuntime[idx];
+  if (rt) rt.renderedKeys = sigs;
+  if (!parts.length && !optHtml) return '<div class="ml-loading">暂无对话记录，可切到「终」查看实时终端</div>';
+  return parts.join('') + (optHtml ? `<div class="ml-opt-wrap">${optHtml}</div>` : '');
 }
 
 function _mlUpdateLiveBars(idx, p, data) {
@@ -1023,14 +1245,22 @@ function _mlUpdateLiveBars(idx, p, data) {
   if (actEl) {
     const act = data && data.live_activity;
     const ls = data && data.live_status;
-    const isRun = p.status === 'running' || p.status === 'waiting_input';
-    const txt = (ls && ls.status_line) || (act && act.current_tool) || '';
-    if (isRun || (act && act.active)) {
+    const pend = _mlOptList(p.remote_key);
+    const isRun = p.status === 'running' || p.status === 'waiting_input' || pend.some(x => x.state !== 'error');
+    const rawLine = (ls && ls.status_line) || (act && act.current_tool) || '';
+    const txt = _mlHumanStatusLine(rawLine, pend);
+    if (isRun || (act && act.active) || txt) {
       const steps = (act && act.tool_count) ? ` · ${act.tool_count} 步` : '';
+      const lbl = p.status === 'waiting_input' ? '等待确认' : (pend.length && p.status === 'running' ? '排队执行中' : '执行中');
       actEl.style.display = 'flex';
-      actEl.innerHTML = `<span class="dot ${esc(p.status === 'waiting_input' ? 'waiting_input' : 'running')}"></span><span class="ml-act-txt">${esc((p.status === 'waiting_input' ? '等待确认' : '执行中') + steps + (txt ? ' — ' + txt : ''))}</span>${p.status === 'running' ? `<button type="button" class="ml-act-stop" onclick="mlSendKey(${idx},'c-c')">中断</button>` : ''}`;
+      const nextActHtml = `<span class="dot ${esc(p.status === 'waiting_input' ? 'waiting_input' : 'running')}"></span><span class="ml-act-txt" title="${esc(rawLine || txt)}">${esc(lbl + steps + (txt ? ' — ' + txt : ''))}</span>${p.status === 'running' ? `<button type="button" class="ml-act-stop" onclick="mlSendKey(${idx},'c-c')">中断</button>` : ''}`;
+      if (actEl.getAttribute('data-sig') !== nextActHtml) {
+        actEl.setAttribute('data-sig', nextActHtml);
+        actEl.innerHTML = nextActHtml;
+      }
     } else {
       actEl.style.display = 'none';
+      actEl.removeAttribute('data-sig');
     }
   }
   if (ipEl) {
@@ -1042,18 +1272,21 @@ function _mlUpdateLiveBars(idx, p, data) {
           ? `<button type="button" class="btn btn-sm${o.key === 'enter' ? ' btn-ok' : ''}" onclick="mlSendKey(${idx},'${esc(o.key)}')">${esc(o.label)}</button>`
           : `<button type="button" class="btn btn-sm" onclick="mlSendKey(${idx},'${esc(String(o.num || (oi + 1)))}')">${esc(String(o.num || (oi + 1)) + '. ' + String(o.label || '').slice(0, 18))}</button>`
       ).join('');
-      ipEl.innerHTML = `<span class="ml-ip-lbl">${esc(ip.title || '待选择')}</span><div class="ml-ip-opts">${opts}<button type="button" class="btn btn-sm btn-ghost" onclick="mlSendKey(${idx},'esc')">Esc</button></div>`;
+      const nextIp = `<span class="ml-ip-lbl">${esc(ip.title || '待选择')}</span><div class="ml-ip-opts">${opts}<button type="button" class="btn btn-sm btn-ghost" onclick="mlSendKey(${idx},'esc')">Esc</button></div>`;
+      if (ipEl.getAttribute('data-sig') !== nextIp) { ipEl.setAttribute('data-sig', nextIp); ipEl.innerHTML = nextIp; }
     } else if (p.status === 'waiting_input') {
       ipEl.style.display = 'flex';
-      ipEl.innerHTML = `<span class="ml-ip-lbl">等待审批</span><div class="ml-ip-opts"><button type="button" class="btn btn-sm btn-ok" onclick="mlQuickKey(${idx},'y')">批准 y</button><button type="button" class="btn btn-sm btn-warn" onclick="mlQuickKey(${idx},'n')">拒绝 n</button><button type="button" class="btn btn-sm" onclick="mlSendKey(${idx},'enter')">Enter</button><button type="button" class="btn btn-sm btn-ghost" onclick="mlSendKey(${idx},'esc')">Esc</button></div>`;
+      const nextIp = `<span class="ml-ip-lbl">等待审批</span><div class="ml-ip-opts"><button type="button" class="btn btn-sm btn-ok" onclick="mlQuickKey(${idx},'y')">批准 y</button><button type="button" class="btn btn-sm btn-warn" onclick="mlQuickKey(${idx},'n')">拒绝 n</button><button type="button" class="btn btn-sm" onclick="mlSendKey(${idx},'enter')">Enter</button><button type="button" class="btn btn-sm btn-ghost" onclick="mlSendKey(${idx},'esc')">Esc</button></div>`;
+      if (ipEl.getAttribute('data-sig') !== nextIp) { ipEl.setAttribute('data-sig', nextIp); ipEl.innerHTML = nextIp; }
     } else {
       ipEl.style.display = 'none';
+      ipEl.removeAttribute('data-sig');
     }
   }
 }
 
 async function mlRefreshSlot(idx, forceScroll) {
-  if (!multiLayoutActive) return;
+  if (!multiLayoutActive || document.hidden) return;
   const lay = _mlActiveLayout();
   if (!lay || !lay.slots[idx]) return;
   const slot = lay.slots[idx];
@@ -1063,6 +1296,14 @@ async function mlRefreshSlot(idx, forceScroll) {
   if (!p) return;
   _mlEnsureRuntime(lay.slots.length);
   const rt = mlRuntime[idx];
+  if (rt.lastKey !== p.remote_key || rt.lastTab !== slot.tab) {
+    rt.lastKey = p.remote_key;
+    rt.lastTab = slot.tab;
+    rt.serverSig = '';
+    rt.sig = '';
+    rt.renderedKeys = [];
+    rt.lastData = null;
+  }
   if (rt.busy && !forceScroll) return;
   const seq = ++rt.reqSeq;
   rt.busy = true;
@@ -1072,27 +1313,81 @@ async function mlRefreshSlot(idx, forceScroll) {
       const data = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=120`);
       if (!data || seq !== rt.reqSeq || !multiLayoutActive) return;
       if (!data.ok) { body.innerHTML = `<div class="ml-loading">${esc(data.error || '读取失败')}</div>`; return; }
-      const html = `<pre class="term wrap ml-term">${data.html || esc(data.text || '')}</pre>`;
       const sig = 'tail|' + (data.text || '').slice(-400) + '|' + (data.text || '').length;
       if (forceScroll || sig !== rt.sig) {
         rt.sig = sig;
-        body.innerHTML = html;
+        body.innerHTML = `<pre class="term wrap ml-term">${data.html || esc(data.text || '')}</pre>`;
         if (nearBottom) body.scrollTop = body.scrollHeight;
       }
       _mlUpdateLiveBars(idx, p, null);
       mlOnBodyScroll(idx);
     } else {
-      const data = await apiGet(`/api/transcript?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd || '')}&limit=32`);
+      const useIfSig = !forceScroll && rt.serverSig && p.status !== 'running';
+      const sigParam = useIfSig ? `&if_sig=${encodeURIComponent(rt.serverSig)}` : '';
+      const data = await apiGet(`/api/transcript?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd || '')}&limit=32${sigParam}`);
       if (!data || seq !== rt.reqSeq || !multiLayoutActive) return;
+      if (data.ok && data.unchanged) {
+        _mlUpdateLiveBars(idx, p, rt.lastData);
+        return;
+      }
       if (!data.ok) { body.innerHTML = `<div class="ml-loading">${esc(data.error || '读取对话失败')}</div>`; return; }
-      if (data.available === false) {
+      if (data.sig) rt.serverSig = data.sig;
+      rt.lastData = data;
+      const rawStatusLine = (data.live_status && data.live_status.status_line) || '';
+      const pendList = _mlReconcileOptimistic(p, data.messages || [], rawStatusLine);
+      if (data.available === false && !pendList.length) {
         body.innerHTML = `<div class="ml-loading">${esc(data.message || '暂无对话文件')}<br><button type="button" class="btn btn-sm" style="margin-top:8px" onclick="mlSetSlotTab(${idx},'tail')">切换到终端</button></div>`;
         return;
       }
       const msgs = data.messages || [];
       const tailMsg = msgs.length ? String(msgs[msgs.length - 1].text || '') : '';
-      const sig = `tr|${msgs.length}|${tailMsg.length}|${tailMsg.slice(-120)}`;
+      const optSig = pendList.map(x => `${x.id}:${x.state}`).join(',');
+      const sig = `tr|${msgs.length}|${tailMsg.length}|${tailMsg.slice(-120)}|${optSig}`;
       if (forceScroll || sig !== rt.sig) {
+        // Fast incremental patch when only the trailing message(s) or optimistic bubble changed.
+        const slice = msgs.slice(-32).filter(m => String(m.text || '').trim());
+        const prevKeys = rt.renderedKeys || [];
+        const domNodes = body.querySelectorAll(':scope > .ml-msg:not(.optimistic)');
+        const canPatch = !forceScroll && prevKeys.length > 0 && domNodes.length === prevKeys.length && slice.length >= prevKeys.length && slice.length <= prevKeys.length + 2;
+        if (canPatch) {
+          let matchPrefix = 0;
+          for (let k = 0; k < prevKeys.length - 1; k++) {
+            const m = slice[k];
+            const tcnt = (m.tools && m.tools.length) ? (m.tool_count || m.tools.length) : 0;
+            const ms = `${m.role === 'user' ? 'user' : 'assistant'}|${String(m.text || '').trim().length}|${String(m.text || '').trim().slice(-48)}|${tcnt}`;
+            if (ms === prevKeys[k]) matchPrefix++;
+            else break;
+          }
+          if (matchPrefix >= prevKeys.length - 1) {
+            const oldOptWrap = body.querySelector(':scope > .ml-opt-wrap');
+            if (oldOptWrap) oldOptWrap.remove();
+            for (let k = prevKeys.length - 1; k < slice.length; k++) {
+              const store = mlMsgStore[idx] || (mlMsgStore[idx] = []);
+              if (k < domNodes.length) {
+                const out = _mlRenderOneMsg(slice[k], k, idx, p, store);
+                if (out) {
+                  const tmp = document.createElement('div');
+                  tmp.innerHTML = out.html;
+                  if (tmp.firstElementChild) domNodes[k].replaceWith(tmp.firstElementChild);
+                  rt.renderedKeys[k] = out.sig;
+                }
+              } else {
+                const out = _mlRenderOneMsg(slice[k], k, idx, p, store);
+                if (out) {
+                  body.insertAdjacentHTML('beforeend', out.html);
+                  rt.renderedKeys.push(out.sig);
+                }
+              }
+            }
+            const optHtml = _mlBuildOptHtml(idx, pendList);
+            if (optHtml) body.insertAdjacentHTML('beforeend', `<div class="ml-opt-wrap">${optHtml}</div>`);
+            rt.sig = sig;
+            if (nearBottom) body.scrollTop = body.scrollHeight;
+            _mlUpdateLiveBars(idx, p, data);
+            mlOnBodyScroll(idx);
+            return;
+          }
+        }
         body.querySelectorAll('details.tool-fold[data-tf-key]').forEach(el => {
           const tk = el.getAttribute('data-tf-key') || '';
           if (!tk || typeof expandedToolFolds === 'undefined') return;
@@ -1100,7 +1395,7 @@ async function mlRefreshSlot(idx, forceScroll) {
           else expandedToolFolds.delete(tk);
         });
         rt.sig = sig;
-        body.innerHTML = _mlRenderTranscriptHtml(msgs, idx, p);
+        body.innerHTML = _mlRenderTranscriptHtml(msgs, idx, p, pendList);
         if (nearBottom) body.scrollTop = body.scrollHeight;
       }
       _mlUpdateLiveBars(idx, p, data);
@@ -1112,8 +1407,8 @@ async function mlRefreshSlot(idx, forceScroll) {
 }
 
 let _mlPollTick = 0;
-function refreshMultiLayoutSlots(forceScroll) {
-  if (!multiLayoutActive) return;
+function _mlDoRefreshSlots(forceScroll) {
+  if (!multiLayoutActive || document.hidden) return;
   const lay = _mlActiveLayout();
   if (!lay) return;
   _mlEnsureSlots(lay);
@@ -1124,10 +1419,32 @@ function refreshMultiLayoutSlots(forceScroll) {
     if (!forceScroll) {
       const sp = _mlFindPane(sk);
       const isHot = sp && (sp.status === 'running' || sp.status === 'waiting_input');
-      // Adaptive polling: idle/done tiles poll every 3rd tick to save bandwidth & jitter.
-      if (!isHot && (_mlPollTick % 3 !== 0)) continue;
+      // Adaptive polling: idle/done tiles poll every 4th tick to save bandwidth & jitter.
+      if (!isHot && (_mlPollTick % 4 !== 0)) continue;
     }
     mlRefreshSlot(i, !!forceScroll);
+  }
+}
+
+function refreshMultiLayoutSlots(forceScroll) {
+  if (!multiLayoutActive || document.hidden) return;
+  if (forceScroll) {
+    _mlLastRefreshAt = Date.now();
+    clearTimeout(_mlRefreshTimer); _mlRefreshTimer = null;
+    _mlDoRefreshSlots(true);
+    return;
+  }
+  const now = Date.now();
+  const wait = 320 - (now - _mlLastRefreshAt);
+  if (wait <= 0) {
+    _mlLastRefreshAt = now;
+    _mlDoRefreshSlots(false);
+  } else if (!_mlRefreshTimer) {
+    _mlRefreshTimer = setTimeout(() => {
+      _mlRefreshTimer = null;
+      _mlLastRefreshAt = Date.now();
+      _mlDoRefreshSlots(false);
+    }, wait);
   }
 }
 
@@ -1383,17 +1700,28 @@ function mlStartSplitDrag(ev, axis) {
   if (!lay || !host) return;
   if (!lay.ratios || typeof lay.ratios !== 'object') lay.ratios = { col: 50, row: 50 };
   if (handle) handle.classList.add('active');
-  const onMove = (me) => {
+  document.body.classList.add('ml-resizing');
+  let dragRaf = 0;
+  let lastEv = null;
+  const apply = () => {
+    dragRaf = 0;
+    if (!lastEv) return;
     const r = host.getBoundingClientRect();
     if (axis === 'col' && r.width > 0) {
-      lay.ratios.col = Math.round(Math.max(22, Math.min(78, ((me.clientX - r.left) / r.width) * 100)) * 10) / 10;
+      lay.ratios.col = Math.round(Math.max(22, Math.min(78, ((lastEv.clientX - r.left) / r.width) * 100)) * 10) / 10;
     } else if (axis === 'row' && r.height > 0) {
-      lay.ratios.row = Math.round(Math.max(22, Math.min(78, ((me.clientY - r.top) / r.height) * 100)) * 10) / 10;
+      lay.ratios.row = Math.round(Math.max(22, Math.min(78, ((lastEv.clientY - r.top) / r.height) * 100)) * 10) / 10;
     }
     _mlApplyRatiosAndSplitters(lay);
   };
+  const onMove = (me) => {
+    lastEv = me;
+    if (!dragRaf) dragRaf = requestAnimationFrame(apply);
+  };
   const onUp = () => {
+    if (dragRaf) cancelAnimationFrame(dragRaf);
     if (handle) handle.classList.remove('active');
+    document.body.classList.remove('ml-resizing');
     document.removeEventListener('mousemove', onMove);
     document.removeEventListener('mouseup', onUp);
     _mlSaveState();
@@ -1533,6 +1861,18 @@ async function mlSendBroadcast() {
     const res = await apiCmd('send', { target: t.p.pane_id, text: payloadText, force: true }, t.p.node_id, true);
     if (res && res.ok) {
       okCnt++;
+      const optL = _mlOptList(t.p.remote_key);
+      optL.push({
+        id: 'mbc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+        text: txt.trim() || `（群发 ${imgSnap.length} 张图片）`,
+        payloadText,
+        images: [],
+        ts: Date.now(),
+        state: res.queued ? '已加入服务端队列' : (t.p.status === 'running' ? '已送达 · 排队等待当前轮完成…' : '已送达，等待响应…'),
+        errMsg: '',
+      });
+      if (optL.length > 8) optL.splice(0, optL.length - 8);
+      _mlSyncOptDom(t.idx, t.p);
       if (typeof pushPromptHistory === 'function') pushPromptHistory(t.p.remote_key, txt || payloadText);
     } else {
       failed.push(t.p.session);

@@ -66,12 +66,168 @@ async function openStatusModal() {
     <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px">终端快捷命令</div>
     <div class="row" style="flex-wrap:wrap;gap:6px">${qBtns}</div>`;
 }
+let btwBannerKey = '', btwBannerTool = '', btwBannerCmd = '/btw';
+let btwTargetPane = null, btwTargetSlotIdx = -1, btwModalCmd = '/btw';
+
+function isBtwCmd(cmd) {
+  const c = String(cmd || '').toLowerCase();
+  return c === '/btw' || c === '/side';
+}
+function syncBtwBanner() {
+  const bar = document.getElementById('btwBanner');
+  if (!bar) return;
+  const p = currentPane();
+  const show = !!(p && activeTab === 'tail' && btwBannerKey && btwBannerKey === p.remote_key);
+  bar.style.display = show ? 'flex' : 'none';
+  if (!show) return;
+  const tag = document.getElementById('btwBannerTag');
+  if (tag) tag.textContent = btwBannerCmd || '/btw';
+  const reopen = document.getElementById('btwBannerReopen');
+  if (reopen) reopen.style.display = (p.tool === 'claude') ? 'inline-flex' : 'none';
+  const txt = document.getElementById('btwBannerTxt');
+  if (txt) {
+    txt.textContent = p.tool === 'claude'
+      ? '旁路覆盖层运行中（不写入主对话；Space / Enter / Esc 关闭）'
+      : (p.tool === 'codex' ? '旁路会话已发往终端（不打断主线；Esc 返回）' : '旁路提问已发往终端（不污染主会话；Esc 关闭）');
+  }
+}
+function dismissBtwBanner() {
+  btwBannerKey = '';
+  syncBtwBanner();
+}
+function returnFromBtwToChat() {
+  btwBannerKey = '';
+  syncBtwBanner();
+  switchTab('transcript');
+}
+async function sendBtwKey(key, hideAfter) {
+  const targetKey = btwBannerKey || selectedKey;
+  const p = (allSessionPanes || []).find(x => x.remote_key === targetKey) || currentPane();
+  if (!p) return;
+  await apiCmd('send_key', { target: p.pane_id, key: key }, p.node_id, true);
+  if (hideAfter) { btwBannerKey = ''; syncBtwBanner(); }
+  setTimeout(() => { if (selectedKey === p.remote_key && activeTab === 'tail') fetchTail(false); }, 200);
+}
+function setBtwModalCmd(cmd) {
+  btwModalCmd = (cmd === '/side' && btwTargetPane && btwTargetPane.tool === 'codex') ? '/side' : '/btw';
+  const b1 = document.getElementById('btwCmdBtnBtw');
+  const b2 = document.getElementById('btwCmdBtnSide');
+  if (b1) b1.classList.toggle('btn-active', btwModalCmd === '/btw');
+  if (b2) b2.classList.toggle('btn-active', btwModalCmd === '/side');
+}
+function openBtwModal(targetPane, cmdOverride, slotIdx, prefill) {
+  const p = targetPane || currentPane();
+  if (!p) { toast('请先选择一个会话', true); return; }
+  btwTargetPane = p;
+  btwTargetSlotIdx = (typeof slotIdx === 'number') ? slotIdx : -1;
+  btwModalCmd = (cmdOverride === '/side' && p.tool === 'codex') ? '/side' : '/btw';
+  const titleEl = document.getElementById('btwTitle');
+  if (titleEl) titleEl.textContent = p.tool === 'codex' ? '旁路提问 /btw · /side' : '旁路提问 /btw';
+  const tagEl = document.getElementById('btwMetaTag');
+  if (tagEl) tagEl.textContent = `${p.session} · ${p.tool} · ${p.node_id}`;
+  const hintEl = document.getElementById('btwHint');
+  if (hintEl) {
+    if (p.tool === 'claude') hintEl.textContent = 'Claude Code 临时旁路覆盖层，不污染主上下文；提问后切到终端查看，可用 Space / Enter / Esc 关闭。';
+    else if (p.tool === 'codex') hintEl.textContent = 'Codex 旁路追问（/btw 为 /side 别名），不打断主线任务；发送后在终端查看结果。';
+    else if (p.tool === 'agy') hintEl.textContent = 'agy 旁路提问，不写入主对话记录；发送后在终端查看结果。';
+    else hintEl.textContent = '发送 /btw 旁路说明或追问（不打断主任务），在终端视图实时查看。';
+  }
+  const sw = document.getElementById('btwCmdSwitch');
+  if (sw) sw.style.display = (p.tool === 'codex') ? 'flex' : 'none';
+  setBtwModalCmd(btwModalCmd);
+  const rb = document.getElementById('btwReopenBtn');
+  if (rb) rb.style.display = (p.tool === 'claude') ? 'inline-flex' : 'none';
+  const inp = document.getElementById('btwInput');
+  if (inp) inp.value = prefill ? String(prefill) : '';
+  document.getElementById('btwModal').classList.add('open');
+  setTimeout(() => {
+    if (inp) {
+      inp.focus();
+      try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch (_) {}
+    }
+  }, 25);
+}
+function onBtwInputKeydown(ev) {
+  if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) {
+    ev.preventDefault();
+    submitBtwModal();
+  }
+}
+async function sendBtwQuestion(question, cmdOverride, targetPane, slotIdx) {
+  const p = targetPane || currentPane();
+  if (!p) return false;
+  const q = String(question || '').trim();
+  const cmd = (cmdOverride === '/side' && p.tool === 'codex') ? '/side' : '/btw';
+  const fullTxt = q ? `${cmd} ${q}` : cmd;
+  const inTile = (typeof slotIdx === 'number' && slotIdx >= 0 && typeof mlSetSlotTab === 'function');
+  const d = await apiCmd('send', { target: p.pane_id, text: fullTxt, queue: false, force: true }, p.node_id);
+  if (!d || !d.ok) return false;
+  if (typeof pushPromptHistory === 'function') pushPromptHistory(p.remote_key, fullTxt);
+  fastPollUntil = Date.now() + 12000;
+  if (inTile) {
+    mlSetSlotTab(slotIdx, 'tail');
+    if (typeof mlSetBtwBar === 'function') mlSetBtwBar(slotIdx, true);
+    toast(q ? `已发起旁路提问 ${cmd}（终端视图，Esc 关闭）` : `已发送 ${cmd}`);
+    [220, 600, 1200, 2200].forEach(ms => setTimeout(() => {
+      if (typeof mlRefreshSlot === 'function') mlRefreshSlot(slotIdx, true);
+    }, ms));
+    return true;
+  }
+  closeModals(); closeModelPop(); closeAc();
+  btwBannerKey = p.remote_key;
+  btwBannerTool = p.tool;
+  btwBannerCmd = cmd;
+  if (selectedKey !== p.remote_key && typeof selectPane === 'function') selectPane(p.remote_key);
+  switchTab('tail', true);
+  toggleKeypad(true);
+  syncBtwBanner();
+  ipProbeTs = 0;
+  toast(q ? `已发起旁路提问 ${cmd}（终端实时显示，Esc 关闭）` : `已发送 ${cmd}`);
+  [200, 550, 1000, 1600, 2600].forEach(ms => setTimeout(() => {
+    if (selectedKey === p.remote_key && activeTab === 'tail') fetchTail(false);
+  }, ms));
+  return true;
+}
+async function submitBtwModal() {
+  const inp = document.getElementById('btwInput');
+  const q = (inp ? inp.value : '').trim();
+  const p = btwTargetPane || currentPane();
+  if (!p) return;
+  if (!q) {
+    if (p.tool === 'claude') { await reopenLastBtw(); return; }
+    toast('请输入旁路问题内容', true);
+    if (inp) inp.focus();
+    return;
+  }
+  const slotIdx = btwTargetSlotIdx;
+  const cmd = btwModalCmd;
+  closeModals();
+  await sendBtwQuestion(q, cmd, p, slotIdx);
+}
+async function reopenLastBtw() {
+  const p = btwTargetPane || currentPane();
+  if (!p) return;
+  const slotIdx = btwTargetSlotIdx;
+  closeModals();
+  await sendBtwQuestion('', '/btw', p, slotIdx);
+}
+
 function handleSmartSlash(rawTxt) {
   const t = (rawTxt || '').trim();
   if (!t.startsWith('/')) return false;
   const sp = t.indexOf(' ');
   const cmd = (sp === -1 ? t : t.slice(0, sp)).toLowerCase();
-  const hasArgs = sp !== -1 && t.slice(sp + 1).trim().length > 0;
+  const args = sp === -1 ? '' : t.slice(sp + 1).trim();
+  const hasArgs = args.length > 0;
+  // /btw and Codex /side must never create a hanging transcript bubble; route to terminal side-question flow.
+  if (isBtwCmd(cmd)) {
+    const p = currentPane();
+    if (cmd === '/side' && p && p.tool !== 'codex') return false;
+    closeModals();
+    if (hasArgs) { sendBtwQuestion(args, cmd); return true; }
+    openBtwModal(null, cmd);
+    return true;
+  }
   // Bare commands mapped to rich native Web UI panels
   if (!hasArgs) {
     if (cmd === '/model' || cmd === '/effort') { closeModals(); openModelModal(); return true; }
@@ -91,6 +247,73 @@ function handleSmartSlash(rawTxt) {
     if (TERM_OVERLAY_CMDS.has(cmd)) { openNativeSlashInTerm(cmd); return true; }
   }
   return false;
+}
+
+const DEFAULT_PROMPT_TEMPLATES = [
+  { id: 'def_5why', name: '5WHY 排查报错', text: '请用 5WHY 方法排查当前报错的根因，并给出最小修复方案与验证步骤。' },
+  { id: 'def_diff', name: '检查改动并跑单测', text: '请检查当前 git diff 的逻辑与边界情况，运行相关测试并汇报结果。' },
+  { id: 'def_prog', name: '汇报阶段性进度', text: '请简要汇报当前已完成事项、阻塞点以及下一步计划。' },
+  { id: 'def_handoff', name: '生成交接摘要', text: '请整理当前任务上下文、关键改动文件与待办事项，输出简洁的 Markdown 交接摘要。' },
+];
+let promptTemplates = DEFAULT_PROMPT_TEMPLATES.slice();
+function setPromptTemplatesFromPrefs(list) {
+  if (Array.isArray(list) && list.length) promptTemplates = list;
+}
+function openTemplatesModal() {
+  renderTemplatesModal();
+  document.getElementById('tplModal').classList.add('open');
+}
+function toggleAddTemplateForm(force) {
+  const f = document.getElementById('tplAddForm');
+  if (!f) return;
+  const show = typeof force === 'boolean' ? force : (f.style.display === 'none');
+  f.style.display = show ? 'block' : 'none';
+  if (show) {
+    const nm = document.getElementById('tplNewName');
+    if (nm) nm.focus();
+  }
+}
+function saveNewTemplate() {
+  const nm = (document.getElementById('tplNewName') || {}).value || '';
+  const tx = (document.getElementById('tplNewText') || {}).value || '';
+  if (!nm.trim() || !tx.trim()) { toast('请输入模板名称和正文', true); return; }
+  promptTemplates.unshift({ id: 'tpl_' + Date.now(), name: nm.trim().slice(0, 40), text: tx.trim().slice(0, 4000) });
+  promptTemplates = promptTemplates.slice(0, 30);
+  if (typeof syncPrefsPatch === 'function') syncPrefsPatch({ prompt_templates: promptTemplates });
+  document.getElementById('tplNewName').value = '';
+  document.getElementById('tplNewText').value = '';
+  toggleAddTemplateForm(false);
+  renderTemplatesModal();
+  toast('已保存模板');
+}
+function deletePromptTemplate(id) {
+  promptTemplates = promptTemplates.filter(t => t.id !== id);
+  if (typeof syncPrefsPatch === 'function') syncPrefsPatch({ prompt_templates: promptTemplates });
+  renderTemplatesModal();
+}
+function usePromptTemplate(id, sendNow) {
+  const tpl = promptTemplates.find(t => t.id === id);
+  if (!tpl) return;
+  closeModals();
+  if (sendNow) { sendDirectCommand(tpl.text); return; }
+  const ta = document.getElementById('sendText');
+  if (!ta) return;
+  ta.value = ta.value.trim() ? (ta.value.replace(/\s+$/, '') + '\n\n' + tpl.text) : tpl.text;
+  autoSizeComposer();
+  ta.focus();
+}
+function renderTemplatesModal() {
+  const body = document.getElementById('tplListBody');
+  if (!body) return;
+  if (!promptTemplates.length) { body.innerHTML = '<div class="empty" style="padding:28px">暂无模板，点击右上角新建</div>'; return; }
+  body.innerHTML = promptTemplates.map(t => `<div class="tpl-card">
+    <div class="tpl-card-head"><b>${esc(t.name)}</b><div class="row" style="gap:5px">
+      <button type="button" class="btn btn-sm" onclick="usePromptTemplate('${esc(t.id)}',false)">填入</button>
+      <button type="button" class="btn btn-sm btn-primary" onclick="usePromptTemplate('${esc(t.id)}',true)">发送</button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick="deletePromptTemplate('${esc(t.id)}')" title="删除">✕</button>
+    </div></div>
+    <div class="tpl-card-txt">${esc(t.text)}</div>
+  </div>`).join('');
 }
 
 function insertCommand(txt){ const ta=document.getElementById('sendText'); ta.value=txt; autoSizeComposer(); ta.focus(); closeAc(); }
@@ -131,7 +354,9 @@ function openNativeSkillsOrHelp() {
   closeModals();
   openNativeSlashInTerm(cmd);
 }
-function _skModeBadge(mode) {
+function _skModeBadge(mode, cmd) {
+  const c = String(cmd || '').toLowerCase();
+  if (c === '/btw' || c === '/side') return '<span class="sk-mode-tag btw">旁路</span>';
   if (mode === 'web') return '<span class="sk-mode-tag web">面板</span>';
   if (mode === 'term') return '<span class="sk-mode-tag term">终端</span>';
   if (mode === 'send') return '<span class="sk-mode-tag send">指令</span>';
@@ -146,9 +371,10 @@ function renderSkillsModal(){
   const f=q?list.filter(it=>((it.cmd||it.invoke||'')+' '+(it.usage||'')+' '+(it.desc||'')).toLowerCase().includes(q)):list;
   box.innerHTML=f.length?f.map(it=>{
     const inv=it.cmd||it.invoke;
-    const badge = activeSkillTab === 'commands' ? _skModeBadge(it.mode) : '';
+    const isBtw = activeSkillTab === 'commands' && isBtwCmd(inv);
+    const badge = activeSkillTab === 'commands' ? _skModeBadge(it.mode, inv) : '';
     const usage = (activeSkillTab === 'commands' && it.usage) ? `<span class="sk-usage">${esc(it.usage)}</span>` : '';
-    const actLbl = it.mode === 'web' ? '打开' : (it.mode === 'term' ? '终端打开' : '发送');
+    const actLbl = isBtw ? '提问' : (it.mode === 'web' ? '打开' : (it.mode === 'term' ? '终端打开' : '发送'));
     return `<div class="skill-row"><div class="skill-main"><div><span class="skill-name">${esc(inv)}</span>${usage}${badge}${it.source?`<span class="tool-tag" style="margin-left:5px">${esc(it.source)}</span>`:''}</div><div class="skill-desc" title="${esc(it.desc)}">${esc(it.desc)}</div></div><div class="row"><button class="btn btn-sm" onclick="closeModals();insertCommand('${esc(inv)} ')">填入</button><button class="btn btn-sm btn-primary" onclick="sendDirectCommand('${esc(inv)}')">${actLbl}</button></div></div>`;
   }).join(''):'<div class="empty" style="padding:24px">无匹配结果</div>';
 }
@@ -161,7 +387,7 @@ function updateAutocomplete(){
     ...skillCache.skills.map(s=>({inv:s.invoke,desc:s.desc,usage:'',mode:''}))
   ].filter(it=>!q||it.inv.toLowerCase().includes(q)||it.usage.toLowerCase().includes(q)||it.desc.toLowerCase().includes(q)).slice(0,18);
   if(!all.length){pop.classList.remove('open');return;}
-  pop.innerHTML=all.map(it=>`<div class="ac-item" onclick="insertCommand('${esc(it.inv)} ')"><span class="ac-cmd">${esc(it.inv)}${it.mode?_skModeBadge(it.mode):''}</span><span class="ac-desc">${esc(it.desc)}</span></div>`).join('');
+  pop.innerHTML=all.map(it=>`<div class="ac-item" onclick="insertCommand('${esc(it.inv)} ')"><span class="ac-cmd">${esc(it.inv)}${it.mode?_skModeBadge(it.mode,it.inv):''}</span><span class="ac-desc">${esc(it.desc)}</span></div>`).join('');
   pop.classList.add('open');
 }
 function closeAc(){ document.getElementById('acPop').classList.remove('open'); }
@@ -180,6 +406,9 @@ async function sendPrompt(){
   if (curImgs.some(im => im.status === 'uploading')) { toast('图片上传中，请稍候…', true); return; }
   if (curImgs.some(im => im.status === 'error')) { toast('存在上传失败的图片，请先移除或重试', true); return; }
   if(!txt.trim() && !curImgs.length){toast('请输入指令或粘贴图片',true);return;}
+  if (!wantQueue && !curImgs.length && txt.trim().toLowerCase() === '/clear') {
+    if (!confirm('确认向当前会话发送 /clear 清空对话上下文？')) return;
+  }
   closeAc();
   const wantQueue = document.getElementById('queueSend').checked;
   if (!wantQueue && !curImgs.length && handleSmartSlash(txt)) { pushPromptHistory(p.remote_key, txt); clearComposerDraft(p.remote_key); ta.value=''; setMdPreview(false); autoSizeComposer(); histIdx=-1; return; }
@@ -434,7 +663,7 @@ function parseInteractivePromptClient(rawText) {
   const nonEmpty = lines.map(l => l.replace(/\s+$/,'')).filter(l => l.trim());
   if (!nonEmpty.length) return null;
   const tailStr = nonEmpty.slice(-36).join('\n');
-  if (/>\s*_?\s*Session status\b|←\/→\s*tabs\b.*esc\s+close|Context window:\s*\[|Weekly limit:\s*\[/i.test(tailStr)) return null;
+  if (/>\s*_?\s*Session status\b|←\/→\s*tabs\b.*esc\s+close|Context window:\s*\[|Weekly limit:\s*\[|\bspace\s*,?\s*enter\s*,?\s*(?:or\s+)?esc\s+to\s+dismiss\b|\bpress\s+(?:space|enter|esc)\b.{0,24}\bto\s+dismiss\b|\bUsage:\s*\/(?:btw|side)\b/i.test(tailStr)) return null;
   const win = lines.slice(-75);
   const divIdxs = [];
   for (let i = 0; i < win.length; i++) {
@@ -1275,7 +1504,7 @@ document.addEventListener('keydown', (e) => {
     const k = String(e.key || '').toLowerCase();
     if (k === 'k') { e.preventDefault(); openCmdPalette(); return; }
     if (e.key === '\\' && typeof toggleLeftSidebar === 'function') { e.preventDefault(); toggleLeftSidebar(); return; }
-    if (k === 'f' && activeTab === 'tail' && selectedKey) { e.preventDefault(); openTermSearch(); return; }
+    if (k === 'f' && (activeTab === 'tail' || activeTab === 'transcript') && selectedKey) { e.preventDefault(); openTermSearch(); return; }
   }
   if (mod && e.shiftKey && !e.altKey && !e.isComposing && String(e.key || '').toLowerCase() === 'z') {
     if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof mlToggleZoom === 'function') {

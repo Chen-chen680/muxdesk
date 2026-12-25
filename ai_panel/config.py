@@ -1,11 +1,60 @@
 """Configuration and runtime path management for ai-panel."""
 
 import copy
+import glob
 import json
 import os
-from typing import Any, Dict
+import shutil
+from typing import Any, Dict, List, Optional
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def common_bin_dirs() -> List[str]:
+    """Return common user/system bin dirs omitted by cron/systemd/non-login shells."""
+    home = os.path.expanduser("~")
+    dirs = [
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".npm-global", "bin"),
+        os.path.join(home, ".cargo", "bin"),
+        os.path.join(home, ".bun", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    nvm_bins = sorted(glob.glob(os.path.join(home, ".nvm", "versions", "node", "*", "bin")), reverse=True)
+    dirs.extend(nvm_bins[:2])
+    return dirs
+
+
+def ensure_common_paths() -> None:
+    """Append common tool bin dirs to PATH if they exist and are missing."""
+    cur = os.environ.get("PATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    seen = set(parts)
+    changed = False
+    for d in common_bin_dirs():
+        if d not in seen and os.path.isdir(d):
+            parts.append(d)
+            seen.add(d)
+            changed = True
+    if changed:
+        os.environ["PATH"] = os.pathsep.join(parts)
+
+
+def which_tool(name: str) -> Optional[str]:
+    """Resolve an executable across current PATH and common user/system bin dirs."""
+    raw = os.path.expanduser((name or "").strip())
+    if not raw:
+        return None
+    found = shutil.which(raw)
+    if found:
+        return found
+    extra = os.pathsep.join([d for d in common_bin_dirs() if os.path.isdir(d)])
+    if extra:
+        cur = os.environ.get("PATH", "")
+        search_path = (cur + os.pathsep + extra) if cur else extra
+        return shutil.which(raw, path=search_path)
+    return None
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "poll_interval_sec": 2.0,
@@ -65,6 +114,22 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "allow_free_text_send": True,
         "require_idle_or_waiting_for_send": False,
         "blocked_sessions": [],
+    },
+    "tool_launch_commands": {},
+    "retention": {
+        "max_events": 5000,
+        "events_retention_days": 30,
+        "uploads_retention_days": 14,
+    },
+    "quiet_hours": {
+        "enabled": False,
+        "start": "23:00",
+        "end": "08:00",
+        "allow_errors": True,
+    },
+    "update": {
+        "repo": "Chen-chen680/muxdesk",
+        "branch": "main",
     },
     "session_aliases": {},
 }

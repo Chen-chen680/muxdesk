@@ -81,8 +81,18 @@ git clone https://github.com/Chen-chen680/muxdesk.git
 cd muxdesk
 chmod +x bin/ai-panel scripts/install_hooks.py
 
-# 可选：从模板生成 runtime/config.json
+# 交互式首次初始化向导（账号、端口、环境体检、可选启动）
+./bin/muxdesk init
+
+# 或手动从模板生成 runtime/config.json
 ./bin/ai-panel init-config
+
+# 环境体检（Python、tmux、SQLite、CLI 工具与磁盘空间）
+./bin/muxdesk doctor
+
+# 检查并从 GitHub 拉取更新
+./bin/muxdesk update --check
+./bin/muxdesk update
 
 # 启动后台监控 daemon
 ./bin/ai-panel start
@@ -268,10 +278,11 @@ python3 -m unittest discover -s tests -q
 
 - [ ] 基于 A2A 的多 Agent 可视化工作流编排（DAG / 并行协作）
 - [x] 提供 `bin/muxdesk` CLI 命令别名（与 `bin/ai-panel` 并存）
-- [ ] 通用 Slack / Discord / Telegram / 自定义 Webhook 通知适配器
+- [x] 通用 Slack / Discord / Telegram / 自定义 Webhook 通知适配器与免打扰时段
 - [x] SSE 实时推送（`/api/events_stream`）与轮询兜底
-- [x] `systemd` / `launchd` 部署模板（`deploy/`）
-- [ ] Docker 部署模板
+- [x] `systemd` / `launchd` / Caddy / Nginx 部署模板（`deploy/`）
+- [x] Docker 镜像与 Compose 部署模板（`Dockerfile`、`docker-compose.yml`）
+- [x] 跨机交互向导（`muxdesk init`）、环境体检（`muxdesk doctor`）与 GitHub 更新（`muxdesk update`）
 
 ---
 

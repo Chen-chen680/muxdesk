@@ -23,11 +23,13 @@ class _PendingRPC:
 class NodeHub:
     """In-memory coordinator for remote ai_panel_agent.py instances using outbound long-poll."""
 
-    def __init__(self, offline_after_sec: float = 20.0, store: Any = None):
+    def __init__(self, offline_after_sec: float = 20.0, store: Any = None, on_change: Any = None):
         self.offline_after_sec = offline_after_sec
         self.store = store
+        self._on_change = on_change
         self._lock = threading.RLock()
         self._nodes: Dict[str, Dict[str, Any]] = {}
+        self._node_persist_meta: Dict[str, Any] = {}
         self._queues: Dict[str, Deque[_PendingRPC]] = {}
         self._conds: Dict[str, threading.Condition] = {}
         self._inflight: Dict[str, _PendingRPC] = {}
@@ -74,7 +76,11 @@ class NodeHub:
                 counts[st] = counts.get(st, 0) + 1
             norm_panes.append(item)
 
+        changed_for_sse = False
+        should_persist = False
         with self._lock:
+            prev_node = self._nodes.get(node_id)
+            prev_sig = self._node_persist_meta.get(node_id)
             node_rec = {
                 "node_id": node_id,
                 "hostname": str(payload.get("hostname", "")),
@@ -89,8 +95,24 @@ class NodeHub:
             self._nodes[node_id] = node_rec
             self._queues.setdefault(node_id, collections.deque())
             self._get_cond(node_id)
-        if self.store is not None:
+            meta_key = (node_rec["hostname"], node_rec["ip"], node_rec["remote_ip"], node_rec["version"], tuple(sorted(counts.items())))
+            if prev_sig is None or prev_sig[0] != meta_key or (now - prev_sig[1]) >= 30.0:
+                self._node_persist_meta[node_id] = (meta_key, now)
+                should_persist = True
+            if prev_node is None:
+                changed_for_sse = True
+            else:
+                old_ps = tuple((x.get("remote_key", ""), x.get("status", ""), str(x.get("last_summary", ""))[-24:]) for x in (prev_node.get("panes") or []))
+                new_ps = tuple((x.get("remote_key", ""), x.get("status", ""), str(x.get("last_summary", ""))[-24:]) for x in norm_panes)
+                if old_ps != new_ps or prev_node.get("counts") != counts:
+                    changed_for_sse = True
+        if self.store is not None and should_persist:
             self.store.upsert_node(node_rec)
+        if changed_for_sse and self._on_change is not None:
+            try:
+                self._on_change()
+            except Exception:
+                pass
         return {"ok": True, "node_id": node_id, "server_ts": now}
 
     def poll_command(self, node_id: str, timeout_sec: float = 20.0) -> Optional[Dict[str, Any]]:
@@ -165,6 +187,7 @@ class NodeHub:
             if nid in self._nodes:
                 self._nodes.pop(nid, None)
                 existed = True
+            self._node_persist_meta.pop(nid, None)
             q = self._queues.pop(nid, None)
             if q:
                 while q:

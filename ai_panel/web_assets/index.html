@@ -119,19 +119,6 @@
     </div>
     <div class="ptr-banner" id="ptrBanner" aria-hidden="true">下拉刷新</div>
     <div class="list" id="sessionList"></div>
-    <div class="aside-prompts" id="asidePrompts" style="display:none">
-      <div class="aside-prompts-hdr" onclick="togglePromptsPanel()" title="展开/收起当前会话提问记录">
-        <span class="p-title"><span>提问记录</span><span class="aside-prompts-cnt" id="promptCount">0</span></span>
-        <span class="row" style="gap:6px">
-          <button type="button" class="aside-new-conv-btn" onclick="startNewConvCurrent(event)" title="在当前工作目录开启新对话">+ 对话</button>
-          <span class="aside-prompts-chev" id="promptChev">▾</span>
-        </span>
-      </div>
-      <div class="aside-prompts-search" id="promptSearchWrap">
-        <input class="input" id="promptSearchInput" placeholder="筛选历史输入..." oninput="renderPromptOutline(true)">
-      </div>
-      <div class="aside-prompts-list" id="promptList"></div>
-    </div>
   </aside>
 
   <section class="detail">
@@ -210,6 +197,9 @@
               <button onclick="closeMoreMenu();zoomCurrentPane()">放大/还原</button>
               <button id="muteBtn" onclick="closeMoreMenu();toggleMute()">静音</button>
               <button onclick="closeMoreMenu();openHandoffModal()">交接摘要</button>
+              <button onclick="closeMoreMenu();openTemplatesModal()">Prompt 模板</button>
+              <button onclick="closeMoreMenu();openStatsModal()">效率统计</button>
+              <button onclick="closeMoreMenu();openBtwModal()">旁路提问 /btw</button>
               <button onclick="closeMoreMenu();openArtifactBrowser()">产物 /artifact</button>
               <button onclick="closeMoreMenu();openShortcutsModal()">快捷键 (?)</button>
               <button onclick="closeMoreMenu();openRenameModal()">重命名</button>
@@ -243,6 +233,25 @@
             <button class="btn" style="padding:2px 7px;font-size:11px" onclick="copyPlainTail()">复制</button>
           </div>
           <button class="btn" style="padding:2px 7px;font-size:11px" onclick="refreshActiveTab()">刷新</button>
+        </div>
+      </div>
+
+      <!-- Active /btw side-question control strip (shown in Terminal view only for matching pane) -->
+      <div class="btw-banner" id="btwBanner" style="display:none">
+        <div class="btw-banner-l">
+          <span class="sk-mode-tag btw" id="btwBannerTag">/btw</span>
+          <span class="btw-banner-txt" id="btwBannerTxt">旁路提问已发往终端（不写入主对话记录）</span>
+        </div>
+        <div class="row" style="gap:4px;flex-wrap:wrap">
+          <button type="button" class="kbtn" onclick="openBtwModal()" title="再次发起旁路提问">再问</button>
+          <button type="button" class="kbtn" id="btwBannerReopen" style="display:none" onclick="reopenLastBtw()" title="回看上次 /btw 回复（Claude Code）">回看</button>
+          <button type="button" class="kbtn" onclick="sendBtwKey('up')" title="向上滚动覆盖层">↑</button>
+          <button type="button" class="kbtn" onclick="sendBtwKey('down')" title="向下滚动覆盖层">↓</button>
+          <button type="button" class="kbtn" onclick="sendBtwKey('space')" title="发送 Space（关闭 Claude 覆盖层）">Space</button>
+          <button type="button" class="kbtn" onclick="sendBtwKey('enter')" title="发送 Enter">Enter</button>
+          <button type="button" class="kbtn" onclick="sendBtwKey('esc', true)" title="发送 Esc 关闭旁路覆盖层">Esc 关闭</button>
+          <button type="button" class="kbtn" onclick="returnFromBtwToChat()" title="切回对话视图">返回对话</button>
+          <button type="button" class="kbtn" onclick="dismissBtwBanner()" title="仅隐藏提示条">×</button>
         </div>
       </div>
 
@@ -367,6 +376,7 @@
     <div class="rp-hdr">
       <div class="rp-tabs">
         <button type="button" class="rp-tab active" id="rpTabOverview" onclick="switchRightTab('overview')">概览</button>
+        <button type="button" class="rp-tab" id="rpTabPrompts" onclick="switchRightTab('prompts')">提问 <span class="rp-tab-cnt" id="promptCount">0</span></button>
         <button type="button" class="rp-tab" id="rpTabReader" onclick="switchRightTab('reader')">阅读</button>
       </div>
       <div class="row" style="gap:4px">
@@ -376,6 +386,13 @@
     </div>
     <div class="rp-file-tabs" id="rpFileTabs" style="display:none" role="tablist" aria-label="已打开文件标签"></div>
     <div class="rp-body" id="rpOverviewBody"></div>
+    <div class="rp-prompts" id="rpPromptsBody" style="display:none">
+      <div class="rp-prompts-bar">
+        <input class="input" id="promptSearchInput" placeholder="筛选当前会话历史提问..." oninput="renderPromptOutline(true)">
+        <button type="button" class="btn btn-sm" onclick="startNewConvCurrent(event)" title="在当前工作目录开启新对话">+ 对话</button>
+      </div>
+      <div class="rp-prompts-list" id="promptList"></div>
+    </div>
     <div class="rp-reader" id="rpReaderBody" style="display:none">
       <div class="rp-reader-hdr">
         <div class="rp-reader-title" id="rpReaderTitle">未选择文件</div>
@@ -397,8 +414,12 @@
 
 <!-- Modals -->
 <div class="modal-bg" id="inboxModal"><div class="modal wide" style="max-width:780px">
-  <h3><span>待审批与异常</span><div class="row"><button class="btn" onclick="openInboxModal()">刷新</button><button class="btn" onclick="closeModals()">关闭</button></div></h3>
-  <div id="inboxBody" style="max-height:66vh;overflow-y:auto"></div>
+  <h3><span>收件箱 · 待处理与已完工</span><div class="row"><button class="btn btn-sm" onclick="markAllDoneRead()" id="inboxMarkAllBtn" style="display:none">全部已读</button><button class="btn" onclick="openInboxModal()">刷新</button><button class="btn" onclick="closeModals()">关闭</button></div></h3>
+  <div class="row" style="gap:6px;margin-bottom:10px">
+    <button type="button" class="btn btn-sm btn-active" id="inboxTabUrgent" onclick="switchInboxTab('urgent')">待审批/异常 <span id="inboxUrgentCnt">0</span></button>
+    <button type="button" class="btn btn-sm" id="inboxTabDone" onclick="switchInboxTab('done')">已完工未读 <span id="inboxDoneCnt">0</span></button>
+  </div>
+  <div id="inboxBody" style="max-height:62vh;overflow-y:auto"></div>
 </div></div>
 
 <div class="modal-bg" id="mdModal"><div class="modal wide" style="max-width:840px">
@@ -457,6 +478,14 @@
   <label style="margin-top:14px">A2A 调用示例</label>
   <div class="code-box" id="a2aCmdBox">加载中...</div>
   <div class="row" style="justify-content:flex-end"><button class="btn" onclick="copyA2aCmd()">复制</button></div>
+  <label style="margin-top:14px">系统更新（GitHub）</label>
+  <div class="node-row" style="flex-wrap:wrap;gap:8px">
+    <div id="sysUpdateInfo" style="font-size:12px;color:var(--muted)">点击检查最新版本...</div>
+    <div class="row" style="gap:6px">
+      <button type="button" class="btn btn-sm" id="sysCheckUpdBtn" onclick="checkSystemUpdate(true)">检查更新</button>
+      <button type="button" class="btn btn-sm btn-primary" id="sysApplyUpdBtn" onclick="applySystemUpdate()">拉取更新</button>
+    </div>
+  </div>
 </div></div>
 
 <div class="model-backdrop" id="modelBackdrop" onclick="closeModelPop()"></div>
@@ -496,10 +525,9 @@
   <div id="favBody" style="max-height:60vh;overflow-y:auto"></div>
 </div></div>
 
-<button type="button" class="sel-fav-pill" id="selFavPill" onmousedown="event.preventDefault();saveSelectionBookmark()">☆ 收藏选中</button>
 
 <div class="modal-bg" id="statusModal"><div class="modal wide" style="max-width:640px">
-  <h3><span id="statusModalTitle">用量</span><div class="row"><button class="btn btn-sm" onclick="openStatusModal()">刷新</button><button class="btn btn-sm" onclick="closeModals()">关闭</button></div></h3>
+  <h3><span id="statusModalTitle">用量</span><div class="row"><button class="btn btn-sm" onclick="closeModals();openStatsModal()">趋势统计</button><button class="btn btn-sm" onclick="openStatusModal()">刷新</button><button class="btn btn-sm" onclick="closeModals()">关闭</button></div></h3>
   <div id="statusModalBody"></div>
 </div></div>
 
@@ -634,6 +662,7 @@
   <textarea class="input handoff-ta" id="handoffText" spellcheck="false"></textarea>
   <div class="handoff-send-row">
     <select class="input" id="handoffTarget" style="flex:1;min-width:0"></select>
+    <button type="button" class="btn" onclick="attachHandoffDiff()" title="拉取当前 Git diff 附入交接/审查内容">附带 diff</button>
     <button class="btn" onclick="copyHandoffMd()">复制 Markdown</button>
     <button class="btn btn-primary" onclick="sendHandoffToPane()">发送到会话</button>
   </div>
@@ -712,6 +741,52 @@
   <span>检测到新版本已部署</span>
   <button type="button" class="btn btn-sm btn-primary" onclick="reloadForNewVersion()">点击刷新</button>
   <button type="button" class="btn btn-sm btn-ghost" onclick="dismissReloadBanner()" title="稍后">✕</button>
+</div>
+
+<div class="modal-bg" id="btwModal"><div class="modal" style="max-width:540px">
+  <h3>
+    <span class="row" style="gap:8px"><span id="btwTitle">旁路提问</span><span class="node-tag" id="btwMetaTag">-</span></span>
+    <button type="button" class="btn btn-sm btn-ghost" onclick="closeModals()">关闭</button>
+  </h3>
+  <div id="btwHint" style="font-size:12px;color:var(--muted);margin-bottom:8px;line-height:1.5">不污染主上下文；发送后切到终端实时查看，可用 Enter / Space / Esc 关闭覆盖层。</div>
+  <div class="btw-cmd-switch" id="btwCmdSwitch" style="display:none">
+    <button type="button" class="btn btn-sm btn-active" id="btwCmdBtnBtw" onclick="setBtwModalCmd('/btw')">/btw</button>
+    <button type="button" class="btn btn-sm" id="btwCmdBtnSide" onclick="setBtwModalCmd('/side')">/side</button>
+    <span style="font-size:11px;color:var(--muted)">Codex 中 /btw 为 /side 别名</span>
+  </div>
+  <textarea class="input" id="btwInput" rows="3" placeholder="输入旁路问题（Enter 发送，Shift+Enter 换行）..." onkeydown="onBtwInputKeydown(event)" style="width:100%;resize:vertical;min-height:78px;line-height:1.5"></textarea>
+  <div class="row" style="justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap">
+    <button type="button" class="btn btn-sm" id="btwReopenBtn" style="display:none" onclick="reopenLastBtw()" title="在终端重开上一次 /btw 覆盖层">查看上次 /btw</button>
+    <div class="row" style="gap:8px;margin-left:auto">
+      <button type="button" class="btn" onclick="closeModals()">取消</button>
+      <button type="button" class="btn btn-primary" onclick="submitBtwModal()">发送旁路提问</button>
+    </div>
+  </div>
+</div></div>
+
+<div class="modal-bg" id="tplModal"><div class="modal wide" style="max-width:680px">
+  <h3><span>Prompt 模板库</span><div class="row"><button type="button" class="btn btn-sm" onclick="toggleAddTemplateForm()">+ 新建模板</button><button type="button" class="btn btn-sm" onclick="closeModals()">关闭</button></div></h3>
+  <div id="tplAddForm" style="display:none;margin-bottom:12px;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--panel2)">
+    <input class="input" id="tplNewName" placeholder="模板名称（如：检查 diff 并跑单测）" style="margin-bottom:6px">
+    <textarea class="input" id="tplNewText" rows="3" placeholder="模板正文..." style="width:100%;resize:vertical;margin-bottom:6px"></textarea>
+    <div class="row" style="justify-content:flex-end;gap:6px">
+      <button type="button" class="btn btn-sm" onclick="toggleAddTemplateForm(false)">取消</button>
+      <button type="button" class="btn btn-sm btn-primary" onclick="saveNewTemplate()">保存模板</button>
+    </div>
+  </div>
+  <div id="tplListBody" style="max-height:56vh;overflow-y:auto"></div>
+</div></div>
+
+<div class="modal-bg" id="statsModal"><div class="modal wide" style="max-width:680px">
+  <h3><span>效率与活动统计</span><div class="row"><button type="button" class="btn btn-sm" onclick="openStatsModal(7)">7 天</button><button type="button" class="btn btn-sm" onclick="openStatsModal(14)">14 天</button><button type="button" class="btn btn-sm" onclick="openStatsModal(30)">30 天</button><button type="button" class="btn btn-sm" onclick="closeModals()">关闭</button></div></h3>
+  <div id="statsModalBody" style="max-height:64vh;overflow-y:auto"></div>
+</div></div>
+
+<div class="sel-ask-pop" id="selAskPop" role="toolbar" aria-label="选中文字操作" onmousedown="event.preventDefault()">
+  <button type="button" class="sel-ask-btn primary" onclick="askFromSelection('chat')" title="引用选中文字到输入框追问">追问</button>
+  <button type="button" class="sel-ask-btn btw" onclick="askFromSelection('btw')" title="针对选中文字发起 /btw 旁路追问">旁路 /btw</button>
+  <button type="button" class="sel-ask-btn fav" onclick="askFromSelection('fav')" title="收藏选中文字">☆ 收藏</button>
+  <button type="button" class="sel-ask-btn" onclick="askFromSelection('copy')" title="复制选中文字">复制</button>
 </div>
 
 <div class="toast" id="toast"></div>

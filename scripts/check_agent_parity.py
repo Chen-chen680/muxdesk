@@ -13,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from ai_panel import detector, fs_browser, skills  # noqa: E402
+from ai_panel import detector, fs_browser, skills, transcript  # noqa: E402
 from scripts import ai_panel_agent as agent  # noqa: E402
 
 
@@ -76,6 +76,11 @@ def main() -> int:
             "    Chat about this",
             "  ↑/↓ to navigate · enter to select · esc to cancel",
         ]),
+        "\n".join([
+            "btw · What file handles routing?",
+            "ai_panel/router.py handles all command routing.",
+            "Press Space, Enter, or Esc to dismiss",
+        ]),
     ]
     for idx, sample in enumerate(samples):
         h = detector.parse_interactive_prompt(sample)
@@ -103,6 +108,11 @@ def main() -> int:
             ar = ag.exec_command("read_file", {"path": "./" + fname, "cwd": td})
             if hr.get("file_type") != ar.get("file_type") or hr.get("lang") != ar.get("lang") or hr.get("table") != ar.get("table") or hr.get("json_meta") != ar.get("json_meta"):
                 errors.append("read_file parity mismatch for {}: hub_type={}/{} agent_type={}/{}".format(fname, hr.get("file_type"), hr.get("lang"), ar.get("file_type"), ar.get("lang")))
+
+    hub_inj = set(transcript._INJECTED_USER_PREFIXES)
+    ag_inj = set(agent._INJECTED_PREFIXES)
+    if hub_inj != ag_inj:
+        errors.append("Injected user prefix mismatch: hub_only={} agent_only={}".format(sorted(hub_inj - ag_inj), sorted(ag_inj - hub_inj)))
 
     if errors:
         for e in errors:

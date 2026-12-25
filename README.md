@@ -81,8 +81,18 @@ git clone https://github.com/Chen-chen680/muxdesk.git
 cd muxdesk
 chmod +x bin/ai-panel scripts/install_hooks.py
 
-# Optional: initialize runtime/config.json from config.example.json
+# Interactive first-time setup wizard (auth, port, doctor check, optional start)
+./bin/muxdesk init
+
+# Or initialize runtime/config.json manually
 ./bin/ai-panel init-config
+
+# Diagnose environment (Python, tmux, SQLite, tools, disk)
+./bin/muxdesk doctor
+
+# Check or apply updates from GitHub Releases/tags
+./bin/muxdesk update --check
+./bin/muxdesk update
 
 # Start background monitoring daemon
 ./bin/ai-panel start
@@ -268,10 +278,11 @@ python3 -m unittest discover -s tests -q
 
 - [ ] Multi-agent visual workflow orchestration (DAG / parallel hand-offs built on A2A)
 - [x] Optional CLI binary alias (`bin/muxdesk`) alongside `bin/ai-panel`
-- [ ] Generic Slack / Discord / Telegram / Webhook notification adapters
+- [x] Generic Slack / Discord / Telegram / Webhook notification adapters + quiet hours
 - [x] SSE real-time push (`/api/events_stream`) with graceful polling fallback
-- [x] `systemd` / `launchd` deployment templates (`deploy/`)
-- [ ] Docker image template
+- [x] `systemd` / `launchd` / Caddy / Nginx deployment templates (`deploy/`)
+- [x] Docker image & Compose template (`Dockerfile`, `docker-compose.yml`)
+- [x] Cross-machine setup wizard (`muxdesk init`), diagnostics (`muxdesk doctor`), & GitHub updater (`muxdesk update`)
 
 ---
 

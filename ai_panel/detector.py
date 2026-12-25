@@ -35,6 +35,9 @@ INFO_OVERLAY_PATTERNS = [
     re.compile(r"←/→\s*tabs\b.*esc\s+close", re.IGNORECASE),
     re.compile(r"\bContext window:\s*\[", re.IGNORECASE),
     re.compile(r"\bWeekly limit:\s*\[", re.IGNORECASE),
+    re.compile(r"\bspace\s*,?\s*enter\s*,?\s*(?:or\s+)?esc\s+to\s+dismiss\b", re.IGNORECASE),
+    re.compile(r"\bpress\s+(?:space|enter|esc)\b.{0,24}\bto\s+dismiss\b", re.IGNORECASE),
+    re.compile(r"\bUsage:\s*/(?:btw|side)\b", re.IGNORECASE),
 ]
 
 ERROR_PATTERNS = [

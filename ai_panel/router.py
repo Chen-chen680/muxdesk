@@ -2,12 +2,14 @@
 
 import os
 import re
+import shlex
 import shutil
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import cli_control, detector, fs_browser, git_view, skills, tmux_ctl, tool_inspector, transcript
 from .ansi_html import ansi_to_html
+from .config import which_tool
 from .notifier import Notifier, should_notify_transition
 from .sanitizer import clean_lines, extract_summary, redact_secrets
 from .store import StateStore
@@ -655,16 +657,9 @@ class CommandRouter:
         if not os.path.isdir(cwd):
             return {"ok": False, "error": "working directory does not exist: {}".format(cwd)}
         tool = str(args.get("tool", "bash")).strip().lower()
-        if tool not in _ALLOWED_TOOLS:
-            return {"ok": False, "error": "unsupported tool '{}' (use bash/claude/codex/agy/agent)".format(tool)}
-
-        cmd_argv = None
-        binary_name = _ALLOWED_TOOLS[tool]
-        if binary_name:
-            resolved = shutil.which(binary_name)
-            if not resolved:
-                return {"ok": False, "error": "command not found in PATH: {}".format(binary_name)}
-            cmd_argv = [resolved]
+        ok_t, cmd_argv, err_t = self._resolve_tool_argv(tool)
+        if not ok_t:
+            return {"ok": False, "error": err_t}
 
         ok, msg = tmux_ctl.create_session(name, cwd=cwd, command_argv=cmd_argv)
         if not ok:
@@ -747,7 +742,24 @@ class CommandRouter:
         binary_name = _ALLOWED_TOOLS[t]
         if not binary_name:
             return True, None, ""
-        resolved = shutil.which(binary_name)
+        overrides = self.cfg.get("tool_launch_commands") if isinstance(self.cfg.get("tool_launch_commands"), dict) else {}
+        raw_ov = overrides.get(t)
+        if raw_ov:
+            if isinstance(raw_ov, list):
+                parts = [str(x).strip() for x in raw_ov if str(x).strip()]
+            elif isinstance(raw_ov, str):
+                try:
+                    parts = shlex.split(raw_ov.strip())
+                except ValueError as exc:
+                    return False, None, "invalid tool_launch_commands for '{}': {}".format(t, exc)
+            else:
+                return False, None, "invalid tool_launch_commands type for '{}'".format(t)
+            if parts:
+                resolved = which_tool(parts[0])
+                if not resolved:
+                    return False, None, "command not found in PATH: {}".format(parts[0])
+                return True, [resolved] + parts[1:], ""
+        resolved = which_tool(binary_name)
         if not resolved:
             return False, None, "command not found in PATH: {}".format(binary_name)
         return True, [resolved], ""
@@ -948,6 +960,7 @@ class CommandRouter:
         target = str(args.get("target", "")).strip()
         cwd = str(args.get("cwd", "")).strip()
         limit = int(args.get("limit") or 80)
+        if_sig = str(args.get("if_sig", "") or "").strip()
         pane_pid = 0
         pane = None
         if target:
@@ -956,8 +969,8 @@ class CommandRouter:
                 tool = tool or str(pane.get("tool", ""))
                 cwd = cwd or str(pane.get("cwd", ""))
                 pane_pid = int(pane.get("pane_pid") or 0)
-        res = transcript.read_transcript(tool=tool, cwd=cwd, limit=limit, pane_pid=pane_pid)
-        if pane and isinstance(res, dict):
+        res = transcript.read_transcript(tool=tool, cwd=cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig)
+        if pane and isinstance(res, dict) and not res.get("unchanged"):
             res["live_status"] = self._extract_live_pane_status(pane)
         return res
 

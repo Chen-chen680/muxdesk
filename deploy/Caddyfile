@@ -1,0 +1,9 @@
+# Caddy TLS reverse proxy example for MuxDesk
+# Replace muxdesk.example.com with your domain; Caddy handles HTTPS certificates automatically.
+
+muxdesk.example.com {
+    reverse_proxy 127.0.0.1:8455 {
+        flush_interval -1
+    }
+    encode zstd gzip
+}

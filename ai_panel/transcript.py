@@ -5,16 +5,58 @@ scrollable user/assistant history directly from local rollout/session files
 with secret redaction and safe size caps.
 """
 
+import collections
 import glob
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional
+import threading
+from typing import Any, Dict, List, Optional, Tuple
 
 from .sanitizer import redact_secrets, strip_ansi
 
 _MAX_TAIL_BYTES = 16 * 1024 * 1024  # cap read for giant rollout files
 _MAX_MSG_CHARS = 32000
+_CACHE_LOCK = threading.Lock()
+_TRANSCRIPT_CACHE: "collections.OrderedDict[Tuple[str, str, int], Tuple[Tuple[Any, ...], Dict[str, Any]]]" = collections.OrderedDict()
+_TRANSCRIPT_CACHE_MAX = 64
+
+
+def _file_sig(fp: str) -> Optional[Tuple[Any, ...]]:
+    try:
+        st = os.stat(fp)
+        with open(fp, "rb") as f:
+            if st.st_size > 256:
+                f.seek(st.st_size - 256)
+            tail = f.read(256)
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+        return (st.st_size, mtime_ns, getattr(st, "st_ino", 0), hash(tail))
+    except OSError:
+        return None
+
+
+def _cache_get(tool: str, fp: str, limit: int) -> Tuple[Optional[Tuple[Any, ...]], Optional[Dict[str, Any]]]:
+    sig = _file_sig(fp)
+    if sig is None:
+        return None, None
+    key = (tool, fp, limit)
+    with _CACHE_LOCK:
+        hit = _TRANSCRIPT_CACHE.get(key)
+        if hit and hit[0] == sig:
+            _TRANSCRIPT_CACHE.move_to_end(key)
+            return sig, hit[1]
+    return sig, None
+
+
+def _cache_put(tool: str, fp: str, limit: int, sig: Optional[Tuple[Any, ...]], res: Dict[str, Any]) -> None:
+    if sig is None:
+        return
+    key = (tool, fp, limit)
+    with _CACHE_LOCK:
+        _TRANSCRIPT_CACHE[key] = (sig, res)
+        _TRANSCRIPT_CACHE.move_to_end(key)
+        while len(_TRANSCRIPT_CACHE) > _TRANSCRIPT_CACHE_MAX:
+            _TRANSCRIPT_CACHE.popitem(last=False)
 _INJECTED_USER_PREFIXES = (
     "# AGENTS.md instructions",
     "<INSTRUCTIONS>",
@@ -24,13 +66,33 @@ _INJECTED_USER_PREFIXES = (
     "<turn_aborted>",
     "<subagent_notification>",
     "<system_message>",
+    "<SYSTEM_MESSAGE>",
+    "<context_summary>",
+    "<CONTEXT_SUMMARY>",
+    "<collaboration_mode>",
+    "<skills_instructions>",
+    "<codex_internal_context",
+    "<task-notification>",
+    "<task-notification ",
+    "<system-reminder>",
+    "<user-prompt-submit-hook>",
     "<local-command-caveat>",
     "<local-command-stdout>",
     "<local-command-stderr>",
+    "<bash-input>",
+    "<bash-stdout>",
+    "<bash-stderr>",
+    "<user_shell_command>",
     "<command-name>",
     "<command-message>",
     "<command-args>",
+    "Base directory for this skill:",
+    "This session is being continued from a previous conversation",
+    "Caveat: The messages below were generated",
+    "[Request interrupted by user",
+    "Side conversation boundary.",
 )
+_INJECTED_USER_RE = re.compile(r"^<skill>\s*<name>", re.IGNORECASE)
 
 
 def _extract_shell_cmd_summary(text: str) -> Optional[str]:
@@ -45,10 +107,121 @@ def _extract_shell_cmd_summary(text: str) -> Optional[str]:
 
 def _is_injected_user_prompt(text: str) -> bool:
     s = (text or "").lstrip()
-    return any(s.startswith(p) for p in _INJECTED_USER_PREFIXES)
+    if not s:
+        return True
+    if any(s.startswith(p) for p in _INJECTED_USER_PREFIXES):
+        return True
+    return bool(_INJECTED_USER_RE.match(s))
 
 
-def _find_codex_rollout(cwd: str) -> Optional[str]:
+def _is_claude_non_user_entry(obj: Dict[str, Any]) -> bool:
+    if obj.get("isMeta") or obj.get("isCompactSummary") or obj.get("isVisibleInTranscriptOnly") or obj.get("sourceToolUseID"):
+        return True
+    org = obj.get("origin")
+    if isinstance(org, dict):
+        okind = str(org.get("kind") or "").strip().lower()
+        if okind and okind != "human":
+            return True
+    torg = str(obj.get("turnOrigin") or "").strip().lower()
+    if torg and torg != "human":
+        return True
+    return False
+
+
+def _extract_codex_user_text(payload: Dict[str, Any]) -> str:
+    content = payload.get("content")
+    meta = payload.get("internal_chat_message_metadata_passthrough")
+    if isinstance(meta, dict):
+        kinds = meta.get("content_item_kinds")
+        cmeta = meta.get("content_item_metadata")
+        if isinstance(content, list) and isinstance(cmeta, list) and len(cmeta) == len(content):
+            kept: List[str] = []
+            for idx, c in enumerate(content):
+                if not isinstance(c, dict) or c.get("type") not in ("input_text", "output_text", "text"):
+                    continue
+                cm = cmeta[idx] if isinstance(cmeta[idx], dict) else {}
+                prov = cm.get("provenance") if isinstance(cm.get("provenance"), dict) else {}
+                ptype = str(prov.get("type") or "").strip().lower()
+                kind = str(kinds[idx]).strip().lower() if (isinstance(kinds, list) and idx < len(kinds)) else ""
+                if ptype and ptype != "user":
+                    continue
+                if kind and (not kind.startswith("user.") or kind == "user.goal"):
+                    continue
+                t = str(c.get("text", ""))
+                if t:
+                    kept.append(t)
+            return "\n".join(kept).strip()
+        if isinstance(cmeta, list) and cmeta:
+            provs = {
+                str((cm.get("provenance") or {}).get("type") or "").strip().lower()
+                for cm in cmeta
+                if isinstance(cm, dict)
+            }
+            provs.discard("")
+            if provs and "user" not in provs:
+                return ""
+        if isinstance(kinds, list) and kinds:
+            knorm = {str(k).strip().lower() for k in kinds if k}
+            if knorm and not any(k.startswith("user.") and k != "user.goal" for k in knorm):
+                return ""
+    if isinstance(content, list):
+        parts = [
+            str(c.get("text", ""))
+            for c in content
+            if isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text") and c.get("text")
+        ]
+        return "\n".join(parts).strip()
+    if isinstance(content, str):
+        return content.strip()
+    return ""
+
+
+def _find_open_jsonl_for_pid(pane_pid: int, path_marker: str) -> Optional[str]:
+    """Bind a pane strictly to an open or argv-referenced JSONL transcript (Linux /proc)."""
+    if pane_pid <= 0:
+        return None
+    from . import tmux_ctl
+    try:
+        procs, children = tmux_ctl.list_process_tree()
+        desc = tmux_ctl.get_descendants(pane_pid, procs, children)
+    except Exception:
+        return None
+    pids = [pane_pid] + [int(pid) for pid, _, _ in desc if int(pid) > 0]
+    # 1) Inspect open file descriptors (exact binding even when multiple sessions share cwd).
+    for pid in pids:
+        fd_dir = "/proc/{}/fd".format(pid)
+        if not os.path.isdir(fd_dir):
+            continue
+        try:
+            for fd in os.listdir(fd_dir):
+                try:
+                    target = os.readlink(os.path.join(fd_dir, fd))
+                except OSError:
+                    continue
+                if target.endswith(".jsonl") and path_marker in target and os.path.isfile(target):
+                    return target
+        except OSError:
+            continue
+    # 2) Fallback: check explicit --resume / --session-id UUID in argv.
+    for _, args in [procs.get(pane_pid, ("", ""))] + [(c, a) for _, c, a in desc]:
+        m = re.search(r"(?:--resume|--session-id|-r)[=\s]+([0-9a-fA-F\-]{36})", args or "")
+        if not m:
+            continue
+        sid = m.group(1)
+        if ".codex" in path_marker:
+            hits = glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/*{}*.jsonl".format(sid)))
+        else:
+            hits = glob.glob(os.path.expanduser("~/.claude/projects/*/{}.jsonl".format(sid)))
+        if hits:
+            return hits[0]
+    return None
+
+
+def _find_codex_rollout(cwd: str, pane_pid: int = 0) -> Optional[str]:
+    if pane_pid > 0:
+        bound = _find_open_jsonl_for_pid(pane_pid, "/.codex/sessions/")
+        if bound:
+            return bound
     norm_cwd = os.path.normpath(os.path.expanduser(cwd or ""))
     if not norm_cwd:
         return None
@@ -95,10 +268,23 @@ def _summarize_claude_tool_use(block: Dict[str, Any]) -> str:
     return name
 
 
-def _parse_codex_transcript(cwd: str, limit: int = 80) -> Dict[str, Any]:
-    fp = _find_codex_rollout(cwd)
+def _sig_token(sig: Optional[Tuple[Any, ...]], source_file: str) -> str:
+    import hashlib
+    raw = "{}|{}".format(source_file, sig)
+    return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _parse_codex_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig: str = "") -> Dict[str, Any]:
+    fp = _find_codex_rollout(cwd, pane_pid=pane_pid) if pane_pid else _find_codex_rollout(cwd)
     if not fp:
         return {"ok": True, "available": False, "tool": "codex", "messages": [], "message": "未找到匹配的 Codex 会话记录文件"}
+    cap = max(10, min(limit, 200))
+    sig, cached = _cache_get("codex", fp, cap)
+    tok = _sig_token(sig, os.path.basename(fp)) if sig else ""
+    if if_sig and tok and if_sig == tok:
+        return {"ok": True, "available": True, "tool": "codex", "unchanged": True, "sig": tok}
+    if cached is not None:
+        return cached
 
     messages: List[Dict[str, Any]] = []
     pending_tools: List[str] = []
@@ -200,7 +386,8 @@ def _parse_codex_transcript(cwd: str, limit: int = 80) -> Dict[str, Any]:
             if shell_sum:
                 pending_tools.append(redact_secrets(shell_sum))
                 continue
-            if _is_injected_user_prompt(text):
+            text = _extract_codex_user_text(p)
+            if not text or _is_injected_user_prompt(text):
                 continue
             key = text[:200]
             if messages and messages[-1]["role"] == "user" and messages[-1]["raw_head"] == key:
@@ -237,12 +424,13 @@ def _parse_codex_transcript(cwd: str, limit: int = 80) -> Dict[str, Any]:
             "started_at": (last_msg.get("ts") if last_msg and last_msg["role"] == "user" else ""),
             "last_update_at": last_ts,
         }
-    messages = messages[-max(10, min(limit, 200)):]
-    return {
+    messages = messages[-cap:]
+    res = {
         "ok": True,
         "available": True,
         "tool": "codex",
         "source_file": os.path.basename(fp),
+        "sig": tok,
         "message_count": len(messages),
         "messages": messages,
         "live_activity": live_activity,
@@ -252,9 +440,15 @@ def _parse_codex_transcript(cwd: str, limit: int = 80) -> Dict[str, Any]:
             "last_update_at": last_ts,
         },
     }
+    _cache_put("codex", fp, cap, sig, res)
+    return res
 
 
-def _find_claude_jsonl(cwd: str) -> Optional[str]:
+def _find_claude_jsonl(cwd: str, pane_pid: int = 0) -> Optional[str]:
+    if pane_pid > 0:
+        bound = _find_open_jsonl_for_pid(pane_pid, "/.claude/projects/")
+        if bound:
+            return bound
     norm_cwd = os.path.normpath(os.path.expanduser(cwd or ""))
     if not norm_cwd:
         return None
@@ -287,10 +481,17 @@ def _find_claude_jsonl(cwd: str) -> Optional[str]:
     return None
 
 
-def _parse_claude_transcript(cwd: str, limit: int = 80) -> Dict[str, Any]:
-    fp = _find_claude_jsonl(cwd)
+def _parse_claude_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig: str = "") -> Dict[str, Any]:
+    fp = _find_claude_jsonl(cwd, pane_pid=pane_pid) if pane_pid else _find_claude_jsonl(cwd)
     if not fp:
         return {"ok": True, "available": False, "tool": "claude", "messages": [], "message": "未找到匹配的 Claude Code 会话记录文件"}
+    cap = max(10, min(limit, 200))
+    sig, cached = _cache_get("claude", fp, cap)
+    tok = _sig_token(sig, os.path.basename(fp)) if sig else ""
+    if if_sig and tok and if_sig == tok:
+        return {"ok": True, "available": True, "tool": "claude", "unchanged": True, "sig": tok}
+    if cached is not None:
+        return cached
 
     messages: List[Dict[str, Any]] = []
     pending_tools: List[str] = []
@@ -307,6 +508,10 @@ def _parse_claude_transcript(cwd: str, limit: int = 80) -> Dict[str, Any]:
             continue
         typ = o.get("type")
         if typ not in ("user", "assistant"):
+            continue
+        if o.get("isSidechain"):
+            continue
+        if typ == "user" and _is_claude_non_user_entry(o):
             continue
         msg = o.get("message")
         if not isinstance(msg, dict):
@@ -389,12 +594,13 @@ def _parse_claude_transcript(cwd: str, limit: int = 80) -> Dict[str, Any]:
             "last_update_at": last_ts,
             "thinking": last_thinking,
         }
-    messages = messages[-max(10, min(limit, 200)):]
-    return {
+    messages = messages[-cap:]
+    res = {
         "ok": True,
         "available": True,
         "tool": "claude",
         "source_file": os.path.basename(fp),
+        "sig": tok,
         "message_count": len(messages),
         "messages": messages,
         "live_activity": live_activity,
@@ -404,6 +610,8 @@ def _parse_claude_transcript(cwd: str, limit: int = 80) -> Dict[str, Any]:
             "last_update_at": last_ts,
         },
     }
+    _cache_put("claude", fp, cap, sig, res)
+    return res
 
 
 def _get_proc_start_ts(pid: int) -> float:
@@ -495,13 +703,15 @@ def _clean_agy_user_content(raw: str) -> str:
     m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw or "", re.DOTALL)
     if m:
         return m.group(1).strip()
-    # Strip trailing metadata blocks if tags aren't exact.
+    # Strip trailing metadata/system blocks if tags aren't exact.
     cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", raw or "", flags=re.DOTALL)
     cleaned = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", "", cleaned, flags=re.DOTALL)
     return cleaned.strip()
 
 
-def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80) -> Dict[str, Any]:
+def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: str = "") -> Dict[str, Any]:
     fp = _find_agy_transcript(cwd, pane_pid=pane_pid)
     if not fp:
         return {
@@ -511,6 +721,13 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80) -> Dict[
             "messages": [],
             "message": "未找到匹配的 agy 会话记录文件（请切到「终端」视图查看）",
         }
+    cap = max(10, min(limit, 200))
+    sig, cached = _cache_get("agy", fp, cap)
+    tok = _sig_token(sig, fp) if sig else ""
+    if if_sig and tok and if_sig == tok:
+        return {"ok": True, "available": True, "tool": "agy", "unchanged": True, "sig": tok}
+    if cached is not None:
+        return cached
 
     messages: List[Dict[str, Any]] = []
     pending_tools: List[str] = []
@@ -526,8 +743,11 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80) -> Dict[
             continue
         typ = o.get("type")
         if typ == "USER_INPUT":
+            src = str(o.get("source") or "").strip().upper()
+            if src and src != "USER_EXPLICIT":
+                continue
             txt = _clean_agy_user_content(str(o.get("content") or ""))
-            if not txt:
+            if not txt or _is_injected_user_prompt(txt):
                 continue
             pending_tools = []
             last_step_ts = str(o.get("created_at") or "")
@@ -598,12 +818,13 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80) -> Dict[
         }
 
     conv_id = fp.split("/brain/")[1].split("/")[0] if "/brain/" in fp else os.path.basename(fp)
-    messages = messages[-max(10, min(limit, 200)):]
-    return {
+    messages = messages[-cap:]
+    res = {
         "ok": True,
         "available": True,
         "tool": "agy",
         "source_file": conv_id[:8] + "/transcript",
+        "sig": tok,
         "message_count": len(messages),
         "messages": messages,
         "live_activity": live_activity,
@@ -613,16 +834,18 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80) -> Dict[
             "last_update_at": last_step_ts,
         },
     }
+    _cache_put("agy", fp, cap, sig, res)
+    return res
 
 
-def read_transcript(tool: str, cwd: str, limit: int = 80, pane_pid: int = 0) -> Dict[str, Any]:
+def read_transcript(tool: str, cwd: str, limit: int = 80, pane_pid: int = 0, if_sig: str = "") -> Dict[str, Any]:
     t = (tool or "").strip().lower()
     if t == "codex":
-        return _parse_codex_transcript(cwd, limit=limit)
+        return _parse_codex_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig)
     if t == "claude":
-        return _parse_claude_transcript(cwd, limit=limit)
+        return _parse_claude_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig)
     if t == "agy":
-        return _parse_agy_transcript(cwd, pane_pid=pane_pid, limit=limit)
+        return _parse_agy_transcript(cwd, pane_pid=pane_pid, limit=limit, if_sig=if_sig)
     return {
         "ok": True,
         "available": False,
@@ -630,3 +853,46 @@ def read_transcript(tool: str, cwd: str, limit: int = 80, pane_pid: int = 0) -> 
         "messages": [],
         "message": "该工具暂无结构化对话记录，请直接在「终端」视图中查看（可调大行数至 500）。",
     }
+
+
+def search_transcripts(panes: List[Dict[str, Any]], query: str, limit: int = 24) -> List[Dict[str, Any]]:
+    """Search active/recent session transcripts for a keyword (reuses stat cache)."""
+    q = (query or "").strip().lower()
+    if len(q) < 2:
+        return []
+    hits: List[Dict[str, Any]] = []
+    for p in panes[:40]:
+        tool = str(p.get("tool") or "").lower()
+        if tool not in ("claude", "codex", "agy"):
+            continue
+        cwd = str(p.get("cwd") or "")
+        pid = int(p.get("pane_pid") or 0)
+        res = read_transcript(tool, cwd, limit=60, pane_pid=pid)
+        if not res.get("available"):
+            continue
+        for idx, m in enumerate(reversed(res.get("messages") or [])):
+            txt = str(m.get("text") or "")
+            pos = txt.lower().find(q)
+            if pos >= 0:
+                start = max(0, pos - 40)
+                end = min(len(txt), pos + len(q) + 80)
+                snip = txt[start:end].replace("\n", " ").strip()
+                if start > 0:
+                    snip = "…" + snip
+                if end < len(txt):
+                    snip = snip + "…"
+                hits.append({
+                    "remote_key": p.get("remote_key") or ("local::{}".format(p.get("pane_id", ""))),
+                    "node_id": p.get("node_id") or "local",
+                    "pane_id": p.get("pane_id") or "",
+                    "session": p.get("session") or "",
+                    "tool": tool,
+                    "role": m.get("role") or "assistant",
+                    "ts": m.get("ts") or "",
+                    "snippet": redact_secrets(snip),
+                    "msg_offset": idx,
+                })
+                if len(hits) >= limit:
+                    return hits
+                break  # top hit per session keeps results diverse
+    return hits

@@ -8,8 +8,8 @@ import sys
 import time
 from typing import Any, Dict
 
-from . import a2a, tmux_ctl
-from .config import PROJECT_ROOT, get_config_path, get_db_path, load_config
+from . import a2a, tmux_ctl, updater
+from .config import PROJECT_ROOT, ensure_common_paths, get_config_path, get_db_path, load_config
 from .daemon import (
     MonitorDaemon,
     call_daemon,
@@ -123,6 +123,17 @@ def main(argv=None) -> int:
     sub.add_parser("status", help="Show daemon status and pane counts")
     sub.add_parser("scan", help="Run a single tmux discovery scan now")
     sub.add_parser("init-config", help="Create runtime/config.json from config.example.json")
+    sub.add_parser("init", help="Interactive first-run setup wizard (config, Web password, doctor, optional hooks)")
+
+    p_doc = sub.add_parser("doctor", help="Diagnose local environment portability & dependencies")
+    p_doc.add_argument("--json", action="store_true")
+
+    p_upd = sub.add_parser("update", help="Check or pull updates from GitHub (git or release tarball)")
+    p_upd.add_argument("--check", action="store_true", help="Only check latest release without modifying files")
+    p_upd.add_argument("--no-restart", action="store_true", help="Do not auto-restart running daemon after update")
+    p_upd.add_argument("--repo", default="", help="Override GitHub repo (owner/name)")
+    p_upd.add_argument("--branch", default="", help="Override git branch (default: main)")
+    p_upd.add_argument("--json", action="store_true")
 
     p_dash = sub.add_parser("dashboard", aliases=["tui"], help="Open interactive ANSI TUI dashboard")
     p_dash.add_argument("--noop", action="store_true", help=argparse.SUPPRESS)
@@ -230,9 +241,90 @@ def main(argv=None) -> int:
     p_d.add_argument("--config", dest="d_config", default="")
 
     args = parser.parse_args(argv)
+    ensure_common_paths()
     cmd = args.command or "dashboard"
     cfg_path = getattr(args, "d_config", "") or args.config
     cfg = load_config(cfg_path)
+
+    if cmd == "init":
+        import getpass
+        import stat
+        from .web import hash_password
+
+        dst = cfg_path or get_config_path()
+        print("MuxDesk v{} 首次配置向导".format(updater.get_local_version()))
+        user_cfg: Dict[str, Any] = {}
+        if os.path.isfile(dst):
+            with open(dst, "r", encoding="utf-8") as f:
+                user_cfg = json.load(f)
+        else:
+            src = os.path.join(PROJECT_ROOT, "config.example.json")
+            if os.path.isfile(src):
+                with open(src, "r", encoding="utf-8") as f:
+                    user_cfg = json.load(f)
+        web_cfg = user_cfg.setdefault("web", {})
+        cur_u = str(web_cfg.get("username") or "admin")
+        in_u = input("Web 登录用户名 [{}]: ".format(cur_u)).strip() or cur_u
+        in_p = input("Web 监听端口 [{}]: ".format(int(web_cfg.get("port") or 8455))).strip()
+        port = int(in_p) if in_p.isdigit() else int(web_cfg.get("port") or 8455)
+        in_h = input("Web 监听地址 [{}]: ".format(str(web_cfg.get("host") or "0.0.0.0"))).strip() or str(web_cfg.get("host") or "0.0.0.0")
+        pw = ""
+        if not web_cfg.get("password_hash") or input("是否重设登录密码？[y/N]: ").strip().lower() == "y":
+            pw = getpass.getpass("设置登录密码（至少 6 位）: ")
+            if len(pw) < 6:
+                print("Error: password must be at least 6 characters", file=sys.stderr)
+                return 1
+            web_cfg["password_hash"] = hash_password(pw)
+        web_cfg["enabled"] = True
+        web_cfg["username"] = in_u
+        web_cfg["port"] = port
+        web_cfg["host"] = in_h
+        web_cfg.setdefault("session_ttl_sec", 604800)
+        os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+        with open(dst, "w", encoding="utf-8") as f:
+            json.dump(user_cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.chmod(dst, stat.S_IRUSR | stat.S_IWUSR)
+        print("已保存配置: {}".format(dst))
+        rep = updater.run_doctor(load_config(dst))
+        for c in rep.get("checks") or []:
+            print("  [{}] {:8s} {}".format("OK  " if c["ok"] else "WARN", c["name"], c["detail"]))
+        if input("是否立即启动守护进程？[Y/n]: ").strip().lower() not in ("n", "no"):
+            res = start_daemon_background(dst)
+            print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if cmd == "doctor":
+        rep = updater.run_doctor(cfg)
+        if args.json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            print("MuxDesk v{} doctor ({})".format(rep.get("version"), rep.get("platform")))
+            for c in rep.get("checks") or []:
+                mark = "OK  " if c["ok"] else "WARN"
+                print("  [{}] {:8s} {}".format(mark, c["name"], c["detail"]))
+                if c.get("hint"):
+                    print("         -> {}".format(c["hint"]))
+        return 0 if rep.get("ok") else 1
+    if cmd == "update":
+        if args.check:
+            res = updater.check_update(cfg, repo=args.repo, branch=args.branch, force=True)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print("Current: v{} | Mode: {} | Repo: {}".format(res["current_version"], res["mode"], res["repo"]))
+                if res.get("online_checked"):
+                    print("Latest:  v{} | Update available: {}".format(res.get("latest_version") or "-", res.get("has_update")))
+                    if res.get("release_url"):
+                        print("Release: {}".format(res["release_url"]))
+                else:
+                    print("Check error: {}".format(res.get("error")))
+            return 0
+        res = updater.apply_update(cfg, repo=args.repo, branch=args.branch, restart=not args.no_restart)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res.get("message") if res.get("ok") else "Error: {}".format(res.get("error")))
+        return 0 if res.get("ok") else 1
 
     if cmd == "_daemon":
         run_daemon_foreground(cfg_path)

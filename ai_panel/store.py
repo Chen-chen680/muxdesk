@@ -124,6 +124,8 @@ class StateStore:
         self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=10000;")
+            self._conn.execute("PRAGMA cache_size=-8000;")
             try:
                 self._conn.execute("PRAGMA journal_mode=WAL;")
             except sqlite3.OperationalError:
@@ -206,6 +208,42 @@ class StateStore:
             self._conn.execute(sql, values)
             self._conn.commit()
 
+    def upsert_panes_batch(self, records: List[Dict[str, Any]]) -> None:
+        """Persist multiple pane updates inside a single SQLite transaction."""
+        if not records:
+            return
+        cols = [
+            "pane_id",
+            "session",
+            "window_index",
+            "pane_index",
+            "target",
+            "tool",
+            "status",
+            "prev_status",
+            "source",
+            "title",
+            "cwd",
+            "pane_pid",
+            "status_since",
+            "last_change_at",
+            "last_output_hash",
+            "last_hook_at",
+            "last_seen_at",
+            "last_summary",
+            "last_error",
+            "stuck_notified_at",
+            "alive",
+        ]
+        placeholders = ",".join("?" for _ in cols)
+        sql = "INSERT OR REPLACE INTO panes ({cols}) VALUES ({ph})".format(
+            cols=",".join(cols), ph=placeholders
+        )
+        rows = [[rec.get(c) for c in cols] for rec in records]
+        with self._lock:
+            self._conn.executemany(sql, rows)
+            self._conn.commit()
+
     def add_event(
         self,
         kind: str,
@@ -252,6 +290,68 @@ class StateStore:
                     "SELECT * FROM events ORDER BY ts DESC, id DESC LIMIT ?", (limit,)
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    def prune_old_data(self, max_events: int = 5000, events_days: int = 30) -> int:
+        """Delete aged or overflowing events safely (SQLite 3.6.20 compatible)."""
+        deleted = 0
+        now = time.time()
+        with self._lock:
+            if events_days > 0:
+                cutoff = now - (float(events_days) * 86400.0)
+                cur = self._conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+                deleted += max(0, cur.rowcount or 0)
+            if max_events > 0:
+                row = self._conn.execute(
+                    "SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?",
+                    (int(max_events),),
+                ).fetchone()
+                if row:
+                    cur2 = self._conn.execute("DELETE FROM events WHERE id <= ?", (int(row["id"]),))
+                    deleted += max(0, cur2.rowcount or 0)
+            # Also drop long-expired web sessions.
+            self._conn.execute("DELETE FROM web_sessions WHERE expires_at <= ?", (now,))
+            if deleted > 0:
+                self._conn.commit()
+            else:
+                self._conn.commit()
+        return deleted
+
+    def get_stats_summary(self, days: int = 7) -> Dict[str, Any]:
+        """Compute daily activity, status transitions, and errors by tool."""
+        span = max(1, min(int(days or 7), 30))
+        now = time.time()
+        cutoff = now - (span * 86400.0)
+        by_day: Dict[str, Dict[str, int]] = {}
+        for i in range(span - 1, -1, -1):
+            day_k = time.strftime("%m-%d", time.localtime(now - i * 86400.0))
+            by_day[day_k] = {"done": 0, "error": 0, "waiting_input": 0, "total": 0}
+        by_tool: Dict[str, Dict[str, int]] = {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, kind, tool, new_status FROM events WHERE ts >= ? ORDER BY ts ASC",
+                (cutoff,),
+            ).fetchall()
+        for r in rows:
+            ts = float(r["ts"] or 0.0)
+            day_k = time.strftime("%m-%d", time.localtime(ts))
+            tool = str(r["tool"] or "unknown").lower()
+            st = str(r["new_status"] or "").lower()
+            kind = str(r["kind"] or "")
+            if day_k in by_day:
+                by_day[day_k]["total"] += 1
+                if kind == "transition" and st in ("done", "error", "waiting_input"):
+                    by_day[day_k][st] += 1
+            if tool not in by_tool:
+                by_tool[tool] = {"events": 0, "done": 0, "error": 0, "waiting_input": 0}
+            by_tool[tool]["events"] += 1
+            if kind == "transition" and st in ("done", "error", "waiting_input"):
+                by_tool[tool][st] += 1
+        return {
+            "days": span,
+            "daily": [{"day": k, **v} for k, v in by_day.items()],
+            "by_tool": [{"tool": k, **v} for k, v in sorted(by_tool.items(), key=lambda x: -x[1]["events"])],
+            "total_events": len(rows),
+        }
 
     def set_mute(
         self, target_key: str, duration_sec: Optional[float] = None, reason: str = ""

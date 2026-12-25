@@ -665,6 +665,135 @@ class TestAnsiSkillsHub(unittest.TestCase):
             self.assertIsNotNone(cl_live["live_activity"])
             self.assertIn("router", cl_live["live_activity"]["thinking"])
 
+    def test_transcript_filters_synthetic_and_meta_user_messages(self):
+        from ai_panel import transcript
+        from scripts import ai_panel_agent as agent
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Claude Code: filter isMeta, isCompactSummary, isVisibleInTranscriptOnly,
+            #    isSidechain, sourceToolUseID, non-human origin/turnOrigin, task-notification,
+            #    interruption notices, bash wrappers, and compaction summaries.
+            claude_fp = os.path.join(td, "claude_meta.jsonl")
+            claude_rows = [
+                {"type": "user", "timestamp": "2026-12-25T01:00:00Z", "isCompactSummary": True, "isVisibleInTranscriptOnly": True, "message": {"content": "This session is being continued from a previous conversation that ran out of context."}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:01Z", "isMeta": True, "sourceToolUseID": "call_1", "message": {"content": [{"type": "text", "text": "Base directory for this skill: /tmp/skills/demo\n\n# Demo"}]}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:02Z", "isMeta": True, "turnOrigin": "scheduled", "message": {"content": "【定时检查 · 巡检】检查任务状态"}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:03Z", "origin": {"kind": "task-notification", "producer": "session-task"}, "turnOrigin": "task_notification", "message": {"content": "<task-notification>\n<task-id>abc</task-id>\n</task-notification>"}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:04Z", "message": {"content": "<task-notification>\n<task-id>legacy</task-id>\n</task-notification>"}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:05Z", "isSidechain": True, "message": {"content": "subagent internal prompt"}},
+                {"type": "assistant", "timestamp": "2026-12-25T01:00:06Z", "isSidechain": True, "message": {"content": [{"type": "text", "text": "subagent reply"}]}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:07Z", "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:08Z", "message": {"content": "<bash-input>pwd</bash-input>"}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:09Z", "message": {"content": "<bash-stdout>/tmp</bash-stdout><bash-stderr></bash-stderr>"}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:10Z", "message": {"content": "真实用户消息一"}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:11Z", "isMeta": True, "message": {"content": "不应清空pending的meta消息"}},
+                {"type": "assistant", "timestamp": "2026-12-25T01:00:12Z", "message": {"model": "claude-test", "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "a.py"}}]}},
+                {"type": "user", "timestamp": "2026-12-25T01:00:13Z", "origin": {"kind": "human"}, "turnOrigin": "human", "message": {"content": "<pasted_content id=\"1\">\n真实粘贴内容\n</pasted_content>"}},
+                {"type": "assistant", "timestamp": "2026-12-25T01:00:14Z", "message": {"model": "claude-test", "content": [{"type": "text", "text": "收到。"}]}},
+            ]
+            with open(claude_fp, "w", encoding="utf-8") as f:
+                for r in claude_rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            with mock.patch("ai_panel.transcript._find_claude_jsonl", return_value=claude_fp), \
+                 mock.patch("scripts.ai_panel_agent._find_claude_jsonl", return_value=claude_fp):
+                h_cl = transcript._parse_claude_transcript(td, limit=30)
+                a_cl = agent._parse_claude_transcript(td, limit=30)
+            self.assertEqual(h_cl["messages"], a_cl["messages"])
+            self.assertEqual([m["role"] for m in h_cl["messages"]], ["user", "user", "assistant"])
+            self.assertEqual(h_cl["messages"][0]["text"], "真实用户消息一")
+            self.assertIn("真实粘贴内容", h_cl["messages"][1]["text"])
+            self.assertEqual(h_cl["messages"][2]["text"], "收到。")
+            self.assertIsNone(h_cl["live_activity"])
+
+            # 2) Codex: filter structured provenance/kinds (harness/skills/goal/unknown) AND
+            #    legacy text fallbacks, preserve real user.text even in mixed content arrays,
+            #    and keep <user_shell_command> as a tool note.
+            codex_fp = os.path.join(td, "codex_meta.jsonl")
+            codex_rows = [
+                {"type": "response_item", "timestamp": "2026-12-25T02:00:00Z", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "<codex_internal_context source=\"goal\">\nContinue working\n</codex_internal_context>"}],
+                    "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["goal.internal_context"], "content_item_metadata": [{"provenance": {"type": "harness"}}]},
+                }},
+                {"type": "response_item", "timestamp": "2026-12-25T02:00:01Z", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "<codex_internal_context source=\"user_goal\">\nUser set goal status: \"active\".\n</codex_internal_context>"}],
+                    "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["user.goal"], "content_item_metadata": [{"provenance": {"type": "harness"}}]},
+                }},
+                {"type": "response_item", "timestamp": "2026-12-25T02:00:02Z", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "<skill>\n<name>demo</name>\n<path>/tmp/SKILL.md</path>\n</skill>"}],
+                    "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["skills.selected_skill_instructions"], "content_item_metadata": [{"provenance": {"type": "skills"}}]},
+                }},
+                {"type": "response_item", "timestamp": "2026-12-25T02:00:03Z", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "Side conversation boundary.\n\nEverything before this boundary is inherited history."}],
+                    "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["unknown"], "content_item_metadata": []},
+                }},
+                # Legacy rollout lines without metadata passthrough
+                {"type": "response_item", "timestamp": "2026-12-25T02:00:04Z", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "<codex_internal_context source=\"goal\">\nLegacy goal\n</codex_internal_context>"}],
+                }},
+                {"type": "response_item", "timestamp": "2026-12-25T02:00:05Z", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "<skill>\n<name>old</name>\nbody\n</skill>"}],
+                }},
+                # Mixed array: keeps only user.text item, drops harness/skill item.
+                {"type": "response_item", "timestamp": "2026-12-25T02:00:06Z", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "注入的系统说明"},
+                        {"type": "input_text", "text": "帮我重构这一块"},
+                    ],
+                    "internal_chat_message_metadata_passthrough": {
+                        "content_item_kinds": ["environments.environment_context", "user.text"],
+                        "content_item_metadata": [{"provenance": {"type": "harness"}}, {"provenance": {"type": "user"}}],
+                    },
+                }},
+                {"type": "response_item", "timestamp": "2026-12-25T02:00:07Z", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "<user_shell_command>\n<command>\necho ok\n</command>\n<result>\nExit code: 0\n</result>\n</user_shell_command>"}],
+                    "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["shell.user_command"], "content_item_metadata": [{"provenance": {"type": "harness"}}]},
+                }},
+                {"type": "response_item", "timestamp": "2026-12-25T02:00:08Z", "payload": {
+                    "type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "已完成重构"}],
+                }},
+                {"type": "event_msg", "timestamp": "2026-12-25T02:00:09Z", "payload": {"type": "task_complete"}},
+            ]
+            with open(codex_fp, "w", encoding="utf-8") as f:
+                for r in codex_rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            with mock.patch("ai_panel.transcript._find_codex_rollout", return_value=codex_fp), \
+                 mock.patch("scripts.ai_panel_agent._find_codex_rollout", return_value=codex_fp):
+                h_cx = transcript._parse_codex_transcript(td, limit=30)
+                a_cx = agent._parse_codex_transcript(td, limit=30)
+            self.assertEqual(h_cx["messages"], a_cx["messages"])
+            self.assertEqual([m["role"] for m in h_cx["messages"]], ["user", "assistant"])
+            self.assertEqual(h_cx["messages"][0]["text"], "帮我重构这一块")
+            self.assertEqual(h_cx["messages"][1]["text"], "已完成重构")
+            self.assertIn("echo ok", h_cx["messages"][1]["tools"][0])
+
+            # 3) agy: skip non-USER_EXPLICIT source and strip SYSTEM_MESSAGE / CONTEXT_SUMMARY.
+            agy_fp = os.path.join(td, "agy_meta.jsonl")
+            agy_rows = [
+                {"type": "USER_INPUT", "source": "SYSTEM", "content": "<SYSTEM_MESSAGE>后台任务完成</SYSTEM_MESSAGE>", "created_at": "2026-12-25T03:00:00Z"},
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<CONTEXT_SUMMARY>\n压缩上下文\n</CONTEXT_SUMMARY>", "created_at": "2026-12-25T03:00:01Z"},
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<SYSTEM_MESSAGE>通知</SYSTEM_MESSAGE>\n<USER_REQUEST>\n修一下解析\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>", "created_at": "2026-12-25T03:00:02Z"},
+                {"type": "PLANNER_RESPONSE", "content": "已修复", "created_at": "2026-12-25T03:00:03Z"},
+            ]
+            with open(agy_fp, "w", encoding="utf-8") as f:
+                for r in agy_rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            with mock.patch("ai_panel.transcript._find_agy_transcript", return_value=agy_fp), \
+                 mock.patch("scripts.ai_panel_agent._find_agy_transcript", return_value=agy_fp):
+                h_ag = transcript._parse_agy_transcript(td, limit=30)
+                a_ag = agent._parse_agy_transcript(td, limit=30)
+            self.assertEqual(h_ag["messages"], a_ag["messages"])
+            self.assertEqual([m["role"] for m in h_ag["messages"]], ["user", "assistant"])
+            self.assertEqual(h_ag["messages"][0]["text"], "修一下解析")
+
     def test_queue_history_send_now_clear_and_single_dispatch(self):
         from ai_panel.daemon import MonitorDaemon
 
@@ -1401,11 +1530,6 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 self.assertLess(len(raw_gz), len(srv._app_raw) // 2)
                 self.assertIn("artifactBrowserModal", gzip.decompress(raw_gz).decode("utf-8"))
 
-            sse_req = urllib.request.Request(base + "/api/events_stream", headers={"Accept-Encoding": "gzip"})
-            with opener.open(sse_req, timeout=5) as r:
-                self.assertIsNone(r.headers.get("Content-Encoding"))
-                self.assertIn("text/event-stream", r.headers.get("Content-Type", ""))
-
             # Shared SSE snapshot cache avoids redundant list queries within TTL
             calls = [0]
             orig_exec = router.execute
@@ -1422,6 +1546,24 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 srv._invalidate_state_snapshot()
                 srv._get_state_snapshot()
                 self.assertEqual(calls[0], 2)
+
+            # /api/panes emits ETag and honors If-None-Match -> 304 Not Modified
+            p_req = urllib.request.Request(base + "/api/panes")
+            with opener.open(p_req, timeout=5) as r:
+                panes_etag = r.headers.get("ETag", "")
+                self.assertTrue(panes_etag)
+            p_req_304 = urllib.request.Request(base + "/api/panes", headers={"If-None-Match": panes_etag})
+            with self.assertRaises(urllib.error.HTTPError) as ctx304:
+                opener.open(p_req_304, timeout=5)
+            self.assertEqual(ctx304.exception.code, 304)
+
+            sse_req = urllib.request.Request(base + "/api/events_stream", headers={"Accept-Encoding": "gzip"})
+            with opener.open(sse_req, timeout=5) as r:
+                self.assertIsNone(r.headers.get("Content-Encoding"))
+                self.assertIn("text/event-stream", r.headers.get("Content-Type", ""))
+                first_chunk = r.readline().decode("utf-8", errors="ignore") + r.readline().decode("utf-8", errors="ignore")
+                self.assertIn("event: state", first_chunk)
+                self.assertIn("app_etag", first_chunk)
 
             # pinned_keys sanitization & 50-item cap
             pk_payload = {"pinned_keys": ["local::%1", "local::%1", ""] + ["k::{}".format(i) for i in range(60)]}
@@ -1491,6 +1633,7 @@ class TestAnsiSkillsHub(unittest.TestCase):
             "claude": {"/model", "/effort", "/status", "/usage", "/cost", "/context", "/diff", "/artifact", "/skills", "/export", "/copy", "/compact", "/rewind", "/permissions", "/mcp", "/hooks", "/memory", "/agents", "/tasks", "/btw", "/doctor", "/sandbox"},
             "codex": {"/model", "/status", "/usage", "/diff", "/skills", "/export", "/copy", "/compact", "/new", "/review", "/goal", "/btw", "/side", "/approvals", "/permissions", "/mcp", "/resume", "/fork", "/agents", "/doctor", "/sandbox"},
             "agy": {"/model", "/effort", "/status", "/usage", "/context", "/quota", "/credits", "/diff", "/artifact", "/skills", "/export", "/copy", "/plan", "/goal", "/grill-me", "/boost", "/teamwork", "/swarm", "/btw", "/config", "/permissions", "/mcp", "/hooks", "/resume", "/rewind", "/worktrees", "/codesearch", "/keybindings", "/changelog"},
+            "agent": {"/help", "/model", "/diff", "/export", "/btw", "/compact", "/clear", "/review", "/exit"},
         }
         valid_modes = {"web", "term", "send"}
         valid_cats = {"view", "overlay", "workflow", "session"}
@@ -1505,6 +1648,194 @@ class TestAnsiSkillsHub(unittest.TestCase):
                     continue
                 self.assertIn(c.get("mode"), valid_modes, "bad mode for {} {}".format(tool, c))
                 self.assertIn(c.get("cat"), valid_cats, "bad cat for {} {}".format(tool, c))
+
+    def test_btw_overlay_suppression_hub_and_agent(self):
+        from ai_panel import detector
+        from scripts import ai_panel_agent as agent
+
+        samples = [
+            "btw · What does router.py do?\nIt dispatches commands.\nPress Space, Enter, or Esc to dismiss",
+            "Usage: /btw <your question>",
+            "Side answer here\nSpace, Enter, or Esc to dismiss",
+        ]
+        for s in samples:
+            self.assertIsNone(detector.parse_interactive_prompt(s))
+            self.assertIsNone(agent.parse_interactive_prompt(s))
+            st, _, _ = detector.infer_status("claude", "", s, 100.0, 8.0, None)
+            self.assertEqual(st, "idle")
+
+    def test_tool_launch_commands_override(self):
+        from ai_panel.router import CommandRouter
+        from scripts import ai_panel_agent as agent
+
+        with tempfile.TemporaryDirectory() as td:
+            store = StateStore(os.path.join(td, "state.db"))
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            cfg["tool_launch_commands"] = {
+                "codex": "codex --sandbox danger-full-access --no-daemon",
+                "claude": ["claude", "--model", "demo"],
+            }
+            notifier = Notifier(cfg, store)
+            router = CommandRouter(cfg, store, notifier)
+            try:
+                fake_codex = "/usr/local/bin/codex"
+                fake_claude = "/usr/local/bin/claude"
+                with mock.patch("ai_panel.router.which_tool", side_effect=lambda c: fake_codex if c == "codex" else (fake_claude if c == "claude" else None)), \
+                     mock.patch("ai_panel.tmux_ctl.create_session", return_value=(True, "ok")) as mc, \
+                     mock.patch("ai_panel.tmux_ctl.new_window", return_value=(True, "ok", "%2")) as mw, \
+                     mock.patch("ai_panel.tmux_ctl.split_pane", return_value=(True, "ok", "%3")) as ms:
+                    r1 = router.execute("new_session", {"name": "s1", "tool": "codex", "cwd": td})
+                    self.assertTrue(r1["ok"])
+                    self.assertEqual(mc.call_args[1]["command_argv"], [fake_codex, "--sandbox", "danger-full-access", "--no-daemon"])
+
+                    r2 = router.execute("new_window", {"session": "s1", "tool": "codex", "cwd": td})
+                    self.assertTrue(r2["ok"])
+                    self.assertEqual(mw.call_args[1]["command_argv"], [fake_codex, "--sandbox", "danger-full-access", "--no-daemon"])
+
+                    r3 = router.execute("split_pane", {"target": "%2", "direction": "h", "tool": "claude", "cwd": td})
+                    self.assertTrue(r3["ok"])
+                    self.assertEqual(ms.call_args[1]["command_argv"], [fake_claude, "--model", "demo"])
+
+                    bad = router.execute("new_session", {"name": "s2", "tool": "agy", "cwd": td})
+                    self.assertFalse(bad["ok"])
+
+                with mock.patch.dict(os.environ, {"AI_PANEL_TOOL_LAUNCH_JSON": json.dumps({"codex": "codex --sandbox danger-full-access --no-daemon"})}), \
+                     mock.patch("scripts.ai_panel_agent.shutil.which", side_effect=lambda c: fake_codex if c == "codex" else None):
+                    ok_a, argv_a, err_a = agent._resolve_tool_argv("codex")
+                    self.assertTrue(ok_a, err_a)
+                    self.assertEqual(argv_a, [fake_codex, "--sandbox", "danger-full-access", "--no-daemon"])
+            finally:
+                store.close()
+
+    def test_perf_caches_dirty_writes_and_etag(self):
+        from ai_panel import hub as hub_mod, transcript
+        from ai_panel.daemon import MonitorDaemon
+        from scripts import ai_panel_agent as agent
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Transcript stat+tail256 cache hits unchanged files and invalidates on same-size overwrite.
+            fp = os.path.join(td, "agy_cache.jsonl")
+            row1 = {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>AAAA</USER_REQUEST>", "created_at": "2026-12-25T01:00:00Z"}
+            row2 = {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>BBBB</USER_REQUEST>", "created_at": "2026-12-25T01:00:00Z"}
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(row1) + "\n")
+            with mock.patch("ai_panel.transcript._find_agy_transcript", return_value=fp), \
+                 mock.patch("scripts.ai_panel_agent._find_agy_transcript", return_value=fp):
+                with mock.patch("ai_panel.transcript._read_jsonl_tail_lines", wraps=transcript._read_jsonl_tail_lines) as mr:
+                    r1 = transcript._parse_agy_transcript(td, limit=20)
+                    r2 = transcript._parse_agy_transcript(td, limit=20)
+                    self.assertEqual(r1["messages"][0]["text"], "AAAA")
+                    self.assertEqual(r2["messages"][0]["text"], "AAAA")
+                    self.assertEqual(mr.call_count, 1)
+                with open(fp, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(row2) + "\n")
+                r3 = transcript._parse_agy_transcript(td, limit=20)
+                a3 = agent._parse_agy_transcript(td, limit=20)
+                self.assertEqual(r3["messages"][0]["text"], "BBBB")
+                self.assertEqual(a3["messages"][0]["text"], "BBBB")
+
+            # 2) Daemon dirty-check skips redundant SQLite pane writes for unchanged idle panes.
+            db_p = os.path.join(td, "state.db")
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            cfg["socket_path"] = os.path.join(td, "ctrl.sock")
+            with mock.patch("ai_panel.daemon.get_db_path", return_value=db_p):
+                d = MonitorDaemon(cfg)
+            store = d.store
+            fake_panes = [{"pane_id": "%9", "session": "demo", "window_index": 1, "pane_index": 1, "target": "demo:1.1", "current_command": "codex", "title": "idle", "cwd": td, "pane_pid": 123, "dead": 0}]
+            try:
+                with mock.patch("ai_panel.tmux_ctl.list_panes", return_value=fake_panes), \
+                     mock.patch("ai_panel.tmux_ctl.list_process_tree", return_value=({}, {})), \
+                     mock.patch("ai_panel.tmux_ctl.capture_pane", return_value=(True, "ready >")), \
+                     mock.patch.object(store, "upsert_panes_batch", wraps=store.upsert_panes_batch) as mb:
+                    d.poll_once()
+                    self.assertEqual(mb.call_count, 1)
+                    d.poll_once()
+                    self.assertEqual(mb.call_count, 1)  # unchanged idle pane -> no write!
+
+                # 3) Hub skips redundant upsert_node when heartbeat metadata/counts unchanged within 30s.
+                with mock.patch.object(store, "upsert_node", wraps=store.upsert_node) as mn:
+                    h = hub_mod.NodeHub(store=store)
+                    pl = {"node_id": "n-perf", "hostname": "h1", "version": "0.3.5", "panes": [{"pane_id": "%1", "status": "idle", "tracked": True}]}
+                    h.heartbeat(pl, remote_ip="127.0.0.1")
+                    h.heartbeat(pl, remote_ip="127.0.0.1")
+                    self.assertEqual(mn.call_count, 1)
+            finally:
+                store.close()
+
+    def test_portability_doctor_and_github_updater(self):
+        import io
+        import tarfile
+        from ai_panel import config, updater
+
+        self.assertGreater(updater.parse_version("v0.4.0"), updater.parse_version("0.3.5"))
+        self.assertEqual(updater.parse_version("v0.3.5"), (0, 3, 5))
+
+        with tempfile.TemporaryDirectory() as td:
+            # which_tool discovers executables in ~/.local/bin even when omitted from PATH.
+            bin_dir = os.path.join(td, ".local", "bin")
+            os.makedirs(bin_dir)
+            fake_cli = os.path.join(bin_dir, "demo_mux_tool")
+            with open(fake_cli, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho ok\n")
+            os.chmod(fake_cli, 0o755)
+            with mock.patch("ai_panel.config.common_bin_dirs", return_value=[bin_dir]), \
+                 mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
+                self.assertEqual(config.which_tool("demo_mux_tool"), fake_cli)
+
+            # doctor runs cleanly and reports key environment checks.
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            rep = updater.run_doctor(cfg)
+            names = {c["name"] for c in rep["checks"]}
+            self.assertTrue({"python", "sqlite", "tmux", "ai_clis", "runtime", "web", "update"}.issubset(names))
+
+            # check_update compares GitHub release tag against local version.
+            fake_rel = {"tag_name": "v9.9.9", "html_url": "https://github.com/example/muxdesk/releases/tag/v9.9.9", "body": "notes"}
+            with mock.patch("ai_panel.updater._github_get_json", return_value=(True, fake_rel, "")), \
+                 mock.patch("ai_panel.updater.get_git_info", return_value={"is_git": False}):
+                chk = updater.check_update(cfg, force=True, root=td)
+                self.assertTrue(chk["has_update"])
+                self.assertEqual(chk["latest_version"], "9.9.9")
+                self.assertEqual(chk["mode"], "tarball")
+
+            # git dirty tree refuses overwrite cleanly.
+            with mock.patch("ai_panel.updater.get_git_info", return_value={"is_git": True, "git_available": True, "dirty": True, "dirty_count": 2, "sha": "abc"}):
+                res_dirty = updater.apply_update(cfg, restart=False, root=td)
+                self.assertFalse(res_dirty["ok"])
+                self.assertTrue(res_dirty.get("dirty"))
+
+            # tarball extractor blocks path traversal and overlay preserves runtime/.
+            bad_tar = os.path.join(td, "bad.tar.gz")
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="../escape.txt")
+                body = b"nope"
+                ti.size = len(body)
+                tf.addfile(ti, io.BytesIO(body))
+            ext_dir = os.path.join(td, "ext_bad")
+            os.makedirs(ext_dir)
+            ok_bad, _, _ = updater._safe_extract_tar(bad_tar, ext_dir)
+            self.assertFalse(ok_bad)
+
+            good_tar = os.path.join(td, "good.tar.gz")
+            with tarfile.open(good_tar, "w:gz") as tf:
+                body = b'__version__ = "9.9.9"\n'
+                ti = tarfile.TarInfo(name="pkg-1/ai_panel/__init__.py")
+                ti.size = len(body)
+                tf.addfile(ti, io.BytesIO(body))
+            ext_ok = os.path.join(td, "ext_ok")
+            os.makedirs(ext_ok)
+            ok_g, src_root, err_g = updater._safe_extract_tar(good_tar, ext_ok)
+            self.assertTrue(ok_g, err_g)
+            dst_root = os.path.join(td, "install_dst")
+            os.makedirs(os.path.join(dst_root, "runtime"))
+            with open(os.path.join(dst_root, "runtime", "config.json"), "w", encoding="utf-8") as f:
+                f.write('{"keep":true}')
+            updater._copy_overlay(src_root, dst_root)
+            self.assertEqual(updater.get_local_version(dst_root), "9.9.9")
+            self.assertTrue(os.path.isfile(os.path.join(dst_root, "runtime", "config.json")))
 
     def test_image_upload_validation_serving_and_remote_proxy(self):
         import base64
@@ -2273,6 +2604,189 @@ class TestAnsiSkillsHub(unittest.TestCase):
             "card-term-btn",
         ):
             self.assertIn(tok, html)
+
+    def test_v036_retention_stats_webhooks_quiet_hours(self):
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from ai_panel import notifier, transcript, web_static
+        from ai_panel.web import WebConsoleServer, hash_password
+
+        # 1. Quiet hours (overnight, same-day, error bypass)
+        cfg_qh = {"quiet_hours": {"enabled": True, "start": "23:00", "end": "08:00", "allow_errors": True}}
+        ts_night = time.mktime(time.strptime("2026-12-25 02:30:00", "%Y-%m-%d %H:%M:%S"))
+        ts_day = time.mktime(time.strptime("2026-12-25 14:30:00", "%Y-%m-%d %H:%M:%S"))
+        self.assertTrue(notifier.is_quiet_hours(cfg_qh, "done", now_ts=ts_night))
+        self.assertFalse(notifier.is_quiet_hours(cfg_qh, "error", now_ts=ts_night))
+        self.assertFalse(notifier.is_quiet_hours(cfg_qh, "done", now_ts=ts_day))
+        cfg_same = {"quiet_hours": {"enabled": True, "start": "12:00", "end": "13:00", "allow_errors": False}}
+        ts_noon = time.mktime(time.strptime("2026-12-25 12:15:00", "%Y-%m-%d %H:%M:%S"))
+        self.assertTrue(notifier.is_quiet_hours(cfg_same, "error", now_ts=ts_noon))
+
+        # 2. Webhook payload formats
+        pane_meta = {"session": "demo", "pane_id": "%1", "target": "demo:0.0", "tool": "claude"}
+        self.assertEqual(notifier.build_webhook_payload({"format": "text"}, "hi"), {"text": "hi"})
+        self.assertEqual(notifier.build_webhook_payload({"format": "slack"}, "hi")["mrkdwn"], True)
+        self.assertIn("content", notifier.build_webhook_payload({"format": "discord"}, "hi"))
+        tg = notifier.build_webhook_payload({"format": "telegram", "chat_id": "42"}, "hi")
+        self.assertEqual(tg["chat_id"], "42")
+        js = notifier.build_webhook_payload({"format": "json"}, "hi", pane=pane_meta, event_status="done", old_status="running", duration_sec=12.4)
+        self.assertEqual(js["event"], "done")
+        self.assertEqual(js["session"], "demo")
+        self.assertEqual(js["duration_sec"], 12)
+        bl = notifier.build_webhook_payload({"format": "blocks", "at_users": ["u1"]}, "hi")
+        self.assertEqual(bl["message"]["body"][1]["type"], "AT")
+
+        # 3. Store prune_old_data & get_stats_summary (SQLite 3.6.20 safe)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = StateStore(os.path.join(tmpdir, "state.db"))
+            now = time.time()
+            with store._lock:
+                store._conn.execute(
+                    "INSERT INTO events (ts, kind, session, pane_id, tool, old_status, new_status, source, message) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (now - 40 * 86400, "transition", "old", "%0", "claude", "running", "done", "poll", ""),
+                )
+                for i in range(6):
+                    store._conn.execute(
+                        "INSERT INTO events (ts, kind, session, pane_id, tool, old_status, new_status, source, message) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (now - i * 60, "transition", "s", "%1", "codex" if i % 2 else "claude", "running", "error" if i == 0 else "done", "poll", ""),
+                    )
+                store._conn.commit()
+            pruned = store.prune_old_data(max_events=4, events_days=30)
+            self.assertEqual(pruned, 3)  # 1 aged + 2 overflow
+            stats = store.get_stats_summary(days=7)
+            self.assertEqual(stats["total_events"], 4)
+            self.assertEqual(len(stats["daily"]), 7)
+            self.assertTrue(any(t["tool"] == "claude" for t in stats["by_tool"]))
+
+            # 4. Web endpoints: /api/stats, /api/search, prompt_templates prefs validation
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg, store, Notifier(cfg, store))
+            srv = WebConsoleServer(
+                {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
+                router,
+            )
+            srv.start()
+            base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPCookieProcessor(CookieJar()),
+            )
+            try:
+                login_req = urllib.request.Request(
+                    base + "/api/auth/login",
+                    data=json.dumps({"username": "admin", "password": "pw123"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(login_req, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+
+                with opener.open(base + "/api/stats?days=7", timeout=5) as r:
+                    d_stats = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(d_stats["ok"])
+                    self.assertEqual(d_stats["stats"]["total_events"], 4)
+
+                with mock.patch.object(router, "execute", return_value={"ok": True, "panes": [{"pane_id": "%1", "session": "s", "tool": "claude", "cwd": tmpdir, "pane_pid": 0}], "counts": {}}), \
+                     mock.patch.object(transcript, "search_transcripts", return_value=[{"remote_key": "local::%1", "node_id": "local", "pane_id": "%1", "session": "s", "tool": "claude", "role": "assistant", "ts": "", "snippet": "needle hit", "msg_offset": 0}]):
+                    with opener.open(base + "/api/search?q=needle", timeout=5) as r:
+                        d_srch = json.loads(r.read().decode("utf-8"))
+                        self.assertTrue(d_srch["ok"])
+                        self.assertEqual(len(d_srch["hits"]), 1)
+
+                prefs_req = urllib.request.Request(
+                    base + "/api/prefs",
+                    data=json.dumps({"prompt_templates": [{"id": "t1", "name": "Review", "text": "Check diff"}, {"name": "", "text": "drop"}, "bad"]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                    method="POST",
+                )
+                with opener.open(prefs_req, timeout=5) as r:
+                    d_pr = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(d_pr["ok"])
+                    self.assertEqual(len(d_pr["prefs"]["prompt_templates"]), 1)
+                    self.assertEqual(d_pr["prefs"]["prompt_templates"][0]["name"], "Review")
+            finally:
+                srv.stop()
+                store.close()
+
+        # 5. Frontend v0.3.6 bundle markers
+        html = web_static.load_app_html()
+        for tok in (
+            'id="tplModal"',
+            'id="statsModal"',
+            "mlBtw_",
+            "mlSetBtwBar(",
+            "async function sendHandoffToPane(",
+            "function attachHandoffDiff(",
+            "function openStatsModal(",
+            "function openTemplatesModal(",
+            "function updateTabTitleAndFavicon(",
+            "function toggleAsstFold(",
+            "function jumpToQuotedSource(",
+            "function switchInboxTab(",
+            "function markAllDoneRead(",
+            "function markPaneRead(",
+            "function isPaneUnread(",
+            "mlOptimisticMap",
+            "_mlHumanStatusLine",
+            "_mlMsgHtmlCache",
+            "async function mlRetryOpt(",
+            "function mlDismissOpt(",
+            "content-visibility: auto",
+            "contain: layout style paint",
+        ):
+            self.assertIn(tok, html)
+
+    def test_v036_pid_binding_if_sig_and_search_transcripts(self):
+        from ai_panel import tmux_ctl, transcript
+        from scripts import ai_panel_agent as agent
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. _find_open_jsonl_for_pid via mocked /proc fd readlink
+            fake_jsonl = os.path.join(tmpdir, ".claude", "projects", "p1", "11111111-2222-3333-4444-555555555555.jsonl")
+            os.makedirs(os.path.dirname(fake_jsonl), exist_ok=True)
+            with open(fake_jsonl, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": "hello magicword"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "world answer"}]}}) + "\n")
+
+            fake_procs = {100: ("bash", "bash"), 200: ("claude", "claude --resume 11111111-2222-3333-4444-555555555555")}
+            fake_children = {100: [200]}
+            with mock.patch.object(tmux_ctl, "list_process_tree", return_value=(fake_procs, fake_children)), \
+                 mock.patch("os.path.isdir", side_effect=lambda p: p == "/proc/200/fd"), \
+                 mock.patch("os.listdir", side_effect=lambda p: ["7"] if p == "/proc/200/fd" else []), \
+                 mock.patch("os.readlink", return_value=fake_jsonl):
+                self.assertEqual(transcript._find_open_jsonl_for_pid(100, "/.claude/projects/"), fake_jsonl)
+
+            # 2. argv --resume fallback when /proc fd yields no jsonl
+            with mock.patch.object(tmux_ctl, "list_process_tree", return_value=(fake_procs, fake_children)), \
+                 mock.patch("os.path.isdir", return_value=False), \
+                 mock.patch("glob.glob", return_value=[fake_jsonl]):
+                self.assertEqual(transcript._find_open_jsonl_for_pid(100, "/.claude/projects/"), fake_jsonl)
+
+            # 3. Hub if_sig -> unchanged: True & search_transcripts
+            with mock.patch.object(transcript, "_find_claude_jsonl", return_value=fake_jsonl):
+                r1 = transcript.read_transcript("claude", tmpdir, limit=20)
+                self.assertTrue(r1["ok"])
+                self.assertTrue(r1.get("sig"))
+                r2 = transcript.read_transcript("claude", tmpdir, limit=20, if_sig=r1["sig"])
+                self.assertTrue(r2["ok"])
+                self.assertTrue(r2.get("unchanged"))
+                hits = transcript.search_transcripts(
+                    [{"pane_id": "%9", "node_id": "local", "session": "s9", "tool": "claude", "cwd": tmpdir, "pane_pid": 0}],
+                    "magicword",
+                )
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0]["session"], "s9")
+
+            # 4. Agent if_sig -> unchanged: True
+            with mock.patch.object(agent, "_find_claude_jsonl", return_value=fake_jsonl):
+                a1 = agent.read_remote_transcript("claude", tmpdir, limit=20)
+                self.assertTrue(a1["ok"])
+                self.assertTrue(a1.get("sig"))
+                a2 = agent.read_remote_transcript("claude", tmpdir, limit=20, if_sig=a1["sig"])
+                self.assertTrue(a2["ok"])
+                self.assertTrue(a2.get("unchanged"))
 
 
 if __name__ == "__main__":

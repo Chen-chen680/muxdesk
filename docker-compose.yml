@@ -1,0 +1,13 @@
+services:
+  muxdesk:
+    build: .
+    container_name: muxdesk
+    restart: unless-stopped
+    ports:
+      - "8455:8455"
+    volumes:
+      - ./runtime:/data
+    environment:
+      - AI_PANEL_HOME=/data
+    # Note: to monitor host tmux sessions inside Docker, mount the host tmux socket
+    # or run MuxDesk directly on the host with deploy/muxdesk.service.

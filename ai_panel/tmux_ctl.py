@@ -1,5 +1,6 @@
 """tmux inspection, process tree scanning, safe text injection, and client helpers."""
 
+import os
 import subprocess
 import time
 import uuid
@@ -97,7 +98,7 @@ def list_process_tree() -> Tuple[Dict[int, Tuple[str, str]], Dict[int, List[int]
             ppid = int(parts[1])
         except ValueError:
             continue
-        comm = parts[2]
+        comm = os.path.basename(parts[2])
         args = parts[3] if len(parts) > 3 else comm
         procs[pid] = (comm, args)
         children.setdefault(ppid, []).append(pid)

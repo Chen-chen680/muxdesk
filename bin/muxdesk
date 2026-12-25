@@ -5,4 +5,32 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
-exec python3 -m ai_panel "$@"
+# Ensure common user/system bin dirs are discoverable even from cron/systemd/non-login shells.
+for d in "${HOME}/.local/bin" "${HOME}/.npm-global/bin" "${HOME}/.cargo/bin" "${HOME}/.bun/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
+  if [[ -d "${d}" && ":${PATH}:" != *":${d}:"* ]]; then
+    PATH="${PATH}:${d}"
+  fi
+done
+export PATH
+
+pick_python() {
+  local cand
+  for cand in "${AI_PANEL_PYTHON:-}" "${PROJECT_ROOT}/.venv/bin/python3" python3 python3.13 python3.12 python3.11 python3.10 python3.9 python3.8 python3.7 python; do
+    [[ -n "${cand}" ]] || continue
+    if command -v "${cand}" >/dev/null 2>&1 || [[ -x "${cand}" ]]; then
+      if "${cand}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 7) else 1)' >/dev/null 2>&1; then
+        printf '%s' "${cand}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+PY_BIN="$(pick_python || true)"
+if [[ -z "${PY_BIN}" ]]; then
+  echo "Error: Python 3.7+ is required (set AI_PANEL_PYTHON to specify an interpreter)." >&2
+  exit 1
+fi
+
+exec "${PY_BIN}" -m ai_panel "$@"

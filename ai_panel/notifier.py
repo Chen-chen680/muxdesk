@@ -49,6 +49,69 @@ def should_notify_transition(old_status: str, new_status: str) -> bool:
     return False
 
 
+def is_quiet_hours(cfg: Dict[str, Any], event_status: str = "", now_ts: Optional[float] = None) -> bool:
+    qh = cfg.get("quiet_hours") if isinstance(cfg.get("quiet_hours"), dict) else {}
+    if not qh.get("enabled"):
+        return False
+    if qh.get("allow_errors", True) and event_status in ("error", "stuck"):
+        return False
+    try:
+        sh, sm = [int(x) for x in str(qh.get("start", "23:00")).split(":", 1)]
+        eh, em = [int(x) for x in str(qh.get("end", "08:00")).split(":", 1)]
+    except (ValueError, TypeError):
+        return False
+    lt = time.localtime(now_ts if now_ts is not None else time.time())
+    cur = lt.tm_hour * 60 + lt.tm_min
+    start_m = sh * 60 + sm
+    end_m = eh * 60 + em
+    if start_m == end_m:
+        return False
+    if start_m < end_m:
+        return start_m <= cur < end_m
+    return cur >= start_m or cur < end_m
+
+
+def build_webhook_payload(
+    webhook_cfg: Dict[str, Any],
+    text: str,
+    pane: Optional[Dict[str, Any]] = None,
+    event_status: str = "",
+    old_status: str = "",
+    duration_sec: float = 0.0,
+) -> Dict[str, Any]:
+    fmt = str(webhook_cfg.get("format", "text")).strip().lower()
+    if fmt == "blocks":
+        body: List[Dict[str, Any]] = [{"type": "TEXT", "content": text}]
+        at_users = webhook_cfg.get("at_users") or []
+        if at_users:
+            body.append({"type": "AT", "atuserids": [str(u) for u in at_users]})
+        return {"message": {"body": body}}
+    if fmt == "slack":
+        return {"text": text, "mrkdwn": True}
+    if fmt == "discord":
+        return {"content": text[:1990]}
+    if fmt == "telegram":
+        return {
+            "chat_id": str(webhook_cfg.get("chat_id", "")),
+            "text": text[:4000],
+            "disable_web_page_preview": True,
+        }
+    if fmt == "json":
+        p = pane or {}
+        return {
+            "event": event_status,
+            "old_status": old_status,
+            "session": p.get("session", ""),
+            "pane_id": p.get("pane_id", ""),
+            "target": p.get("target", ""),
+            "tool": p.get("tool", ""),
+            "duration_sec": int(duration_sec),
+            "text": text,
+            "ts": time.time(),
+        }
+    return {"text": text}
+
+
 def build_notification_text(
     pane: Dict[str, Any],
     event_status: str,
@@ -94,6 +157,9 @@ class Notifier:
         pane_id = str(pane.get("pane_id", ""))
         if not force and self.store.is_muted(session, pane_id):
             logger.debug("suppressed muted notification for %s (%s)", session, pane_id)
+            return False
+        if not force and is_quiet_hours(self.cfg, event_status=event_status):
+            logger.debug("suppressed quiet-hours notification for %s %s", session, event_status)
             return False
 
         cooldown = float(self.cfg.get("notify_cooldown_sec", 60.0))
@@ -143,7 +209,7 @@ class Notifier:
         if webhook_cfg.get("enabled") and webhook_cfg.get("url"):
             t = threading.Thread(
                 target=self._send_webhook,
-                args=(dict(webhook_cfg), text),
+                args=(dict(webhook_cfg), text, dict(pane), event_status, old_status, duration_sec),
                 daemon=True,
             )
             t.start()
@@ -175,19 +241,21 @@ class Notifier:
         except OSError as exc:
             logger.warning("failed writing notifications.jsonl: %s", exc)
 
-    def _send_webhook(self, webhook_cfg: Dict[str, Any], text: str) -> None:
+    def _send_webhook(
+        self,
+        webhook_cfg: Dict[str, Any],
+        text: str,
+        pane: Optional[Dict[str, Any]] = None,
+        event_status: str = "",
+        old_status: str = "",
+        duration_sec: float = 0.0,
+    ) -> None:
         url = str(webhook_cfg.get("url", "")).strip()
         if not url:
             return
-        fmt = str(webhook_cfg.get("format", "text")).strip().lower()
-        if fmt == "blocks":
-            body: List[Dict[str, Any]] = [{"type": "TEXT", "content": text}]
-            at_users = webhook_cfg.get("at_users") or []
-            if at_users:
-                body.append({"type": "AT", "atuserids": [str(u) for u in at_users]})
-            payload: Dict[str, Any] = {"message": {"body": body}}
-        else:
-            payload = {"text": text}
+        payload = build_webhook_payload(
+            webhook_cfg, text, pane=pane, event_status=event_status, old_status=old_status, duration_sec=duration_sec
+        )
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             url,

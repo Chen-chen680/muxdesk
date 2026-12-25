@@ -142,7 +142,49 @@ function openNodesModal() {
     document.getElementById('a2aCmdBox').textContent =
       `# 列出全部机器上的可调用 Agent\n./bin/muxdesk a2a list\n# 同步调用远端会话并等待回复（替换节点名与会话名）\n./bin/muxdesk a2a ask "NODE_NAME::SESSION_NAME" "请帮我检查最新训练指标" --from "local::codex" --timeout 120\n# HTTP API 方式（任意语言 / 远端机器可用）\ncurl -sS --noproxy '*' -H "Authorization: Bearer ${agentToken}" ${hubUrl}/api/a2a/agents`;
     document.getElementById('nodesModal').classList.add('open');
+    checkSystemUpdate(false);
   });
+}
+async function checkSystemUpdate(force) {
+  const infoEl = document.getElementById('sysUpdateInfo');
+  const applyBtn = document.getElementById('sysApplyUpdBtn');
+  if (!infoEl) return;
+  infoEl.textContent = '检查中...';
+  const d = await apiGet('/api/update' + (force ? '?force=1' : ''));
+  if (!d || !d.ok) { infoEl.textContent = (d && d.error) || '检查失败'; return; }
+  const modeLbl = d.mode === 'git' ? `git · ${(d.git && d.git.branch) || d.branch} · ${(d.git && d.git.sha) || '-'}` : 'release 包';
+  let txt = `当前 v${d.current_version}（${modeLbl}）`;
+  if (d.online_checked && d.latest_version) {
+    txt += d.has_update ? ` · 发现新版本 v${d.latest_version}` : ` · 已是最新 Release`;
+  } else if (d.error) {
+    txt += ` · ${d.error}`;
+  }
+  if (d.git && d.git.dirty) txt += ` · 本地有 ${d.git.dirty_count} 个未提交改动`;
+  infoEl.textContent = txt;
+  if (applyBtn) {
+    applyBtn.disabled = !!(d.git && d.git.dirty);
+    applyBtn.textContent = d.mode === 'git' ? '拉取更新' : (d.has_update ? `升级 v${d.latest_version}` : '检查/升级');
+  }
+}
+async function applySystemUpdate() {
+  const btn = document.getElementById('sysApplyUpdBtn');
+  const infoEl = document.getElementById('sysUpdateInfo');
+  if (!confirm('将从 GitHub 拉取最新代码并在有变更时自动重启服务（不会覆盖 runtime/ 配置和数据），是否继续？')) return;
+  if (btn) { btn.disabled = true; btn.textContent = '更新中...'; }
+  if (infoEl) infoEl.textContent = '正在拉取 GitHub 更新...';
+  const d = await apiPostJson('/api/update', { restart: true });
+  if (btn) { btn.disabled = false; btn.textContent = '拉取更新'; }
+  if (!d || !d.ok) {
+    const err = (d && d.error) || '更新失败';
+    if (infoEl) infoEl.textContent = err;
+    toast(err, true);
+    return;
+  }
+  if (infoEl) infoEl.textContent = d.message || '更新完成';
+  toast(d.message || '更新完成');
+  if (d.changed && d.restarting) {
+    setTimeout(() => { if (typeof showReloadBanner === 'function') showReloadBanner('updated'); }, 2200);
+  }
 }
 async function upgradeAllOutdatedNodes() {
   const targets = nodes.filter(n => n.node_id !== 'local' && n.online && latestAgentVer && n.version && n.version !== latestAgentVer && n.version !== '0.1.0');
@@ -274,6 +316,7 @@ async function fetchPanes() {
   if (wc + ec > 0) { ib.style.display = 'inline-block'; ib.textContent = wc + ec; } else ib.style.display = 'none';
   if (selectedKey && !currentPane()) selectedKey = null;
   renderList(); updateDetailHeader(); updateMobileBackBadge();
+  if (typeof updateTabTitleAndFavicon === 'function') updateTabTitleAndFavicon(c);
   if (typeof syncMultiLayoutMeta === 'function') syncMultiLayoutMeta();
 }
 
@@ -830,7 +873,7 @@ function updateDetailHeader() {
   }
   if (!p) {
     empty.style.display = 'flex'; wrap.style.display = 'none';
-    const ap = document.getElementById('asidePrompts'); if (ap) ap.style.display = 'none';
+    renderPromptOutline();
     renderInteractivePrompt(null, '');
     return;
   }
@@ -845,6 +888,7 @@ function updateDetailHeader() {
   const mb = document.getElementById('muteBtn');
   mb.textContent = p.muted ? '取消静音' : '静音';
   mb.style.display = p.node_id === 'local' ? 'block' : 'none';
+  if (typeof syncBtwBanner === 'function') syncBtwBanner();
   renderSubwinBar();
 }
 
@@ -871,6 +915,7 @@ function switchTab(tab, fromSelect) {
     ipCard.classList.toggle('open', showIp);
   }
   if (!fromSelect && tab === 'tail') toggleKeypad(true);
+  if (typeof syncBtwBanner === 'function') syncBtwBanner();
   syncUrlHash();
   refreshActiveTab();
   setTimeout(updateJumpPill, 80);
@@ -911,14 +956,18 @@ function clearTermSearchState() {
   if (cnt) cnt.textContent = '0/0';
 }
 function openTermSearch() {
-  if (activeTab !== 'tail') switchTab('tail');
+  if (activeTab !== 'tail' && activeTab !== 'transcript') switchTab('transcript');
   termSearchOpen = true;
   const bar = document.getElementById('termSearchBar');
   const inp = document.getElementById('termSearchInput');
   const btn = document.getElementById('termFindBtn');
   if (bar) bar.classList.add('open');
   if (btn) btn.classList.add('btn-active');
-  if (inp) { inp.focus(); inp.select(); }
+  if (inp) {
+    inp.placeholder = activeTab === 'transcript' ? '查找对话内容...' : '查找终端文本...';
+    inp.focus();
+    inp.select();
+  }
   applyTermSearch(false);
 }
 function closeTermSearch() {
@@ -930,6 +979,9 @@ function closeTermSearch() {
   if (bar) bar.classList.remove('open');
   if (btn) btn.classList.remove('btn-active');
   if (pre && lastRenderedTailHtml) pre.innerHTML = lastRenderedTailHtml;
+  const tbox = document.getElementById('transcriptBox');
+  if (tbox) tbox.querySelectorAll('.msg-card.chat-hit').forEach(el => el.classList.remove('chat-hit', 'chat-hit-cur'));
+  chatSearchHits = [];
   clearTermSearchState();
 }
 function toggleTermSearch() {
@@ -985,18 +1037,55 @@ function updateTermSearchCurrent(shouldScroll) {
     try { cur.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) { cur.scrollIntoView(); }
   }
 }
+let chatSearchHits = [];
 function applyTermSearch(shouldScroll) {
   const inp = document.getElementById('termSearchInput');
-  const pre = document.getElementById('tailPre');
   termSearchQuery = inp ? inp.value : '';
+  const q = termSearchQuery.trim();
+  if (activeTab === 'transcript') {
+    const box = document.getElementById('transcriptBox');
+    const cnt = document.getElementById('termSearchCnt');
+    if (!box) return;
+    box.querySelectorAll('.msg-card.chat-hit').forEach(el => el.classList.remove('chat-hit', 'chat-hit-cur'));
+    chatSearchHits = [];
+    if (!q) { if (cnt) cnt.textContent = '0/0'; return; }
+    const ql = q.toLowerCase();
+    box.querySelectorAll('.msg-card').forEach(el => {
+      if ((el.textContent || '').toLowerCase().includes(ql)) {
+        el.classList.add('chat-hit');
+        chatSearchHits.push(el);
+      }
+    });
+    if (shouldScroll) termSearchIdx = 0;
+    if (termSearchIdx >= chatSearchHits.length) termSearchIdx = 0;
+    if (cnt) cnt.textContent = chatSearchHits.length ? `${termSearchIdx + 1}/${chatSearchHits.length}` : '0/0';
+    if (chatSearchHits.length) {
+      const cur = chatSearchHits[termSearchIdx];
+      cur.classList.add('chat-hit-cur');
+      if (shouldScroll) cur.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    return;
+  }
+  const pre = document.getElementById('tailPre');
   if (!pre) return;
   if (lastRenderedTailHtml) pre.innerHTML = lastRenderedTailHtml;
-  if (!termSearchQuery.trim()) { clearTermSearchState(); return; }
-  highlightTailDom(pre, termSearchQuery.trim());
+  if (!q) { clearTermSearchState(); return; }
+  highlightTailDom(pre, q);
   if (shouldScroll) termSearchIdx = 0;
   updateTermSearchCurrent(!!shouldScroll);
 }
 function stepTermSearch(delta) {
+  if (activeTab === 'transcript') {
+    if (!chatSearchHits.length) { applyTermSearch(true); return; }
+    chatSearchHits.forEach(el => el.classList.remove('chat-hit-cur'));
+    termSearchIdx = (termSearchIdx + delta + chatSearchHits.length) % chatSearchHits.length;
+    const cur = chatSearchHits[termSearchIdx];
+    cur.classList.add('chat-hit-cur');
+    cur.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const cnt = document.getElementById('termSearchCnt');
+    if (cnt) cnt.textContent = `${termSearchIdx + 1}/${chatSearchHits.length}`;
+    return;
+  }
   if (!termSearchMatches.length) { applyTermSearch(true); return; }
   termSearchIdx = (termSearchIdx + delta + termSearchMatches.length) % termSearchMatches.length;
   updateTermSearchCurrent(true);
@@ -1094,6 +1183,37 @@ function updateComposerQueuePill() {
   else { pill.style.display = 'none'; }
 }
 
+const lastTranscriptServerSigMap = {};
+const expandedAsstFolds = new Set();
+function toggleAsstFold(key, idx, btn) {
+  const shortEl = document.getElementById('am_s_' + idx);
+  const fullEl = document.getElementById('am_f_' + idx);
+  const open = fullEl && fullEl.style.display === 'none';
+  if (open) expandedAsstFolds.add(key);
+  else expandedAsstFolds.delete(key);
+  if (shortEl) shortEl.style.display = open ? 'none' : 'block';
+  if (fullEl) fullEl.style.display = open ? 'block' : 'none';
+  if (btn) btn.textContent = open ? '收起' : '展开全文';
+}
+function jumpToQuotedSource(needle) {
+  const q = String(needle || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!q || q.length < 4) return;
+  const box = document.getElementById('transcriptBox');
+  if (!box) return;
+  const cards = box.querySelectorAll('.msg-card:not(.user)');
+  for (let i = cards.length - 1; i >= 0; i--) {
+    const txt = (cards[i].textContent || '').replace(/\s+/g, ' ').toLowerCase();
+    if (txt.includes(q.slice(0, 60))) {
+      cards[i].scrollIntoView({ behavior: 'smooth', block: 'center' });
+      cards[i].classList.remove('jump-flash');
+      void cards[i].offsetWidth;
+      cards[i].classList.add('jump-flash');
+      return;
+    }
+  }
+  toast('未在当前已加载回复中找到原文', true);
+}
+
 async function fetchTranscript(manual) {
   const p = currentPane(); if (!p) return;
   if (!manual && transcriptBusy) return;
@@ -1104,12 +1224,16 @@ async function fetchTranscript(manual) {
   if (isNew) { actDetailsOpen = false; lastTranscriptUserMsgs = []; lastTranscriptPrompts = []; activePromptIdx = -1; lastPromptsSig = ''; renderPromptOutline(); box.innerHTML = `<div class="msg-card"><div class="skel" style="width:28%"></div><div class="skel" style="width:92%"></div><div class="skel" style="width:84%"></div><div class="skel" style="width:65%"></div></div>`; }
   let data = null;
   try {
-    const url = `/api/transcript?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}&limit=80`;
+    const prevSig = (!manual && !isNew && p.status !== 'running' && lastTranscriptServerSigMap[key]) ? lastTranscriptServerSigMap[key] : '';
+    const sigParam = prevSig ? `&if_sig=${encodeURIComponent(prevSig)}` : '';
+    const url = `/api/transcript?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}&limit=80${sigParam}`;
     data = await apiGet(url);
   } finally {
     if (seq === transcriptReqSeq) transcriptBusy = false;
   }
   if (!data || seq !== transcriptReqSeq || selectedKey !== key) return;
+  if (data.ok && data.unchanged) return;
+  if (data.ok && data.sig) lastTranscriptServerSigMap[key] = data.sig;
   if (!data.ok) { renderInteractivePrompt(null, key); box.innerHTML = `<div class="empty">${esc(data.error||'读取失败')}</div>`; return; }
   const msgs = data.messages || [];
   lastTranscriptUserMsgs = msgs.filter(m => m.role === 'user' && (m.text||'').trim()).map(m => m.text.trim()).slice(-20).reverse();
@@ -1178,10 +1302,12 @@ async function fetchTranscript(manual) {
   sessionKuDocs = _kus.reverse().slice(0, 20);
   if (rightPanelOpen && rightPanelTab === 'overview') renderRightOverview();
   renderPromptOutline();
-  // Clear optimistic user bubble once the real message appears or after 30s.
+  // Clear optimistic user bubble once the real message appears or after TTL (longer when queued/running).
+  const _rawLsLine = String((data.live_status && data.live_status.status_line) || '');
   if (optimisticMsg && optimisticMsg.key === key && optimisticMsg.state !== 'error') {
-    const matched = msgs.slice(-4).some(m => m.role === 'user' && (m.text||'').trim() === optimisticMsg.text.trim());
-    if (matched || (Date.now() - optimisticMsg.ts) > 30000) optimisticMsg = null;
+    const optTtl = (p.status === 'running' || /queued/i.test(_rawLsLine)) ? 180000 : 45000;
+    const matched = msgs.slice(-8).some(m => m.role === 'user' && (m.text||'').trim() === optimisticMsg.text.trim());
+    if (matched || (Date.now() - optimisticMsg.ts) > optTtl) optimisticMsg = null;
   }
   const act = data.live_activity || null;
   lastLiveActivity = act;
@@ -1252,24 +1378,47 @@ async function fetchTranscript(manual) {
       toolHtml = `<details class="tool-fold" data-tf-key="${esc(tfKey)}" ontoggle="onToolFoldToggle(this)"${tfOpen}><summary>已调用 ${tcnt} 个工具</summary><div class="tool-list">${m.tools.map(t => `<div title="${esc(t)}">${esc(t)}</div>`).join('')}</div></details>`;
     }
     const longUser = isUser && (m.text||'').length > 280;
-    const bodyHtml = m.text ? renderMarkdownRich(m.text, true) : '';
+    const rawText = m.text || '';
+    const lineCount = rawText ? rawText.split('\n').length : 0;
+    const longAsst = !isUser && (rawText.length > 3600 || lineCount > 90);
+    const bodyHtml = rawText ? renderMarkdownRich(rawText, true) : '';
     let foldPreview = '';
     let ufKey = '';
     let ufOpen = false;
     if (longUser) {
-      ufKey = `${m.ts || idx}|${(m.text || '').length}|${(m.text || '').slice(0, 40)}`;
+      ufKey = `${m.ts || idx}|${rawText.length}|${rawText.slice(0, 40)}`;
       ufOpen = expandedUserFolds.has(ufKey);
-      foldPreview = m.text.slice(0, 220);
+      foldPreview = rawText.slice(0, 220);
       const fenceCnt = (foldPreview.match(/```/g) || []).length;
       if (fenceCnt % 2 === 1) foldPreview += '\n```';
       else foldPreview += '…';
     }
-    const wrappedBody = longUser
-      ? `<div id="um_s_${idx}" class="md-view"${ufOpen ? ' style="display:none"' : ''}>${renderMarkdownRich(foldPreview, true)}</div><div id="um_f_${idx}" class="md-view"${ufOpen ? '' : ' style="display:none"'}>${bodyHtml}</div><button class="user-fold-btn" data-uf-key="${esc(ufKey)}" onclick="toggleUserFold(${idx},this)">${ufOpen ? '收起' : '展开'}</button>`
-      : (bodyHtml ? `<div class="md-view">${bodyHtml}</div>` : '');
-    const favActive = isBookmarked(p.remote_key, m.text || '');
-    const favBtn = m.text ? `<button class="msg-copy msg-fav${favActive?' active':''}" onclick="toggleMsgBookmark(${mid},'${esc(m.role)}','${esc(m.ts||'')}',this)" title="${favActive?'取消收藏':'收藏此条消息'}">${favActive?'★ 已收藏':'☆ 收藏'}</button>` : '';
-    const footHtml = m.text ? `<div class="msg-foot">${ts ? `<span>${esc(ts)}</span>` : ''}${favBtn}<button class="msg-copy" onclick="copyText(msgCopyStore[${mid}],'已复制')">复制</button></div>` : '';
+    let wrappedBody = '';
+    if (longUser) {
+      wrappedBody = `<div id="um_s_${idx}" class="md-view"${ufOpen ? ' style="display:none"' : ''}>${renderMarkdownRich(foldPreview, true)}</div><div id="um_f_${idx}" class="md-view"${ufOpen ? '' : ' style="display:none"'}>${bodyHtml}</div><button class="user-fold-btn" data-uf-key="${esc(ufKey)}" onclick="toggleUserFold(${idx},this)">${ufOpen ? '收起' : '展开'}</button>`;
+    } else if (longAsst) {
+      const afKey = `${m.ts || idx}|${rawText.length}|${rawText.slice(0, 32)}`;
+      const afOpen = expandedAsstFolds.has(afKey) || idx === msgs.length - 1;
+      let aPrev = rawText.split('\n').slice(0, 36).join('\n').slice(0, 1400);
+      if (((aPrev.match(/```/g) || []).length) % 2 === 1) aPrev += '\n```';
+      else aPrev += '\n\n…';
+      wrappedBody = `<div class="asst-fold-bar"><span>长回复（${rawText.length} 字 · ${lineCount} 行）</span><button type="button" class="user-fold-btn" style="margin:0" onclick="toggleAsstFold('${esc(afKey)}',${idx},this)">${afOpen ? '收起' : '展开全文'}</button></div>`
+        + `<div id="am_s_${idx}" class="md-view"${afOpen ? ' style="display:none"' : ''}>${renderMarkdownRich(aPrev, true)}</div>`
+        + `<div id="am_f_${idx}" class="md-view"${afOpen ? '' : ' style="display:none"'}>${bodyHtml}</div>`;
+    } else {
+      wrappedBody = bodyHtml ? `<div class="md-view">${bodyHtml}</div>` : '';
+    }
+    let quoteJumpHtml = '';
+    if (isUser && rawText) {
+      const qm = rawText.match(/^>\s+(.{6,120})/m);
+      if (qm) {
+        const qSafe = esc(qm[1].replace(/['"\\`\r\n]/g, ' ').trim());
+        quoteJumpHtml = `<button type="button" class="quote-jump-btn" onclick="jumpToQuotedSource('${qSafe}')" title="跳转回被引用的原回复">↗ 定位原文</button>`;
+      }
+    }
+    const favActive = isBookmarked(p.remote_key, rawText);
+    const favBtn = rawText ? `<button class="msg-copy msg-fav${favActive?' active':''}" onclick="toggleMsgBookmark(${mid},'${esc(m.role)}','${esc(m.ts||'')}',this)" title="${favActive?'取消收藏':'收藏此条消息'}">${favActive?'★ 已收藏':'☆ 收藏'}</button>` : '';
+    const footHtml = rawText ? `<div class="msg-foot">${ts ? `<span>${esc(ts)}</span>` : ''}${quoteJumpHtml}${favBtn}<button class="msg-copy" onclick="copyText(msgCopyStore[${mid}],'已复制')">复制</button></div>` : '';
     const msgIdAttr = isUser ? ` id="umsg_${idx}" data-msg-idx="${idx}"` : '';
     let userImgsHtml = '';
     if (isUser && m.text) {
@@ -1306,7 +1455,10 @@ async function fetchTranscript(manual) {
 
   let actHtml = '';
   const isActuallyRunning = p.status === 'running' || p.status === 'waiting_input' || optActive;
-  const statusLine = (ls && ls.status_line) ? ls.status_line : '';
+  const rawStatusLine = (ls && ls.status_line) ? ls.status_line : '';
+  const statusLine = /press\s+up\s+to\s+edit\s+queued|queued\s+messages?/i.test(rawStatusLine)
+    ? (optActive ? `排队中 · ${String(optimisticMsg.text || '').replace(/\s+/g, ' ').trim().slice(0, 64)}` : '有排队消息等待处理（终端按 ↑ 可编辑）')
+    : rawStatusLine;
   const previewLines = (ls && Array.isArray(ls.live_preview)) ? ls.live_preview : [];
   const thinkingTxt = (isActuallyRunning && act && act.thinking) ? act.thinking : '';
   if (isActuallyRunning || (act && act.tool_count > 0) || statusLine) {
@@ -1372,28 +1524,24 @@ async function fetchTranscript(manual) {
 }
 
 function togglePromptsPanel() {
-  promptsPanelOpen = !promptsPanelOpen;
-  try { localStorage.setItem('ai_panel_prompts_open', promptsPanelOpen ? '1' : '0'); } catch (_) {}
-  if (typeof syncPrefsPatch === 'function') syncPrefsPatch({ prompts_open: promptsPanelOpen ? 1 : 0 });
-  lastPromptsSig = '';
-  renderPromptOutline();
+  if (rightPanelOpen && rightPanelTab === 'prompts') closeRightPanel();
+  else openRightPanel('prompts');
 }
 function renderPromptOutline(fromSearch) {
-  const wrap = document.getElementById('asidePrompts');
   const list = document.getElementById('promptList');
   const cnt = document.getElementById('promptCount');
-  const chev = document.getElementById('promptChev');
-  if (!wrap || !list || !cnt || !chev) return;
+  if (!list || !cnt) return;
   const p = currentPane();
-  if (!p) { wrap.style.display = 'none'; return; }
-  wrap.style.display = 'flex';
-  wrap.classList.toggle('collapsed', !promptsPanelOpen);
-  chev.textContent = promptsPanelOpen ? '▾' : '▸';
+  if (!p) {
+    cnt.textContent = '0';
+    list.innerHTML = '<div class="aside-prompts-empty">请选择一个会话以查看提问记录</div>';
+    return;
+  }
   const qEl = document.getElementById('promptSearchInput');
   const q = qEl ? qEl.value.trim().toLowerCase() : '';
   const visible = q ? lastTranscriptPrompts.filter(x => (x.text || '').toLowerCase().includes(q)) : lastTranscriptPrompts;
   cnt.textContent = q ? `${visible.length}/${lastTranscriptPrompts.length}` : String(lastTranscriptPrompts.length);
-  const sig = `${p.remote_key}|${promptsPanelOpen?1:0}|${q}|${visible.map(x => `${x.idx}:${x.text.length}:${x.text.slice(0,16)}`).join('|')}`;
+  const sig = `${p.remote_key}|${q}|${visible.map(x => `${x.idx}:${x.text.length}:${x.text.slice(0,16)}`).join('|')}`;
   if (!fromSearch && sig === lastPromptsSig) { renderPromptOutlineActive(); return; }
   lastPromptsSig = sig;
   if (!visible.length) {
@@ -1419,7 +1567,10 @@ function jumpToPrompt(idx) {
   activePromptIdx = idx;
   forceTailBottom = false;
   renderPromptOutlineActive();
-  if (window.innerWidth <= 860) document.body.classList.add('mobile-detail');
+  if (window.innerWidth <= 860) {
+    if (rightPanelOpen) closeRightPanel();
+    document.body.classList.add('mobile-detail');
+  }
   if (activeTab !== 'transcript') {
     pendingJumpIdx = idx;
     switchTab('transcript');
@@ -1638,12 +1789,16 @@ function _syncRightPanelClasses() {
   const btn = document.getElementById('rightPanelToggleBtn');
   if (btn) btn.classList.toggle('btn-active', rightPanelOpen);
   const tOv = document.getElementById('rpTabOverview');
+  const tPr = document.getElementById('rpTabPrompts');
   const tRd = document.getElementById('rpTabReader');
   if (tOv) tOv.classList.toggle('active', rightPanelTab === 'overview');
+  if (tPr) tPr.classList.toggle('active', rightPanelTab === 'prompts');
   if (tRd) tRd.classList.toggle('active', rightPanelTab === 'reader');
   const ovB = document.getElementById('rpOverviewBody');
+  const prB = document.getElementById('rpPromptsBody');
   const rdB = document.getElementById('rpReaderBody');
-  if (ovB) ovB.style.display = rightPanelTab === 'overview' ? 'flex' : 'none';
+  if (ovB) ovB.style.display = rightPanelTab === 'overview' ? 'block' : 'none';
+  if (prB) prB.style.display = rightPanelTab === 'prompts' ? 'flex' : 'none';
   if (rdB) rdB.style.display = rightPanelTab === 'reader' ? 'flex' : 'none';
   const wb = document.getElementById('rpWideBtn');
   if (wb) wb.textContent = rightPanelWide ? '还原' : '加宽';
@@ -1651,12 +1806,13 @@ function _syncRightPanelClasses() {
 function openRightPanel(tab) {
   const wasOpen = rightPanelOpen;
   rightPanelOpen = true;
-  if (tab === 'overview' || tab === 'reader') rightPanelTab = tab;
+  if (tab === 'overview' || tab === 'prompts' || tab === 'reader') rightPanelTab = tab;
   try { localStorage.setItem('aip_rp_open', '1'); } catch (_) {}
   _syncRightPanelClasses();
   if (!wasOpen && typeof mobPushLayer === 'function') mobPushLayer('reader');
   if (typeof syncMobNavUI === 'function') syncMobNavUI();
   if (rightPanelTab === 'overview') renderRightOverview();
+  else if (rightPanelTab === 'prompts') renderPromptOutline();
 }
 function closeRightPanel() {
   const wasOpen = rightPanelOpen;
@@ -1673,9 +1829,10 @@ function toggleRightPanel() {
   else openRightPanel('overview');
 }
 function switchRightTab(tab) {
-  rightPanelTab = tab === 'reader' ? 'reader' : 'overview';
+  rightPanelTab = (tab === 'reader' || tab === 'prompts') ? tab : 'overview';
   _syncRightPanelClasses();
   if (rightPanelTab === 'overview') renderRightOverview();
+  else if (rightPanelTab === 'prompts') renderPromptOutline();
 }
 function toggleRightWide() {
   rightPanelWide = !rightPanelWide;
@@ -1716,11 +1873,14 @@ function renderRightFileTabs() {
   if (!bar) return;
   if (!rpOpenTabs.length) { bar.style.display = 'none'; bar.innerHTML = ''; return; }
   bar.style.display = 'flex';
+  const curP = currentPane();
+  const curRk = curP ? curP.remote_key : '';
   const tabsHtml = rpOpenTabs.map((t, i) => {
     const b = _rpTabBadge(t);
     const act = t.tabKey === rpActiveTabKey ? ' active' : '';
-    return `<div class="rp-ftab${act}" title="${esc(t.path || t.title)}">
-      <button type="button" class="rp-ftab-btn" onclick="activateRightFileTab(${i})"><span class="ft-badge ${b.cls}">${esc(b.tag)}</span><span class="rp-ftab-lbl">${esc(t.title)}</span></button>
+    const sessBadge = (t.ownerKey && curRk && t.ownerKey !== curRk && t.ownerSession) ? `<span class="rp-ftab-sess" title="来自会话 ${esc(t.ownerSession)}">${esc(t.ownerSession.slice(0, 10))}</span>` : '';
+    return `<div class="rp-ftab${act}" title="${esc((t.ownerSession ? '[' + t.ownerSession + '] ' : '') + (t.path || t.title))}">
+      <button type="button" class="rp-ftab-btn" onclick="activateRightFileTab(${i})"><span class="ft-badge ${b.cls}">${esc(b.tag)}</span>${sessBadge}<span class="rp-ftab-lbl">${esc(t.title)}</span></button>
       <button type="button" class="rp-ftab-x" onclick="closeRightFileTab(${i},event)" title="关闭此标签">×</button>
     </div>`;
   }).join('');
@@ -1793,6 +1953,8 @@ function _showInRightReader(opts) {
     lineStart: Number(opts.lineStart) || 0,
     lineEnd: Number(opts.lineEnd) || 0,
     savedView: opts.savedView || '',
+    ownerKey: (currentPane() && currentPane().remote_key) || '',
+    ownerSession: (currentPane() && currentPane().session) || '',
   };
   const exIdx = rpOpenTabs.findIndex(x => x.tabKey === tabKey);
   if (exIdx >= 0) {
@@ -2297,6 +2459,39 @@ function toggleMdRaw() { mdShowRaw = !mdShowRaw; document.getElementById('mdRend
 function copyMdRaw() { copyText(lastMdRaw, '已复制 Markdown'); }
 
 const inboxDrafts = {};
+let inboxActiveTab = 'urgent';
+function isPaneUnread(p) {
+  if (!p) return false;
+  const rk = p.remote_key || `${p.node_id || 'local'}::${p.pane_id}`;
+  return !!(unreadPanesMap[rk] && rk !== selectedKey);
+}
+function markPaneRead(rk) {
+  if (!rk) return;
+  if (unreadPanesMap[rk]) delete unreadPanesMap[rk];
+  const p = allSessionPanes.find(x => (x.remote_key || `${x.node_id || 'local'}::${x.pane_id}`) === rk);
+  if (p) {
+    seenPaneSigMap[rk] = `${p.status}|${p.last_output_hash || ''}|${String(p.last_summary || '').slice(-32)}`;
+    _saveSeenMap();
+  }
+  if (typeof renderList === 'function') renderList();
+}
+function switchInboxTab(tab) {
+  inboxActiveTab = tab === 'done' ? 'done' : 'urgent';
+  const uBtn = document.getElementById('inboxTabUrgent');
+  const dBtn = document.getElementById('inboxTabDone');
+  if (uBtn) uBtn.classList.toggle('btn-active', inboxActiveTab === 'urgent');
+  if (dBtn) dBtn.classList.toggle('btn-active', inboxActiveTab === 'done');
+  openInboxModal();
+}
+function markAllDoneRead() {
+  let cnt = 0;
+  allSessionPanes.forEach(p => {
+    if (p.status === 'done' && isPaneUnread(p)) { markPaneRead(p.remote_key); cnt++; }
+  });
+  if (typeof renderList === 'function') renderList();
+  toast(cnt ? `已将 ${cnt} 个已完工会话标记为已读` : '暂无已完工会话');
+  openInboxModal();
+}
 function onInboxDraftInput(rk, val) { inboxDrafts[rk] = val; }
 function onInboxKeydown(ev, n, p, id, rk) {
   if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); inboxSend(n, p, id, rk); }
@@ -2305,6 +2500,21 @@ async function openInboxModal() {
   document.getElementById('inboxModal').classList.add('open');
   const body = document.getElementById('inboxBody');
   const urgent = allSessionPanes.filter(p => p.status === 'waiting_input' || p.status === 'error');
+  const doneUnread = allSessionPanes.filter(p => p.status === 'done' && (typeof isPaneUnread === 'function' ? isPaneUnread(p) : true));
+  const uc = document.getElementById('inboxUrgentCnt'); if (uc) uc.textContent = String(urgent.length);
+  const dc = document.getElementById('inboxDoneCnt'); if (dc) dc.textContent = String(doneUnread.length);
+  const mb = document.getElementById('inboxMarkAllBtn'); if (mb) mb.style.display = (inboxActiveTab === 'done' && doneUnread.length) ? 'inline-flex' : 'none';
+  if (inboxActiveTab === 'done') {
+    if (!doneUnread.length) { body.innerHTML = '<div class="empty" style="padding:36px">所有已完工会话均已查阅</div>'; return; }
+    body.innerHTML = doneUnread.map(p => {
+      const sum = String(p.last_summary || '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').trim().slice(-320);
+      return `<div class="inbox-card">
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap"><div class="row"><span class="badge done">已完成</span><b>${esc(p.session)}</b><span class="node-tag${p.node_id!=='local'?' remote':''}">${esc(p.node_id)}</span><span class="tool-tag">${esc(p.tool)}</span></div><div class="row" style="gap:6px"><button class="btn btn-sm" onclick="markPaneRead('${esc(p.remote_key)}');openInboxModal()">标记已读</button><button class="btn btn-sm btn-primary" onclick="closeModals();selectPane('${esc(p.remote_key)}')">打开</button></div></div>
+        <div class="inbox-pre" style="white-space:pre-wrap">${esc(sum || p.title || '任务已完成')}</div>
+      </div>`;
+    }).join('');
+    return;
+  }
   if (!urgent.length) { body.innerHTML = '<div class="empty" style="padding:36px">当前所有节点均无待审批或异常会话</div>'; return; }
   body.innerHTML = '<div style="color:var(--muted);padding:12px">加载上下文...</div>';
   const cards = await Promise.all(urgent.map(async p => {

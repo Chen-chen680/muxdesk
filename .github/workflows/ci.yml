@@ -22,5 +22,25 @@ jobs:
         run: python3 -m compileall -q ai_panel scripts tests
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -q
-      - name: Verify Hub / Agent parity
-        run: python3 scripts/check_agent_parity.py
+      - name: Verify Hub / Agent parity & shared blocks
+        run: |
+          python3 scripts/check_agent_parity.py
+          python3 scripts/sync_agent_shared.py --check
+
+  js-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Check JS syntax & CSS braces
+        run: |
+          for f in ai_panel/web_assets/js/*.js; do
+            node --check "$f"
+          done
+          python3 -c '
+          s = open("ai_panel/web_assets/styles.css", encoding="utf-8").read()
+          assert s.count("{") == s.count("}"), (s.count("{"), s.count("}"))
+          print("CSS BRACES OK:", s.count("{"))
+          '

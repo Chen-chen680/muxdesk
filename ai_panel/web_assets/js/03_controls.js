@@ -1085,9 +1085,14 @@ sendTa.addEventListener('input', () => {
   autoSizeComposer();
   updateAutocomplete();
   if (selectedKey && typeof syncPasteChips === 'function') syncPasteChips(selectedKey, sendTa, 'sendPasteStrip');
-  clearTimeout(draftSaveTimer);
   const rk = selectedKey, val = sendTa.value;
-  draftSaveTimer = setTimeout(() => { saveComposerDraft(rk, val); renderList(); }, 200);
+  if (rk) {
+    if (val.trim()) composerDrafts[rk] = val.slice(0, 16000);
+    else delete composerDrafts[rk];
+    if (typeof syncDraftInputsForKey === 'function') syncDraftInputsForKey(rk, val, sendTa);
+  }
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => { saveComposerDraft(rk, val, sendTa); renderList(); }, 180);
 });
 /* ---- Composer image paste / drag-drop / pick / copy / lightbox ---- */
 const _MAX_PENDING_IMGS = 4;

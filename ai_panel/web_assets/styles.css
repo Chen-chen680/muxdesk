@@ -1677,7 +1677,12 @@
     padding: 8px 12px; border-bottom: 1px solid var(--border); cursor: pointer;
     display: flex; justify-content: space-between; gap: 10px; align-items: center; font-size: 12.5px;
   }
-  .ac-item:hover { background: var(--card-hover); }
+  .ac-item:hover, .ac-item.active { background: var(--card-hover); }
+  .ac-pop.ml-ac-pop {
+    position: fixed; bottom: auto; left: 0; top: 0; transform: none;
+    width: 320px; max-width: calc(100vw - 20px); max-height: 220px;
+    z-index: 95; margin-bottom: 0;
+  }
   .ac-cmd { color: var(--heading); font-family: ui-monospace, monospace; font-weight: 600; flex-shrink: 0; }
   .ac-desc { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -2975,7 +2980,7 @@
   .ml-body {
     display: block; flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden;
     padding: 8px 10px; font-size: 12.5px; line-height: 1.55;
-    contain: layout style paint; overflow-anchor: auto;
+    contain: layout style paint; overflow-anchor: none; overscroll-behavior: contain; scroll-behavior: auto;
   }
   .ml-body.ml-empty {
     display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 20px;
@@ -2988,7 +2993,6 @@
     display: block; margin: 0 0 8px; padding: 8px 10px; border-radius: 8px;
     border: 1px solid var(--border); box-sizing: border-box;
     max-width: 100%; overflow-wrap: anywhere; word-break: break-word;
-    content-visibility: auto; contain-intrinsic-size: auto 96px;
   }
   .ml-msg.optimistic { border-style: dashed; border-color: var(--accent); opacity: .92; }
   .ml-msg.optimistic.is-err { border-color: var(--err); opacity: 1; }

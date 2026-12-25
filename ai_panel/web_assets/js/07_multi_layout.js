@@ -253,9 +253,24 @@ function _syncMultiModeUI() {
   const noSel = document.getElementById('noSelect');
   if (wrap) wrap.style.display = multiLayoutActive ? 'flex' : 'none';
   if (multiLayoutActive) {
+    if (typeof selectedKey === 'string' && selectedKey) {
+      const ta = document.getElementById('sendText');
+      if (ta && typeof saveComposerDraft === 'function') saveComposerDraft(selectedKey, ta.value, ta);
+    }
     if (detail) detail.style.display = 'none';
     if (noSel) noSel.style.display = 'none';
   } else {
+    if (typeof mlCloseAc === 'function') mlCloseAc();
+    if (typeof selectedKey === 'string' && selectedKey) {
+      const ta = document.getElementById('sendText');
+      if (ta && typeof loadComposerDraft === 'function') {
+        const dVal = loadComposerDraft(selectedKey);
+        if (ta.value !== dVal) ta.value = dVal;
+        if (typeof autoSizeComposer === 'function') autoSizeComposer();
+        if (typeof syncPasteChips === 'function') syncPasteChips(selectedKey, ta, 'sendPasteStrip');
+      }
+      if (typeof renderImgAttachStrip === 'function') renderImgAttachStrip();
+    }
     updateDetailHeader();
   }
   renderWsTabBar();
@@ -822,7 +837,7 @@ async function mlSendKey(idx, keyName) {
   const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
   if (!p) return;
   await apiCmd('send_key', { target: p.pane_id, key: keyName }, p.node_id, true);
-  setTimeout(() => { mlRefreshSlot(idx, true); fetchPanes(); }, 350);
+  setTimeout(() => { mlRefreshSlot(idx, false); fetchPanes(); }, 350);
 }
 function mlOpenModelForSlot(idx, ev) {
   if (ev) ev.stopPropagation();
@@ -928,6 +943,8 @@ function mlAssignSlot(idx, key) {
   lay.slots[idx].key = key || '';
   if (key) ensureWsTab(key);
   mlFocusedSlot = idx;
+  // Clear stale popup when swapping/clearing slot.
+  if (typeof mlCloseAc === 'function') mlCloseAc();
   const rt = mlRuntime[idx];
   if (rt) { rt.reqSeq++; rt.busy = false; rt.sig = ''; rt.serverSig = ''; rt.lastData = null; rt.renderedKeys = []; rt.lastDraft = ''; }
   _mlSaveState();
@@ -1077,23 +1094,175 @@ function _mlAutoSizeEl(el) {
   el.style.height = targetH + 'px';
 }
 
+const mlSkillCache = {}; // remote_key -> { commands, skills, ts, loading }
+let mlAcState = { open: false, slotIdx: -1, items: [], activeIdx: 0 };
+
+function _mlBuiltinCmds(tool) {
+  const t = String(tool || '').toLowerCase();
+  const base = [
+    { inv: '/btw', desc: '旁路提问（不污染主上下文）', mode: 'web' },
+    { inv: '/model', desc: '切换模型与思考强度', mode: 'web' },
+    { inv: '/status', desc: '查看会话状态与用量', mode: 'web' },
+    { inv: '/help', desc: '查看 CLI 帮助命令', mode: 'term' },
+    { inv: '/skills', desc: '查看可用 Skills', mode: 'web' },
+    { inv: '/clear', desc: '清空当前对话上下文', mode: 'term' },
+    { inv: '/compact', desc: '压缩上下文', mode: 'term' },
+  ];
+  if (t === 'codex') base.splice(1, 0, { inv: '/side', desc: 'Codex 旁路提问', mode: 'web' });
+  if (t === 'agy' || t === 'claude') base.push({ inv: '/artifact', desc: '浏览产物与计划', mode: 'web' });
+  if (t === 'claude' || t === 'codex' || t === 'agy') base.push({ inv: '/effort', desc: '调整推理强度', mode: 'web' });
+  if (t === 'claude' || t === 'codex') base.push({ inv: '/usage', desc: '查看用量与周额度', mode: 'web' });
+  return base;
+}
+
+async function _mlEnsureSkillsLoaded(p, slotIdx, el) {
+  if (!p || !p.remote_key) return;
+  const cached = mlSkillCache[p.remote_key];
+  if (cached && (cached.loading || (Date.now() - cached.ts) < 300000)) return;
+  mlSkillCache[p.remote_key] = {
+    commands: (cached && cached.commands) || [],
+    skills: (cached && cached.skills) || [],
+    ts: cached ? cached.ts : 0,
+    loading: true,
+  };
+  const d = await apiGet(`/api/skills?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&cwd=${encodeURIComponent(p.cwd || '')}`);
+  if (d && d.ok) {
+    mlSkillCache[p.remote_key] = {
+      commands: Array.isArray(d.commands) ? d.commands.map(c => ({ inv: c.cmd, desc: c.desc || '', usage: c.usage || '', mode: c.mode || '' })) : [],
+      skills: Array.isArray(d.skills) ? d.skills.map(s => ({ inv: s.invoke, desc: s.desc || '', usage: '', mode: '' })) : [],
+      ts: Date.now(),
+      loading: false,
+    };
+    if (mlAcState.open && mlAcState.slotIdx === slotIdx && el) mlUpdateAc(slotIdx, el);
+  } else {
+    mlSkillCache[p.remote_key].loading = false;
+  }
+}
+
+function mlCloseAc() {
+  mlAcState.open = false;
+  mlAcState.slotIdx = -1;
+  mlAcState.items = [];
+  mlAcState.activeIdx = 0;
+  const pop = document.getElementById('mlAcPop');
+  if (pop) pop.classList.remove('open');
+}
+
+function _mlPositionAc(pop, el) {
+  if (!pop || !el) return;
+  const r = el.getBoundingClientRect();
+  const pw = Math.min(360, Math.max(240, r.width + 44), window.innerWidth - 20);
+  let left = r.left;
+  if (left + pw > window.innerWidth - 10) left = Math.max(10, window.innerWidth - pw - 10);
+  const ph = Math.min(220, pop.scrollHeight || 180);
+  let top = r.top - ph - 6;
+  if (top < 10) top = Math.min(window.innerHeight - ph - 10, r.bottom + 6);
+  pop.style.width = pw + 'px';
+  pop.style.left = left + 'px';
+  pop.style.top = Math.max(10, top) + 'px';
+}
+
+function _mlRenderAc() {
+  const pop = document.getElementById('mlAcPop');
+  if (!pop || !mlAcState.open) return;
+  pop.innerHTML = mlAcState.items.map((it, i) =>
+    `<div class="ac-item${i === mlAcState.activeIdx ? ' active' : ''}" onmousedown="event.preventDefault();mlPickAcItem(${i})"><span class="ac-cmd">${esc(it.inv)}${(it.mode && typeof _skModeBadge === 'function') ? _skModeBadge(it.mode, it.inv) : ''}</span><span class="ac-desc">${esc(it.desc || '')}</span></div>`
+  ).join('');
+  const act = pop.querySelector('.ac-item.active');
+  if (act && act.scrollIntoView) act.scrollIntoView({ block: 'nearest' });
+}
+
+function mlUpdateAc(idx, el) {
+  const lay = _mlActiveLayout();
+  const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
+  const pop = document.getElementById('mlAcPop');
+  if (!p || !el || !pop) { mlCloseAc(); return; }
+  const val = String(el.value || '');
+  if ((!val.startsWith('/') && !val.startsWith('$')) || val.includes('\n') || val.includes(' ')) {
+    mlCloseAc();
+    return;
+  }
+  _mlEnsureSkillsLoaded(p, idx, el);
+  const cached = mlSkillCache[p.remote_key];
+  const merged = [];
+  const seen = new Set();
+  const pushItem = (it) => {
+    const k = String(it.inv || '').toLowerCase();
+    if (!k || seen.has(k)) return;
+    seen.add(k);
+    merged.push(it);
+  };
+  if (cached && cached.commands.length) cached.commands.forEach(pushItem);
+  _mlBuiltinCmds(p.tool).forEach(pushItem);
+  if (cached && cached.skills.length) cached.skills.forEach(pushItem);
+  const q = val.slice(1).toLowerCase();
+  const items = merged.filter(it => !q || String(it.inv || '').toLowerCase().includes(q) || String(it.usage || '').toLowerCase().includes(q) || String(it.desc || '').toLowerCase().includes(q)).slice(0, 14);
+  if (!items.length) { mlCloseAc(); return; }
+  mlAcState = { open: true, slotIdx: idx, items, activeIdx: 0 };
+  _mlRenderAc();
+  pop.classList.add('open');
+  _mlPositionAc(pop, el);
+}
+
+function mlPickAcItem(itemIdx) {
+  if (!mlAcState.open || mlAcState.slotIdx < 0) return;
+  const it = mlAcState.items[itemIdx];
+  const slotIdx = mlAcState.slotIdx;
+  mlCloseAc();
+  if (!it) return;
+  const inp = document.getElementById('mlInput_' + slotIdx);
+  if (!inp) return;
+  const noArg = ['/model', '/status', '/artifact', '/usage', '/skills'].includes(String(it.inv || '').toLowerCase());
+  inp.value = noArg ? it.inv : (it.inv + ' ');
+  mlOnInputDraft(slotIdx, inp.value, inp);
+  mlCloseAc();
+  try { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); } catch (_) {}
+}
+
 function mlOnInputDraft(idx, val, el) {
   const rt = mlRuntime[idx];
   if (rt) rt.lastDraft = val;
   const lay = _mlActiveLayout();
   const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
-  if (p && typeof saveComposerDraft === 'function') saveComposerDraft(p.remote_key, val);
+  if (p && typeof saveComposerDraft === 'function') saveComposerDraft(p.remote_key, val, el);
   if (p && el && typeof syncPasteChips === 'function') syncPasteChips(p.remote_key, el, 'mlPasteStrip_' + idx);
   if (el) _mlAutoSizeEl(el);
   if (el && typeof scheduleAutoMdPreview === 'function') {
     scheduleAutoMdPreview(el, document.getElementById('mlMdPv_' + idx));
   }
+  if (el) mlUpdateAc(idx, el);
 }
 
 function mlOnInputKey(ev, idx) {
   const lay = _mlActiveLayout();
   const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
   const el = ev.target;
+  if (mlAcState.open && mlAcState.slotIdx === idx && !ev.isComposing) {
+    if (ev.key === 'Escape') { ev.preventDefault(); mlCloseAc(); return; }
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      mlAcState.activeIdx = (mlAcState.activeIdx + 1) % mlAcState.items.length;
+      _mlRenderAc();
+      return;
+    }
+    if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      mlAcState.activeIdx = (mlAcState.activeIdx - 1 + mlAcState.items.length) % mlAcState.items.length;
+      _mlRenderAc();
+      return;
+    }
+    if (ev.key === 'Tab' || (ev.key === 'Enter' && !ev.shiftKey)) {
+      const picked = mlAcState.items[mlAcState.activeIdx];
+      // If user typed exact command already (e.g. "/btw" + Enter), allow sending directly.
+      if (picked && ev.key === 'Enter' && String(el.value || '').trim().toLowerCase() === String(picked.inv || '').toLowerCase()) {
+        mlCloseAc();
+      } else {
+        ev.preventDefault();
+        mlPickAcItem(mlAcState.activeIdx);
+        return;
+      }
+    }
+  }
   if (typeof handleSmartMdKeydown === 'function' && handleSmartMdKeydown(ev, el, (t) => mlOnInputDraft(idx, t.value, t), false)) {
     return;
   }
@@ -1130,6 +1299,7 @@ async function mlSendFromSlot(idx) {
   const p = _mlFindPane(lay.slots[idx].key);
   if (!p) { toast('请先选择有效会话', true); return; }
   const inp = document.getElementById('mlInput_' + idx);
+  mlCloseAc();
   const rawTxt = (inp ? inp.value : '') || '';
   const txt = typeof expandPasteTokens === 'function' ? expandPasteTokens(p.remote_key, rawTxt) : rawTxt;
   const curImgs = getCurPendingImgs(p.remote_key);
@@ -1212,7 +1382,7 @@ async function mlQuickKey(idx, keyName) {
   const p = _mlFindPane(lay.slots[idx].key);
   if (!p) return;
   await apiCmd('approve', { target: p.pane_id, decision: keyName }, p.node_id);
-  setTimeout(() => { mlRefreshSlot(idx, true); fetchPanes(); }, 400);
+  setTimeout(() => { mlRefreshSlot(idx, false); fetchPanes(); }, 400);
 }
 
 const mlMsgStore = {}; // slotIdx -> [{ text, role, ts }]
@@ -1333,6 +1503,44 @@ function _mlUpdateLiveBars(idx, p, data) {
   }
 }
 
+function _mlCaptureScrollAnchor(body) {
+  if (!body) return { top: 0, sig: '', delta: 0, nearBottom: true };
+  const top = body.scrollTop;
+  const nearBottom = (body.scrollHeight - top - body.clientHeight) < 64;
+  let sig = '';
+  let delta = 0;
+  if (!nearBottom) {
+    const msgs = body.querySelectorAll(':scope > .ml-msg[data-msig]');
+    for (let i = 0; i < msgs.length; i++) {
+      const el = msgs[i];
+      if (el.offsetTop + el.offsetHeight > top + 2) {
+        sig = el.getAttribute('data-msig') || '';
+        delta = el.offsetTop - top;
+        break;
+      }
+    }
+  }
+  return { top, sig, delta, nearBottom };
+}
+
+function _mlRestoreScrollAnchor(body, snap, forceScroll) {
+  if (!body) return;
+  if (forceScroll || (snap && snap.nearBottom)) {
+    body.scrollTop = body.scrollHeight;
+    return;
+  }
+  if (snap && snap.sig) {
+    const msgs = body.querySelectorAll(':scope > .ml-msg[data-msig]');
+    for (let i = 0; i < msgs.length; i++) {
+      if ((msgs[i].getAttribute('data-msig') || '') === snap.sig) {
+        body.scrollTop = Math.max(0, msgs[i].offsetTop - snap.delta);
+        return;
+      }
+    }
+  }
+  if (snap) body.scrollTop = Math.min(snap.top, Math.max(0, body.scrollHeight - body.clientHeight));
+}
+
 async function mlRefreshSlot(idx, forceScroll) {
   if (!multiLayoutActive || document.hidden) return;
   const lay = _mlActiveLayout();
@@ -1355,7 +1563,6 @@ async function mlRefreshSlot(idx, forceScroll) {
   if (rt.busy && !forceScroll) return;
   const seq = ++rt.reqSeq;
   rt.busy = true;
-  const nearBottom = forceScroll || (body.scrollHeight - body.scrollTop - body.clientHeight < 90);
   try {
     if (slot.tab === 'tail') {
       const data = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=120`);
@@ -1363,9 +1570,11 @@ async function mlRefreshSlot(idx, forceScroll) {
       if (!data.ok) { body.innerHTML = `<div class="ml-loading">${esc(data.error || '读取失败')}</div>`; return; }
       const sig = 'tail|' + (data.text || '').slice(-400) + '|' + (data.text || '').length;
       if (forceScroll || sig !== rt.sig) {
+        // Measure scroll state RIGHT before mutating DOM (never before await!)
+        const snap = _mlCaptureScrollAnchor(body);
         rt.sig = sig;
         body.innerHTML = `<pre class="term wrap ml-term">${data.html || esc(data.text || '')}</pre>`;
-        if (nearBottom) body.scrollTop = body.scrollHeight;
+        _mlRestoreScrollAnchor(body, snap, !!forceScroll);
       }
       _mlUpdateLiveBars(idx, p, null);
       mlOnBodyScroll(idx);
@@ -1392,7 +1601,8 @@ async function mlRefreshSlot(idx, forceScroll) {
       const optSig = pendList.map(x => `${x.id}:${x.state}`).join(',');
       const sig = `tr|${msgs.length}|${tailMsg.length}|${tailMsg.slice(-120)}|${optSig}`;
       if (forceScroll || sig !== rt.sig) {
-        // Fast incremental patch when only the trailing message(s) or optimistic bubble changed.
+        // Measure scroll anchor RIGHT before DOM mutation so scrolling during fetch is never overridden!
+        const snap = _mlCaptureScrollAnchor(body);
         const slice = msgs.slice(-32).filter(m => String(m.text || '').trim());
         const prevKeys = rt.renderedKeys || [];
         const domNodes = body.querySelectorAll(':scope > .ml-msg:not(.optimistic)');
@@ -1430,7 +1640,7 @@ async function mlRefreshSlot(idx, forceScroll) {
             const optHtml = _mlBuildOptHtml(idx, pendList);
             if (optHtml) body.insertAdjacentHTML('beforeend', `<div class="ml-opt-wrap">${optHtml}</div>`);
             rt.sig = sig;
-            if (nearBottom) body.scrollTop = body.scrollHeight;
+            _mlRestoreScrollAnchor(body, snap, false);
             _mlUpdateLiveBars(idx, p, data);
             mlOnBodyScroll(idx);
             return;
@@ -1444,7 +1654,7 @@ async function mlRefreshSlot(idx, forceScroll) {
         });
         rt.sig = sig;
         body.innerHTML = _mlRenderTranscriptHtml(msgs, idx, p, pendList);
-        if (nearBottom) body.scrollTop = body.scrollHeight;
+        _mlRestoreScrollAnchor(body, snap, !!forceScroll);
       }
       _mlUpdateLiveBars(idx, p, data);
       mlOnBodyScroll(idx);
@@ -1455,31 +1665,33 @@ async function mlRefreshSlot(idx, forceScroll) {
 }
 
 let _mlPollTick = 0;
-function _mlDoRefreshSlots(forceScroll) {
+function _mlDoRefreshSlots(forceMode) {
   if (!multiLayoutActive || document.hidden) return;
   const lay = _mlActiveLayout();
   if (!lay) return;
   _mlEnsureSlots(lay);
   _mlPollTick++;
+  const forceAll = !!forceMode;
+  const forceScroll = forceMode === true;
   for (let i = 0; i < lay.slots.length; i++) {
     const sk = lay.slots[i].key;
     if (!sk) continue;
-    if (!forceScroll) {
+    if (!forceAll) {
       const sp = _mlFindPane(sk);
       const isHot = sp && (sp.status === 'running' || sp.status === 'waiting_input');
       // Adaptive polling: idle/done tiles poll every 4th tick to save bandwidth & jitter.
       if (!isHot && (_mlPollTick % 4 !== 0)) continue;
     }
-    mlRefreshSlot(i, !!forceScroll);
+    mlRefreshSlot(i, forceScroll);
   }
 }
 
-function refreshMultiLayoutSlots(forceScroll) {
+function refreshMultiLayoutSlots(forceMode) {
   if (!multiLayoutActive || document.hidden) return;
-  if (forceScroll) {
+  if (forceMode) {
     _mlLastRefreshAt = Date.now();
     clearTimeout(_mlRefreshTimer); _mlRefreshTimer = null;
-    _mlDoRefreshSlots(true);
+    _mlDoRefreshSlots(forceMode);
     return;
   }
   const now = Date.now();
@@ -1946,7 +2158,7 @@ async function mlSendBroadcast() {
     mlBcImages = [];
     mlRenderBcImgStrip();
     fastPollUntil = Date.now() + 6000;
-    setTimeout(() => refreshMultiLayoutSlots(true), 450);
+    setTimeout(() => refreshMultiLayoutSlots('manual'), 450);
   }
   toast(failed.length ? `群发完成 ${okCnt}/${targets.length}，失败：${failed.join('、')}` : `已群发到 ${okCnt} 个窗格`, failed.length > 0 && okCnt === 0);
 }
@@ -2014,6 +2226,8 @@ function mlHandoffToSlot(targetIdx) {
 document.addEventListener('click', (e) => {
   const hp = document.getElementById('mlHandoffPop');
   if (hp && hp.classList.contains('open') && !hp.contains(e.target)) closeMlHandoffPop();
+  const ap = document.getElementById('mlAcPop');
+  if (ap && ap.classList.contains('open') && !ap.contains(e.target) && !(e.target && e.target.classList && e.target.classList.contains('ml-input'))) mlCloseAc();
 });
 
 _mlSyncCompactUI();

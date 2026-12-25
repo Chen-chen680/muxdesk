@@ -2733,8 +2733,10 @@ class TestAnsiSkillsHub(unittest.TestCase):
             "_mlMsgHtmlCache",
             "async function mlRetryOpt(",
             "function mlDismissOpt(",
-            "content-visibility: auto",
+            "overflow-anchor: none",
             "contain: layout style paint",
+            "function _mlCaptureScrollAnchor(",
+            "function _mlRestoreScrollAnchor(",
         ):
             self.assertIn(tok, html)
 
@@ -2910,6 +2912,12 @@ class TestAnsiSkillsHub(unittest.TestCase):
             "function toggleAnyUserFold(",
             ".paste-chip",
             ".user-fold-bar",
+            'id="mlAcPop"',
+            "function mlUpdateAc(",
+            "function mlPickAcItem(",
+            "function mlCloseAc(",
+            "_lastScrolledOptTs",
+            "function syncDraftInputsForKey(",
         ):
             self.assertIn(tok, html)
 

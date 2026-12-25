@@ -399,19 +399,49 @@ function _persistDrafts() {
     localStorage.setItem(_DRAFT_KEY, JSON.stringify(composerDrafts));
   } catch (_) {}
 }
-function saveComposerDraft(key, val) {
+function syncDraftInputsForKey(key, val, sourceEl) {
+  if (!key) return;
+  const s = String(val == null ? '' : val);
+  const ta = document.getElementById('sendText');
+  if (ta && ta !== sourceEl && selectedKey === key && ta.value !== s) {
+    ta.value = s;
+    if (typeof autoSizeComposer === 'function') autoSizeComposer();
+    if (typeof syncPasteChips === 'function') syncPasteChips(key, ta, 'sendPasteStrip');
+  }
+  if (typeof _mlActiveLayout === 'function') {
+    const lay = _mlActiveLayout();
+    if (lay && Array.isArray(lay.slots)) {
+      lay.slots.forEach((sl, j) => {
+        if (!sl || sl.key !== key) return;
+        const inp = document.getElementById('mlInput_' + j);
+        if (inp && inp !== sourceEl && inp.value !== s) {
+          inp.value = s;
+          if (typeof _mlAutoSizeEl === 'function') _mlAutoSizeEl(inp);
+          if (typeof syncPasteChips === 'function') syncPasteChips(key, inp, 'mlPasteStrip_' + j);
+          if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(inp, document.getElementById('mlMdPv_' + j));
+        }
+        if (typeof mlRuntime !== 'undefined' && mlRuntime[j]) mlRuntime[j].lastDraft = s;
+      });
+    }
+  }
+}
+function saveComposerDraft(key, val, sourceEl) {
   if (!key) return;
   const s = String(val || '');
   if (s.trim()) composerDrafts[key] = s.slice(0, 16000);
   else delete composerDrafts[key];
   _persistDrafts();
+  if (sourceEl !== undefined) syncDraftInputsForKey(key, s, sourceEl);
 }
 function loadComposerDraft(key) { return (key && composerDrafts[key]) ? composerDrafts[key] : ''; }
 function hasComposerDraft(key) { return !!(key && composerDrafts[key] && composerDrafts[key].trim()); }
 function clearComposerDraft(key) {
-  if (!key || !composerDrafts[key]) return;
-  delete composerDrafts[key];
-  _persistDrafts();
+  if (!key) return;
+  if (composerDrafts[key]) {
+    delete composerDrafts[key];
+    _persistDrafts();
+  }
+  syncDraftInputsForKey(key, '', null);
   renderList();
 }
 
@@ -877,6 +907,16 @@ function selectPane(key) {
     if (!wasDetail && typeof mobPushLayer === 'function') mobPushLayer('detail');
   }
   const p = currentPane();
+  if (!changed && p) {
+    const taSame = document.getElementById('sendText');
+    const latestDraft = loadComposerDraft(key);
+    if (taSame && taSame.value !== latestDraft) {
+      taSame.value = latestDraft;
+      if (typeof autoSizeComposer === 'function') autoSizeComposer();
+    }
+    if (typeof syncPasteChips === 'function' && taSame) syncPasteChips(key, taSame, 'sendPasteStrip');
+    if (typeof renderImgAttachStrip === 'function') renderImgAttachStrip();
+  }
   if (changed && p) {
     // Invalidate all in-flight requests from the previous session so zero stale data bleeds across panes.
     tailReqSeq++; tailBusy = false;
@@ -1426,6 +1466,18 @@ async function fetchTranscript(manual) {
     else expandedToolFolds.delete(tk);
   });
   const wasNearBottom = isViewerNearBottom(), prevScrollTop = v.scrollTop;
+  let anchorSig = '', anchorDelta = 0;
+  if (!isNew && !wasNearBottom) {
+    const _cardsEl = box.querySelectorAll(':scope > .msg-card[data-msig]');
+    for (let _ai = 0; _ai < _cardsEl.length; _ai++) {
+      const _el = _cardsEl[_ai];
+      if (_el.offsetTop + _el.offsetHeight > prevScrollTop + 2) {
+        anchorSig = _el.getAttribute('data-msig') || '';
+        anchorDelta = _el.offsetTop - prevScrollTop;
+        break;
+      }
+    }
+  }
   msgCopyStore = []; codeCopyStore = [];
   const metaParts = [`${data.message_count||msgs.length} 条`];
   if (meta.model) metaParts.push(esc(meta.model));
@@ -1509,7 +1561,8 @@ async function fetchTranscript(manual) {
     const dividerHtml = (isNew && pendingReadAnchor > 0 && pendingReadAnchor < msgs.length && idx === pendingReadAnchor)
       ? `<div class="unread-divider" id="unreadDivider"><span>以下为新消息</span></div>`
       : '';
-    return `${dividerHtml}<div${msgIdAttr} class="msg-card${isUser?' user':''}">${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`;
+    const _mSig = `${isUser?'u':'a'}|${rawText.length}|${rawText.slice(0,24)}|${rawText.slice(-24)}`;
+    return `${dividerHtml}<div${msgIdAttr} data-msig="${esc(_mSig)}" class="msg-card${isUser?' user':''}">${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`;
   }).join('');
 
   let optHtml = '';
@@ -1585,10 +1638,22 @@ async function fetchTranscript(manual) {
     pendingReadAnchor = 0;
     if (divEl) requestAnimationFrame(() => divEl.scrollIntoView({ block: 'start' }));
     else v.scrollTop = v.scrollHeight;
-  } else if (isNew || optActive || (document.getElementById('autoScroll').checked && wasNearBottom)) {
+  } else if (isNew || (optActive && optimisticMsg.ts !== window._lastScrolledOptTs) || (document.getElementById('autoScroll').checked && wasNearBottom)) {
+    if (optActive) window._lastScrolledOptTs = optimisticMsg.ts;
     pendingReadAnchor = 0;
     v.scrollTop = v.scrollHeight;
     markCurrentTranscriptRead();
+  } else if (anchorSig) {
+    let restored = false;
+    const _afterCards = box.querySelectorAll(':scope > .msg-card[data-msig]');
+    for (let _ai = 0; _ai < _afterCards.length; _ai++) {
+      if ((_afterCards[_ai].getAttribute('data-msig') || '') === anchorSig) {
+        v.scrollTop = Math.max(0, _afterCards[_ai].offsetTop - anchorDelta);
+        restored = true;
+        break;
+      }
+    }
+    if (!restored) v.scrollTop = prevScrollTop;
   } else {
     v.scrollTop = prevScrollTop;
   }

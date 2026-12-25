@@ -147,7 +147,7 @@
           <button type="button" class="btn btn-sm" id="mlBroadcastBtn" onclick="toggleMlBroadcast()" title="开启群发模式：一条指令或截图同时发给多个选定窗格">群发</button>
           <button type="button" class="btn btn-sm" id="mlCompactBtn" onclick="toggleMlCompact()" title="紧凑沉浸模式：压缩顶栏释放更多对话高度">紧凑</button>
           <button type="button" class="btn btn-sm" onclick="mlFillFromOpenTabs()" title="自动把上方已打开的会话标签依次填入当前分屏">填入已开标签</button>
-          <button type="button" class="btn btn-sm" onclick="refreshMultiLayoutSlots(true)" title="刷新全部窗格">刷新全部</button>
+          <button type="button" class="btn btn-sm" onclick="refreshMultiLayoutSlots('manual')" title="刷新全部窗格">刷新全部</button>
           <button type="button" class="btn btn-sm" onclick="exitMultiLayout()" title="返回单窗模式">单窗</button>
         </div>
       </div>
@@ -746,6 +746,7 @@
 </div>
 <input type="file" id="mlImgInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" onchange="onMlImgPicked(event)">
 <div class="ml-handoff-pop" id="mlHandoffPop" role="menu"></div>
+<div class="ac-pop ml-ac-pop" id="mlAcPop" role="listbox"></div>
 <div class="reload-toast-bar" id="reloadToastBar" role="status">
   <span>检测到新版本已部署</span>
   <button type="button" class="btn btn-sm btn-primary" onclick="reloadForNewVersion()">点击刷新</button>

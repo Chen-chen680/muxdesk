@@ -1372,7 +1372,7 @@ async function fetchTranscript(manual) {
     _refs.push({ label: cleanLbl, path: norm });
   };
   const _refRe = /\[([^\]]{1,80})\]\((?!https?:\/\/|mailto:|#|data:|javascript:)([^\s)]+)\)/gi;
-  const _bareRefRe = /(?:^|[\s(:：,;'"`=（【])((?:\.\.?\/|\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-\u4e00-\u9fa5%]+)+\.(?:md|markdown|html|htm|svg|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?)(?![A-Za-z0-9_])/gi;
+  const _bareRefRe = /(?:^|[\s(:：,;'"`=（【])((?:\.\.?\/|\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-\u4e00-\u9fa5%]+)+\.(?:md|markdown|html|htm|svg|png|jpe?g|webp|gif|bmp|ico|avif|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?)(?![A-Za-z0-9_])/gi;
   msgs.forEach(m => {
     if (m.role !== 'assistant' || !m.text) return;
     let rm;
@@ -1503,7 +1503,7 @@ async function fetchTranscript(manual) {
     const rawText = m.text || '';
     const lineCount = rawText ? rawText.split('\n').length : 0;
     const longAsst = !isUser && (rawText.length > 3600 || lineCount > 90);
-    const bodyHtml = rawText ? renderMarkdownRich(rawText, true) : '';
+    const bodyHtml = rawText ? renderMarkdownRich(rawText, true, p) : '';
     let foldPreview = '';
     let ufKey = '';
     let ufOpen = false;
@@ -2088,6 +2088,8 @@ function _showInRightReader(opts) {
     table: opts.table || null,
     json_meta: opts.json_meta || null,
     jsonl_items: opts.jsonl_items || null,
+    image_url: opts.image_url || '',
+    mime: opts.mime || '',
     lineStart: Number(opts.lineStart) || 0,
     lineEnd: Number(opts.lineEnd) || 0,
     savedView: opts.savedView || '',
@@ -2171,6 +2173,9 @@ async function openWorkspaceFile(rawPath, paneOverride) {
     toast(errMsg, true);
     return;
   }
+  const imgUrl = (d.file_type === 'image')
+    ? `/api/image?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd || '')}&path=${encodeURIComponent(d.path || clean)}`
+    : '';
   _showInRightReader({
     title: d.name || clean,
     path: d.rel_path || d.path || clean,
@@ -2182,6 +2187,8 @@ async function openWorkspaceFile(rawPath, paneOverride) {
     table: d.table || null,
     json_meta: d.json_meta || null,
     jsonl_items: d.jsonl_items || null,
+    image_url: imgUrl,
+    mime: d.mime || '',
     lineStart,
     lineEnd,
   });
@@ -2227,7 +2234,7 @@ function _classifyFileRef(pathStr) {
   if (ext === '.json') return { cat: 'data', tag: 'JSON', cls: 'ft-json' };
   if (ext === '.jsonl' || ext === '.ndjson') return { cat: 'data', tag: 'JSONL', cls: 'ft-json' };
   if (ext === '.svg') return { cat: 'media', tag: 'SVG', cls: 'ft-svg' };
-  if (ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp' || ext === '.gif') return { cat: 'media', tag: 'IMG', cls: 'ft-img' };
+  if (ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp' || ext === '.gif' || ext === '.bmp' || ext === '.ico' || ext === '.avif') return { cat: 'media', tag: 'IMG', cls: 'ft-img' };
   const codeTag = {
     '.py': 'PY', '.js': 'JS', '.mjs': 'JS', '.cjs': 'JS', '.ts': 'TS', '.tsx': 'TS', '.jsx': 'JS',
     '.cc': 'C++', '.cpp': 'C++', '.cxx': 'C++', '.c': 'C', '.h': 'H', '.hpp': 'H++',

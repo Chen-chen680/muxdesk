@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.9"
+AGENT_VERSION = "0.3.10"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -2488,6 +2488,17 @@ class RemoteAgent:
                 return {"ok": False, "error": str(exc)}
             ext = os.path.splitext(fn)[1].lower()
             rel_p = os.path.relpath(target_f, cwd_real) if (cwd_real and target_f.startswith(cwd_real + os.sep)) else target_f
+            _img_mime_map = {
+                ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
+                ".ico": "image/x-icon", ".avif": "image/avif",
+            }
+            if ext in _img_mime_map:
+                return {
+                    "ok": True, "name": fn, "path": target_f, "rel_path": rel_p,
+                    "file_type": "image", "mime": _img_mime_map[ext], "lang": ext.lstrip("."),
+                    "size": fsize, "mtime": fmtime, "truncated": False, "content": "",
+                }
             if ext in (".xlsx", ".xlsm"):
                 rx = _dp_xlsx(target_f, fsize)
                 if not rx.get("ok"):
@@ -2869,6 +2880,50 @@ class RemoteAgent:
             rc2, _, err2 = run_cmd(["tmux", "send-keys", "-t", target_q, "Enter"])
             ok = (rc1 == 0 and rc2 == 0)
             return {"ok": ok, "effort": eff, "cmd": cmd_txt, "open_terminal": open_term, "message": msg_ok if ok else "", "error": "" if ok else (err2 or err1)}
+
+        if cmd == "read_image":
+            meta = self.exec_command("read_file", args)
+            if not meta.get("ok"):
+                return meta
+            if meta.get("file_type") != "image":
+                return {"ok": False, "error": "not a supported image file"}
+            target_f = str(meta.get("path") or "")
+            fsize = int(meta.get("size") or 0)
+            max_b = 8 * 1024 * 1024
+            if fsize > max_b:
+                return {"ok": False, "error": "image exceeds 8MB limit"}
+            try:
+                with open(target_f, "rb") as rf:
+                    raw_i = rf.read(max_b + 1)
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+            if len(raw_i) > max_b or len(raw_i) < 12:
+                return {"ok": False, "error": "invalid image size"}
+            mime = ""
+            if raw_i.startswith(b"\x89PNG\r\n\x1a\n"):
+                mime = "image/png"
+            elif raw_i.startswith(b"\xff\xd8\xff"):
+                mime = "image/jpeg"
+            elif raw_i.startswith((b"GIF87a", b"GIF89a")):
+                mime = "image/gif"
+            elif raw_i.startswith(b"RIFF") and raw_i[8:12] == b"WEBP":
+                mime = "image/webp"
+            elif raw_i.startswith(b"BM") and len(raw_i) >= 26:
+                mime = "image/bmp"
+            elif raw_i.startswith(b"\x00\x00\x01\x00"):
+                mime = "image/x-icon"
+            elif len(raw_i) >= 16 and raw_i[4:8] == b"ftyp" and raw_i[8:12] in (b"avif", b"avis", b"mif1"):
+                mime = "image/avif"
+            if not mime:
+                return {"ok": False, "error": "invalid image magic bytes"}
+            return {
+                "ok": True,
+                "name": str(meta.get("name") or os.path.basename(target_f)),
+                "path": target_f,
+                "mime": mime,
+                "size": len(raw_i),
+                "data_b64": base64.b64encode(raw_i).decode("ascii"),
+            }
 
         if cmd == "self_update":
             script_path = os.path.abspath(__file__)

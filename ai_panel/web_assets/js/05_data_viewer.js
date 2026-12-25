@@ -124,6 +124,7 @@ function _dvGetAvailableViews() {
   if (ft === 'markdown') return [{ id: 'markdown', label: '渲染' }, { id: 'raw', label: '源码' }];
   if (ft === 'html') return [{ id: 'html_preview', label: '预览' }, { id: 'code', label: '高亮' }, { id: 'raw', label: '源码' }];
   if (ft === 'code') return [{ id: 'code', label: '阅读' }, { id: 'raw', label: '源码' }];
+  if (ft === 'image') return [];
   return [];
 }
 
@@ -547,6 +548,61 @@ function _dvRenderHtmlPreview(container) {
   if (frame) frame.srcdoc = doc;
 }
 
+function _dvRenderImagePreview(container) {
+  const url = dvState.imageUrl || '';
+  const name = dvState.imageName || 'image';
+  const path = dvState.imagePath || '';
+  const mime = dvState.mime || '';
+  const bgCls = dvState.imgBg === 'dark' ? 'bg-dark' : (dvState.imgBg === 'light' ? 'bg-light' : 'bg-checker');
+  const fitCls = dvState.imgFit ? 'is-fit' : 'is-actual';
+  const dlUrl = url ? (url + (url.includes('?') ? '&' : '?') + 'download=1') : '';
+  const uSafe = esc(url.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+  const nSafe = esc(name.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+  const pSafe = esc(path.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+  const mSafe = esc(mime.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+  container.innerHTML = `
+    <div class="dv-wrap">
+      <div class="dv-toolbar">
+        <div class="dv-chips">
+          <span class="dv-chip">IMG</span>
+          ${mime ? `<span class="dv-chip">${esc(mime)}</span>` : ''}
+          <span class="dv-chip dv-chip-accent" id="dvImgDims">加载中...</span>
+        </div>
+        <div class="dv-actions">
+          <button type="button" class="btn btn-sm" style="height:24px;padding:0 8px" onclick="dvToggleImgFit()">${dvState.imgFit ? '1:1' : '适配'}</button>
+          <button type="button" class="btn btn-sm" style="height:24px;padding:0 8px" onclick="dvCycleImgBg()">${dvState.imgBg === 'dark' ? '深底' : (dvState.imgBg === 'light' ? '白底' : '棋盘')}</button>
+          <button type="button" class="btn btn-sm" style="height:24px;padding:0 8px" onclick="openImgLightbox('${uSafe}','${nSafe}','${pSafe}','${mSafe}')">放大</button>
+          <button type="button" class="btn btn-sm" style="height:24px;padding:0 8px" onclick="copyImageFromUrl('${uSafe}','${mSafe}')">复制</button>
+          ${dlUrl ? `<a class="btn btn-sm" style="height:24px;padding:0 8px;display:inline-flex;align-items:center" href="${esc(dlUrl)}" download="${esc(name)}">下载</a>` : ''}
+        </div>
+      </div>
+      <div class="dv-img-stage ${bgCls}">
+        <img id="dvImgEl" class="${fitCls}" src="${esc(url)}" alt="${esc(name)}" onclick="openImgLightbox('${uSafe}','${nSafe}','${pSafe}','${mSafe}')">
+      </div>
+    </div>`;
+  const imgEl = document.getElementById('dvImgEl');
+  const dimsEl = document.getElementById('dvImgDims');
+  if (imgEl) {
+    imgEl.onload = () => {
+      if (dimsEl) dimsEl.textContent = `${imgEl.naturalWidth} × ${imgEl.naturalHeight} px`;
+    };
+    imgEl.onerror = () => {
+      if (dimsEl) dimsEl.textContent = '加载失败';
+      const st = imgEl.parentElement;
+      if (st) st.innerHTML = `<div class="dv-notice warn" style="margin:12px">无法加载图片，请确认文件存在且位于工作区或产物目录内。</div>`;
+    };
+  }
+}
+function dvToggleImgFit() {
+  dvState.imgFit = !dvState.imgFit;
+  dvRenderActive();
+}
+function dvCycleImgBg() {
+  const order = ['checker', 'dark', 'light'];
+  dvState.imgBg = order[(order.indexOf(dvState.imgBg || 'checker') + 1) % order.length];
+  dvRenderActive();
+}
+
 function dvRenderActive() {
   const renEl = document.getElementById('rpRendered');
   const rawEl = document.getElementById('rpRaw');
@@ -559,7 +615,9 @@ function dvRenderActive() {
   }
   if (rawEl) rawEl.style.display = 'none';
   renEl.style.display = 'block';
-  if (v === 'table') {
+  if (v === 'image') {
+    _dvRenderImagePreview(renEl);
+  } else if (v === 'table') {
     _dvRenderTableView(renEl);
   } else if (v === 'tree') {
     _dvRenderJsonTreeView(renEl);
@@ -592,7 +650,8 @@ function mountDataViewer(opts) {
   }
 
   let initialView = 'text';
-  if (ft === 'markdown') initialView = 'markdown';
+  if (ft === 'image') initialView = 'image';
+  else if (ft === 'markdown') initialView = 'markdown';
   else if (ft === 'html') initialView = (opts.lineStart > 0) ? 'code' : 'html_preview';
   else if (ft === 'table' && (tbl || sheets)) initialView = 'table';
   else if (ft === 'json') initialView = jsonData != null ? 'tree' : (tbl ? 'table' : 'pretty');
@@ -619,6 +678,12 @@ function mountDataViewer(opts) {
     htmlDarkBg: false,
     lineStart: Number(opts.lineStart) || 0,
     lineEnd: Number(opts.lineEnd) || Number(opts.lineStart) || 0,
+    imageUrl: opts.image_url || '',
+    imageName: opts.title || 'image',
+    imagePath: opts.path || '',
+    mime: opts.mime || '',
+    imgFit: true,
+    imgBg: 'checker',
     truncated: !!opts.truncated,
   };
   _dvRenderModeBar();

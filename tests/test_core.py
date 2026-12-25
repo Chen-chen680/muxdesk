@@ -2918,8 +2918,125 @@ class TestAnsiSkillsHub(unittest.TestCase):
             "function mlCloseAc(",
             "_lastScrolledOptTs",
             "function syncDraftInputsForKey(",
+            "function buildWorkspaceImgUrl(",
+            "function onMdImgError(",
+            "function _dvRenderImagePreview(",
+            "function dvToggleImgFit(",
+            "function dvCycleImgBg(",
+            "function zoomLightbox(",
+            "function downloadLightboxImage(",
+            "function cycleLightboxBg(",
         ):
             self.assertIn(tok, html)
+
+    def test_v0310_image_viewing_hub_agent_and_api(self):
+        import base64
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from ai_panel import fs_browser, uploads
+        from ai_panel.web import WebConsoleServer, hash_password
+        from scripts import ai_panel_agent as agent
+
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        self.assertEqual(uploads.sniff_image_type(png_bytes), ("png", "image/png"))
+        self.assertEqual(uploads.sniff_image_type(b"BM" + b"\x00" * 24), ("bmp", "image/bmp"))
+        self.assertEqual(uploads.sniff_image_type(b"\x00\x00\x01\x00" + b"\x00" * 12), ("ico", "image/x-icon"))
+        self.assertEqual(uploads.sniff_image_type(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00"), ("avif", "image/avif"))
+        # Upload decoder still restricts uploads to PNG/JPEG/WebP/GIF only.
+        raw_up, _, _, err_up = uploads.decode_image_payload(data_b64=base64.b64encode(b"BM" + b"\x00" * 24).decode("ascii"))
+        self.assertIsNone(raw_up)
+        self.assertTrue(err_up)
+
+        with tempfile.TemporaryDirectory() as td:
+            img_p = os.path.join(td, "chart.png")
+            with open(img_p, "wb") as f:
+                f.write(png_bytes)
+            fake_p = os.path.join(td, "fake.png")
+            with open(fake_p, "wb") as f:
+                f.write(b"not actually a png file at all")
+
+            # Hub read_file metadata & read_workspace_image
+            meta = fs_browser.read_workspace_file("./chart.png", cwd=td)
+            self.assertTrue(meta["ok"], meta)
+            self.assertEqual(meta["file_type"], "image")
+            self.assertEqual(meta["mime"], "image/png")
+
+            raw, mime, fn, _, err = fs_browser.read_workspace_image("./chart.png", cwd=td)
+            self.assertEqual(err, "")
+            self.assertEqual(raw, png_bytes)
+            self.assertEqual(mime, "image/png")
+            self.assertEqual(fn, "chart.png")
+
+            # Reject fake image (magic bytes mismatch) and outside-workspace traversal
+            raw_f, _, _, _, err_f = fs_browser.read_workspace_image("./fake.png", cwd=td)
+            self.assertIsNone(raw_f)
+            self.assertTrue(err_f)
+            raw_o, _, _, _, err_o = fs_browser.read_workspace_image("../etc/passwd.png", cwd=td)
+            self.assertIsNone(raw_o)
+            self.assertTrue(err_o)
+
+            # Remote agent parity: read_file + read_image
+            ra = agent.RemoteAgent("http://127.0.0.1:8455", "tok", "n-img")
+            ameta = ra.exec_command("read_file", {"path": "./chart.png", "cwd": td})
+            self.assertTrue(ameta["ok"], ameta)
+            self.assertEqual(ameta["file_type"], "image")
+            self.assertEqual(ameta["mime"], "image/png")
+            aimg = ra.exec_command("read_image", {"path": "./chart.png", "cwd": td})
+            self.assertTrue(aimg["ok"], aimg)
+            self.assertEqual(base64.b64decode(aimg["data_b64"]), png_bytes)
+            abad = ra.exec_command("read_image", {"path": "./fake.png", "cwd": td})
+            self.assertFalse(abad["ok"])
+
+            # HTTP GET /api/image (local + remote proxy + invalid path)
+            store = StateStore(os.path.join(td, "state.db"))
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg, store, Notifier(cfg, store))
+            srv = WebConsoleServer(
+                {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
+                router,
+            )
+            srv.start()
+            base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPCookieProcessor(CookieJar()),
+            )
+            try:
+                login_req = urllib.request.Request(
+                    base + "/api/auth/login",
+                    data=json.dumps({"username": "admin", "password": "pw123"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(login_req, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+
+                q = "node=local&cwd={}&path=./chart.png".format(urllib.parse.quote(td))
+                with opener.open(base + "/api/image?" + q, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.headers.get("Content-Type"), "image/png")
+                    self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(r.read(), png_bytes)
+
+                with opener.open(base + "/api/image?" + q + "&download=1", timeout=5) as r:
+                    self.assertIn("attachment", r.headers.get("Content-Disposition") or "")
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    opener.open(base + "/api/image?node=local&cwd={}&path=./fake.png".format(urllib.parse.quote(td)), timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 404)
+
+                with mock.patch.object(srv.hub, "call_node", return_value=aimg):
+                    with opener.open(base + "/api/image?node=remote-1&cwd=/w&path=./chart.png", timeout=5) as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertEqual(r.headers.get("Content-Type"), "image/png")
+                        self.assertEqual(r.read(), png_bytes)
+            finally:
+                srv.stop()
+                store.close()
 
 
 if __name__ == "__main__":

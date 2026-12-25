@@ -1212,12 +1212,76 @@ function uploadOneImage(file, pane) {
   };
   reader.readAsDataURL(file);
 }
+let _lbZoom = 0; // 0 = fit, >0 = explicit scale factor
+let _lbBgMode = 'checker';
+function _applyLightboxZoom() {
+  const img = document.getElementById('imgLightboxImg');
+  const btn = document.getElementById('imgLightboxZoomBtn');
+  if (!img) return;
+  if (_lbZoom <= 0) {
+    img.style.width = '';
+    img.style.maxWidth = '100%';
+    img.style.maxHeight = '64vh';
+    img.style.cursor = 'zoom-in';
+    if (btn) btn.textContent = '适配';
+  } else {
+    const nw = img.naturalWidth || img.width || 600;
+    img.style.maxWidth = 'none';
+    img.style.maxHeight = 'none';
+    img.style.width = Math.max(80, Math.round(nw * _lbZoom)) + 'px';
+    img.style.cursor = 'zoom-out';
+    if (btn) btn.textContent = Math.round(_lbZoom * 100) + '%';
+  }
+}
+function zoomLightbox(delta) {
+  if (_lbZoom <= 0) _lbZoom = delta > 0 ? 1.25 : 0.75;
+  else _lbZoom = Math.max(0.25, Math.min(5.0, Math.round((_lbZoom + delta) * 100) / 100));
+  _applyLightboxZoom();
+}
+function resetLightboxZoom() {
+  _lbZoom = _lbZoom <= 0 ? 1.0 : 0;
+  _applyLightboxZoom();
+}
+function toggleLightboxFit() { resetLightboxZoom(); }
+function onLightboxWheel(ev) {
+  if (!ev) return;
+  ev.preventDefault();
+  zoomLightbox(ev.deltaY < 0 ? 0.2 : -0.2);
+}
+function cycleLightboxBg() {
+  const order = ['checker', 'dark', 'light'];
+  _lbBgMode = order[(order.indexOf(_lbBgMode) + 1) % order.length];
+  const w = document.getElementById('imgLightboxWrap');
+  if (w) {
+    w.classList.remove('bg-checker', 'bg-dark', 'bg-light');
+    w.classList.add('bg-' + _lbBgMode);
+  }
+}
+function downloadLightboxImage() {
+  if (!activeLightboxImg || !activeLightboxImg.url) return;
+  const u = activeLightboxImg.url;
+  const dl = /^\/api\/image/.test(u) ? (u + (u.includes('?') ? '&' : '?') + 'download=1') : u;
+  const a = document.createElement('a');
+  a.href = dl;
+  a.download = activeLightboxImg.name || 'image';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
 function openImgLightbox(url, name, path, mime) {
   activeLightboxImg = { url: url || '', name: name || 'image', path: path || '', mime: mime || 'image/png' };
+  _lbZoom = 0;
   const img = document.getElementById('imgLightboxImg');
   const nm = document.getElementById('imgLightboxName');
   const pt = document.getElementById('imgLightboxPath');
-  if (img) img.src = url || '';
+  const dims = document.getElementById('imgLightboxDims');
+  if (dims) dims.textContent = '';
+  if (img) {
+    img.onload = () => { if (dims) dims.textContent = `${img.naturalWidth} × ${img.naturalHeight}`; _applyLightboxZoom(); };
+    img.onerror = () => { if (dims) dims.textContent = '加载失败'; };
+    img.src = url || '';
+  }
+  _applyLightboxZoom();
   if (nm) nm.textContent = name || '图片预览';
   if (pt) pt.textContent = path || '';
   document.getElementById('imgLightboxModal').classList.add('open');

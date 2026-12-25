@@ -455,8 +455,32 @@ function highlightCode(src, lang) {
   return out;
 }
 
+function onMdImgError(imgEl, rawPath, label) {
+  if (!imgEl || !imgEl.parentElement) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'file-ref';
+  btn.textContent = '🖼 ' + (label || rawPath || 'image');
+  btn.title = '点击在右侧尝试查看: ' + (rawPath || '');
+  btn.onclick = () => { if (typeof openWorkspaceFile === 'function') openWorkspaceFile(rawPath); };
+  imgEl.parentElement.replaceWith(btn);
+}
+
+function buildWorkspaceImgUrl(rawPath, paneObj, download) {
+  const clean = String(rawPath || '').trim();
+  if (!clean) return '';
+  if (/^https?:\/\//i.test(clean) || /^data:image\//i.test(clean)) return clean;
+  if (/^\/api\/uploads\//.test(clean)) return clean;
+  const p = paneObj
+    || ((typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof mlGetFocusedPane === 'function') ? mlGetFocusedPane() : null)
+    || (typeof currentPane === 'function' ? currentPane() : null);
+  if (!p) return '';
+  const stripped = clean.replace(/^file:\/\/(?:localhost)?/i, '');
+  return `/api/image?node=${encodeURIComponent(p.node_id || 'local')}&target=${encodeURIComponent(p.pane_id || '')}&cwd=${encodeURIComponent(p.cwd || '')}&path=${encodeURIComponent(stripped)}${download ? '&download=1' : ''}`;
+}
+
 /* Rich offline Markdown engine: headings, fenced code+copy, LaTeX math, tables, quotes, ordered/unordered lists, hr, inline styles */
-function renderMarkdownRich(src, collectCopy) {
+function renderMarkdownRich(src, collectCopy, paneCtx) {
   const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
   const out = [];
   let i = 0;
@@ -468,16 +492,30 @@ function renderMarkdownRich(src, collectCopy) {
       protectedSpans.push(html);
       return '\x00ST' + id + '\x00';
     };
-    // 1. Protect inline code spans first (make workspace doc/data paths directly clickable).
-    const _codeFileRe = /^(?:file:\/\/(?:localhost)?|\.\.?\/|\/|[A-Za-z0-9_.\-]+\/)[A-Za-z0-9_.\-\/\u4e00-\u9fa5%]+\.(?:md|markdown|html|htm|svg|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?$/i;
+    // 1. Protect inline code spans first (make workspace doc/data/image paths directly clickable).
+    const _codeFileRe = /^(?:file:\/\/(?:localhost)?|\.\.?\/|\/|[A-Za-z0-9_.\-]+\/)[A-Za-z0-9_.\-\/\u4e00-\u9fa5%]+\.(?:md|markdown|html|htm|svg|png|jpe?g|webp|gif|bmp|ico|avif|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?$/i;
     let t = s.replace(/`([^`]+)`/g, (_, c) => {
       const ct = c.trim();
       if (_codeFileRe.test(ct) && !/^https?:\/\//i.test(ct)) {
         const cleanC = ct.replace(/^file:\/\/(?:localhost)?/i, '');
         const safeArg = cleanC.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-        return stash(`<button type="button" class="file-ref" title="点击在右侧阅读: ${esc(cleanC)}" onclick="openWorkspaceFile('${esc(safeArg)}')"><code>${esc(c)}</code></button>`);
+        return stash(`<button type="button" class="file-ref" title="点击在右侧查看: ${esc(cleanC)}" onclick="openWorkspaceFile('${esc(safeArg)}')"><code>${esc(c)}</code></button>`);
       }
       return stash('<code>' + esc(c) + '</code>');
+    });
+    // 1b. Markdown images ![alt](src) -> live inline preview + click lightbox (external or workspace/remote node!)
+    t = t.replace(/!\[([^\]]*)\]\(([^\s)]+)\)/g, (_, alt, rawSrc) => {
+      const cleanSrc = String(rawSrc || '').trim();
+      const url = buildWorkspaceImgUrl(cleanSrc, paneCtx, false);
+      const disp = String(alt || '').trim() || cleanSrc.split('/').pop() || 'image';
+      if (!url) {
+        const safeArg = cleanSrc.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        return stash(`<button type="button" class="file-ref" onclick="openWorkspaceFile('${esc(safeArg)}')">🖼 ${esc(disp)}</button>`);
+      }
+      const uSafe = esc(url.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+      const dSafe = esc(disp.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+      const pSafe = esc(cleanSrc.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+      return stash(`<span class="md-inline-img-wrap"><img class="md-inline-img" src="${esc(url)}" alt="${esc(disp)}" loading="lazy" onclick="openImgLightbox('${uSafe}','${dSafe}','${pSafe}','')" onerror="onMdImgError(this,'${pSafe}','${dSafe}')"></span>`);
     });
     // 2. Protect inline LaTeX \( ... \)
     t = t.replace(/\\\((.+?)\\\)/g, (_, tex) => stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
@@ -497,15 +535,15 @@ function renderMarkdownRich(src, collectCopy) {
       const cleanPath = relPath.trim();
       const disp = label.replace(/#L\d+(?:-L?\d+)?$/i, '');
       const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-      return stash(`<button type="button" class="file-ref" title="点击在右侧阅读: ${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
+      return stash(`<button type="button" class="file-ref" title="点击在右侧查看: ${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
     });
     // 3e. Protect bare http(s) URLs before bare workspace file-path matching
     t = t.replace(/(^|[\s(>：,;])(https?:\/\/[^\s<)]+)/g, (_, pre, url) => pre + stash(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`));
-    // 3f. Make bare workspace doc/data paths clickable (e.g. docs/report.md, ./a.json)
-    t = t.replace(/(^|[\s(:：,;'"=（【])((?:\.\.?\/|\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-\u4e00-\u9fa5%]+)+\.(?:md|markdown|html|htm|svg|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?)(?![A-Za-z0-9_])/gi, (_, pre, fp) => {
+    // 3f. Make bare workspace doc/data/image paths clickable (e.g. docs/report.md, ./chart.png)
+    t = t.replace(/(^|[\s(:：,;'"=（【])((?:\.\.?\/|\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-\u4e00-\u9fa5%]+)+\.(?:md|markdown|html|htm|svg|png|jpe?g|webp|gif|bmp|ico|avif|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?)(?![A-Za-z0-9_])/gi, (_, pre, fp) => {
       const cleanPath = fp.trim();
       const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-      return pre + stash(`<button type="button" class="file-ref" title="点击在右侧阅读: ${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(cleanPath)}</button>`);
+      return pre + stash(`<button type="button" class="file-ref" title="点击在右侧查看: ${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(cleanPath)}</button>`);
     });
     t = esc(t);
     t = t.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');

@@ -1424,7 +1424,7 @@ function _mlRenderOneMsg(m, mi, idx, paneObj, storeArr) {
     }
     const body = isLongU
       ? buildUserFoldHtml(raw, ufKey, `mlum_${idx}_${mi}`, (typeof expandedUserFolds !== 'undefined' ? expandedUserFolds : null), true)
-      : `<div class="md-view">${renderMarkdownRich(raw, role === 'user')}</div>`;
+      : `<div class="md-view">${renderMarkdownRich(raw, role === 'user', paneObj)}</div>`;
     inner = `${toolHtml}${thumbsHtml}${body}`;
     if (_mlMsgHtmlCache.size >= _ML_HTML_CACHE_MAX) {
       const oldest = _mlMsgHtmlCache.keys().next().value;

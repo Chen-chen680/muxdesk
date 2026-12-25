@@ -677,17 +677,22 @@
   </div>
 </div></div>
 
-<div class="modal-bg" id="imgLightboxModal"><div class="modal wide" style="max-width:920px">
+<div class="modal-bg" id="imgLightboxModal"><div class="modal wide" style="max-width:960px">
   <h3>
-    <span class="row" style="gap:8px;min-width:0"><span id="imgLightboxName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">图片预览</span></span>
-    <div class="row" style="gap:6px">
-      <button type="button" class="btn btn-sm" onclick="copyLightboxImage()">复制图片</button>
-      <button type="button" class="btn btn-sm" onclick="copyLightboxPath()">复制路径</button>
-      <button type="button" class="btn btn-sm" onclick="openLightboxOrig()">新标签打开</button>
+    <span class="row" style="gap:8px;min-width:0"><span id="imgLightboxName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">图片预览</span><span id="imgLightboxDims" style="font-size:11px;color:var(--muted);flex-shrink:0"></span></span>
+    <div class="row" style="gap:5px;flex-wrap:wrap">
+      <button type="button" class="btn btn-sm" onclick="zoomLightbox(-0.25)" title="缩小">−</button>
+      <button type="button" class="btn btn-sm" id="imgLightboxZoomBtn" onclick="resetLightboxZoom()" title="切换适配 / 100%">适配</button>
+      <button type="button" class="btn btn-sm" onclick="zoomLightbox(0.25)" title="放大">＋</button>
+      <button type="button" class="btn btn-sm" onclick="cycleLightboxBg()" title="切换背景（棋盘/深底/白底）">底色</button>
+      <button type="button" class="btn btn-sm" onclick="downloadLightboxImage()">下载</button>
+      <button type="button" class="btn btn-sm" onclick="copyLightboxImage()">复制</button>
+      <button type="button" class="btn btn-sm" onclick="copyLightboxPath()">路径</button>
+      <button type="button" class="btn btn-sm" onclick="openLightboxOrig()">新标签</button>
       <button type="button" class="btn btn-sm" onclick="closeModals()">关闭</button>
     </div>
   </h3>
-  <div class="img-lightbox-wrap"><img id="imgLightboxImg" alt="preview"></div>
+  <div class="img-lightbox-wrap bg-checker" id="imgLightboxWrap" onwheel="onLightboxWheel(event)"><img id="imgLightboxImg" alt="preview" onclick="toggleLightboxFit()"></div>
   <div class="img-lightbox-path" id="imgLightboxPath"></div>
 </div></div>
 

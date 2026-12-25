@@ -3,11 +3,23 @@
 import os
 import re
 import subprocess
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
-from . import data_preview
+from . import data_preview, uploads
 from .sanitizer import redact_secrets
+
+IMAGE_EXT_TO_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
+    ".avif": "image/avif",
+}
+_MAX_IMAGE_VIEW_BYTES = 10 * 1024 * 1024
 
 _MAX_DIRS = 300
 _MAX_FILES = 150
@@ -233,6 +245,7 @@ def read_workspace_file(path: str, cwd: str = "", max_bytes: int = _MAX_READ_BYT
     for extra in (
         os.path.join(home, ".gemini", "antigravity-cli", "brain"),
         os.path.join(home, ".claude", "plans"),
+        uploads.default_uploads_dir(),
     ):
         er = os.path.realpath(extra)
         if os.path.isdir(er):
@@ -264,6 +277,21 @@ def read_workspace_file(path: str, cwd: str = "", max_bytes: int = _MAX_READ_BYT
     ext = os.path.splitext(fname)[1].lower()
     lang = _EXT_TO_LANG.get(ext) or _SPECIAL_NAME_LANG.get(fname.lower(), "text")
     rel_path = os.path.relpath(target, cwd_real) if (cwd_real and target.startswith(cwd_real + os.sep)) else target
+
+    if ext in IMAGE_EXT_TO_MIME:
+        return {
+            "ok": True,
+            "name": fname,
+            "path": target,
+            "rel_path": rel_path,
+            "file_type": "image",
+            "mime": IMAGE_EXT_TO_MIME[ext],
+            "lang": ext.lstrip("."),
+            "size": size,
+            "mtime": mtime,
+            "truncated": False,
+            "content": "",
+        }
 
     if ext in (".xlsx", ".xlsm"):
         parsed_xlsx = data_preview.parse_xlsx_file(target, size)
@@ -342,3 +370,35 @@ def read_workspace_file(path: str, cwd: str = "", max_bytes: int = _MAX_READ_BYT
         "truncated": truncated,
         "content": redact_secrets(content),
     }
+
+
+def read_workspace_image(
+    path: str, cwd: str = "", max_bytes: int = _MAX_IMAGE_VIEW_BYTES
+) -> Tuple[Optional[bytes], str, str, str, str]:
+    """Safely read image bytes inside allowlisted workspace/artifact/uploads roots.
+
+    Returns (raw_bytes, mime, filename, abs_path, error).
+    """
+    meta = read_workspace_file(path=path, cwd=cwd)
+    if not meta.get("ok"):
+        return None, "", "", "", str(meta.get("error") or "无法读取图片")
+    if meta.get("file_type") != "image":
+        return None, "", "", "", "目标文件不是受支持的图片格式"
+    target = str(meta.get("path") or "")
+    fname = str(meta.get("name") or os.path.basename(target))
+    size = int(meta.get("size") or 0)
+    limit = max(1024, min(int(max_bytes or _MAX_IMAGE_VIEW_BYTES), 16 * 1024 * 1024))
+    if size > limit:
+        return None, "", fname, target, "图片超过 {} MB 预览上限".format(limit // (1024 * 1024))
+    try:
+        with open(target, "rb") as f:
+            raw = f.read(limit + 1)
+    except OSError as exc:
+        return None, "", fname, target, "读取图片失败: {}".format(exc)
+    if len(raw) > limit:
+        return None, "", fname, target, "图片超过预览大小上限"
+    sniffed = uploads.sniff_image_type(raw)
+    if not sniffed:
+        return None, "", fname, target, "图片文件头校验失败，已拒绝渲染"
+    _, mime = sniffed
+    return raw, mime, fname, target, ""

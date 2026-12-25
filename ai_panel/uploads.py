@@ -34,7 +34,7 @@ def default_uploads_dir() -> str:
 
 
 def sniff_image_type(raw: bytes) -> Optional[Tuple[str, str]]:
-    """Return (ext, mime) if magic bytes match PNG, JPEG, GIF, or WebP."""
+    """Return (ext, mime) if magic bytes match PNG, JPEG, GIF, WebP, BMP, ICO, or AVIF."""
     if not raw or len(raw) < 12:
         return None
     if raw.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -45,6 +45,12 @@ def sniff_image_type(raw: bytes) -> Optional[Tuple[str, str]]:
         return "gif", "image/gif"
     if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
         return "webp", "image/webp"
+    if raw.startswith(b"BM") and len(raw) >= 26:
+        return "bmp", "image/bmp"
+    if raw.startswith(b"\x00\x00\x01\x00"):
+        return "ico", "image/x-icon"
+    if len(raw) >= 16 and raw[4:8] == b"ftyp" and raw[8:12] in (b"avif", b"avis", b"mif1"):
+        return "avif", "image/avif"
     return None
 
 
@@ -76,7 +82,7 @@ def decode_image_payload(data_url: str = "", data_b64: str = "") -> Tuple[Option
     if len(raw) > MAX_IMAGE_BYTES:
         return None, "", "", "图片超过 8MB 上限"
     sniffed = sniff_image_type(raw)
-    if not sniffed:
+    if not sniffed or sniffed[0] not in _EXT_TO_MIME:
         return None, "", "", "文件内容不是有效的 PNG/JPEG/WebP/GIF 图片"
     ext, mime = sniffed
     return raw, ext, mime, ""

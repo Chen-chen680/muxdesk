@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import threading
@@ -192,6 +193,7 @@ _REMOTE_ALLOWED_COMMANDS = {
     "list_dir",
     "mkdir",
     "read_file",
+    "read_image",
     "models",
     "cli_status",
     "switch_model",
@@ -668,6 +670,50 @@ class WebConsoleServer:
                             "read_file", {"target": target, "cwd": cwd, "path": fpath}, source="web:{}".format(user)
                         )
                     self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/image":
+                    import base64 as _b64
+                    from . import fs_browser as _fsb
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    cwd = (qs.get("cwd", [""])[0] or "").strip()
+                    fpath = (qs.get("path", [""])[0] or "").strip()
+                    download = qs.get("download", ["0"])[0] in ("1", "true", "yes")
+                    if node_id and node_id != "local":
+                        res = app.hub.call_node(node_id, "read_image", {"target": target, "cwd": cwd, "path": fpath})
+                        if not res.get("ok"):
+                            self._send_json(404, {"ok": False, "error": res.get("error") or "image not found"})
+                            return
+                        try:
+                            raw_img = _b64.b64decode(str(res.get("data_b64") or ""), validate=True)
+                        except Exception:
+                            self._send_json(502, {"ok": False, "error": "invalid remote image payload"})
+                            return
+                        sniffed = uploads.sniff_image_type(raw_img)
+                        if not sniffed:
+                            self._send_json(415, {"ok": False, "error": "invalid image content"})
+                            return
+                        _, mime = sniffed
+                        fname = os.path.basename(str(res.get("name") or "image"))
+                    else:
+                        if target and not cwd:
+                            lp = app.router._resolve_pane(target)
+                            if lp:
+                                cwd = str(lp.get("cwd") or "")
+                        raw_img, mime, fname, _, err = _fsb.read_workspace_image(path=fpath, cwd=cwd)
+                        if err or raw_img is None:
+                            self._send_json(404, {"ok": False, "error": err or "image not found"})
+                            return
+                    safe_fn = re.sub(r'["\\\r\n]', "_", fname or "image")
+                    disp = "attachment" if download else "inline"
+                    self._send_bytes(
+                        200,
+                        raw_img,
+                        mime,
+                        extra_headers=[("Content-Disposition", '{}; filename="{}"'.format(disp, safe_fn))],
+                        cache_control="private, max-age=300",
+                    )
                     return
 
                 if path == "/api/ku_doc":

@@ -383,6 +383,8 @@ async function fetchPanes() {
   document.getElementById('cErr').textContent = ec;
   const ib = document.getElementById('inboxBadge');
   if (wc + ec > 0) { ib.style.display = 'inline-block'; ib.textContent = wc + ec; } else ib.style.display = 'none';
+  const mwp = document.getElementById('mobWaitPill'), mwc = document.getElementById('mobWaitCnt');
+  if (mwp && mwc) { mwc.textContent = wc + ec; mwp.style.display = (wc + ec > 0) ? 'inline-flex' : 'none'; }
   if (selectedKey && !currentPane()) selectedKey = null;
   renderList(); updateDetailHeader(); updateMobileBackBadge();
   if (typeof updateTabTitleAndFavicon === 'function') updateTabTitleAndFavicon(c);

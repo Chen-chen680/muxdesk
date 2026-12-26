@@ -32,6 +32,9 @@ function _syncMobileViewport() {
   document.documentElement.style.setProperty('--vvh', Math.round(h) + 'px');
   const kbOpen = vv ? ((window.innerHeight - vv.height) > 120 && vv.scale <= 1.05) : false;
   document.body.classList.toggle('kb-open', kbOpen);
+  if (kbOpen && vv && vv.offsetTop > 0) {
+    try { window.scrollTo(0, 0); } catch (_) {}
+  }
 }
 if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', _syncMobileViewport);
@@ -231,11 +234,13 @@ function openMobQuickSheet() {
     { cmd: '/diff', sub: '代码改动' },
     { cmd: '/model', sub: '切换模型' },
     { cmd: '/btw', sub: '旁路提问' },
+    { cmd: '/memory', sub: '长期记忆' },
+    { cmd: '/image', sub: '上传图片' },
     { cmd: '/compact', sub: '压缩上下文' },
     { cmd: '/skills', sub: '命令列表' },
     { cmd: '/help', sub: '查看帮助' },
   ];
-  if (p.tool === 'agy' || p.tool === 'claude') cmds.splice(4, 0, { cmd: '/artifact', sub: '产物/Plans' });
+  if (p.tool === 'agy' || p.tool === 'claude') cmds.splice(6, 0, { cmd: '/artifact', sub: '产物/Plans' });
   const cmdBtns = cmds.map(c =>
     `<button type="button" class="mob-act-btn mono" onclick="runMobQuickCmd('${c.cmd}')"><span>${c.cmd}</span><span class="sub">${c.sub}</span></button>`
   ).join('');
@@ -268,6 +273,8 @@ async function runMobQuickCmd(cmd) {
   if (cmd === '/diff') { switchTab('git_diff'); return; }
   if (cmd === '/model') { toggleModelPop(); return; }
   if (cmd === '/btw') { openBtwModal(); return; }
+  if (cmd === '/memory') { openRightPanel('memory'); return; }
+  if (cmd === '/image') { pickImageFiles(); return; }
   if (cmd === '/skills') { openSkillsModal(); return; }
   if (cmd === '/artifact') { openArtifactBrowser(); return; }
   const res = await apiCmd('send', { target: p.pane_id, text: cmd, force: true }, p.node_id);
@@ -293,10 +300,18 @@ function openMobMoreSheet() {
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');switchTab('queue')">队列</button>`,
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');refreshActiveTab()">刷新</button>`,
   ];
+  const memPend = (typeof memState !== 'undefined' && memState.pendingCount > 0) ? ` (${memState.pendingCount})` : '';
+  const toolBtns = [
+    `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');openRightPanel('memory')">记忆${memPend}</button>`,
+    `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');openCmdPalette()">搜索</button>`,
+    `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');openStatusModal()">用量</button>`,
+    `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');openFavModal()">收藏</button>`,
+  ];
   const ops = [
     `<button type="button" class="mob-act-btn ok" onclick="closeMobSheet('mobMoreSheet','swap');sendApprove('y')">✓ 批准 (y)</button>`,
     `<button type="button" class="mob-act-btn danger" onclick="closeMobSheet('mobMoreSheet','swap');sendApprove('n')">✗ 拒绝 (n)</button>`,
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');sendCancel()">中断 Ctrl+C</button>`,
+    `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');openNewModal()">新建会话</button>`,
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');toggleKeypad()">终端键盘</button>`,
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');openArtifactBrowser()">产物 /artifact</button>`,
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet','swap');openHandoffModal()">交接摘要</button>`,
@@ -307,7 +322,7 @@ function openMobMoreSheet() {
     `<button type="button" class="mob-act-btn danger" onclick="closeMobSheet('mobMoreSheet','swap');killCurrentPane()">关闭窗格</button>`,
     `<button type="button" class="mob-act-btn danger" onclick="closeMobSheet('mobMoreSheet','swap');openKillModal()">关闭会话</button>`,
   ].filter(Boolean);
-  body.innerHTML = `<div><div class="mob-sec-lbl">更多视图</div><div class="mob-grid cols-4">${navBtns.join('')}</div></div><div><div class="mob-sec-lbl">会话操作</div><div class="mob-grid">${ops.join('')}</div></div>`;
+  body.innerHTML = `<div><div class="mob-sec-lbl">快捷工具</div><div class="mob-grid cols-4">${toolBtns.join('')}</div></div><div><div class="mob-sec-lbl">更多视图</div><div class="mob-grid cols-4">${navBtns.join('')}</div></div><div><div class="mob-sec-lbl">会话操作</div><div class="mob-grid">${ops.join('')}</div></div>`;
   openMobSheet('mobMoreSheet');
 }
 
@@ -379,4 +394,44 @@ function openMobMoreSheet() {
   };
   list.addEventListener('touchend', end, { passive: true });
   list.addEventListener('touchcancel', end, { passive: true });
+})();
+
+/* ---- Bottom sheet swipe-down-to-dismiss ---- */
+(function initMobSheetSwipeDismiss() {
+  document.querySelectorAll('.mob-sheet-bg').forEach(bg => {
+    const sheet = bg.querySelector('.mob-sheet');
+    const body = bg.querySelector('.mob-sheet-body');
+    if (!sheet) return;
+    let sy = 0, dy = 0, dragging = false;
+    sheet.addEventListener('touchstart', (e) => {
+      if (!isMobileUI() || e.touches.length !== 1) return;
+      const onHandle = e.target && e.target.closest('.mp-handle, .mob-sheet-hdr');
+      if (!onHandle && body && body.scrollTop > 2) return;
+      sy = e.touches[0].clientY; dy = 0; dragging = true;
+      sheet.style.transition = 'none';
+    }, { passive: true });
+    sheet.addEventListener('touchmove', (e) => {
+      if (!dragging || !e.touches.length) return;
+      const cur = e.touches[0].clientY - sy;
+      if (cur <= 0) { dy = 0; sheet.style.transform = ''; return; }
+      if (!e.target.closest('.mp-handle, .mob-sheet-hdr') && body && body.scrollTop > 2) { dragging = false; sheet.style.transform = ''; return; }
+      dy = cur;
+      sheet.style.transform = `translateY(${Math.round(dy)}px)`;
+    }, { passive: true });
+    const done = () => {
+      if (!dragging) return;
+      dragging = false;
+      sheet.style.transition = 'transform .16s ease';
+      if (dy > 96) {
+        sheet.style.transform = '';
+        closeMobSheet(bg.id);
+        haptic(8);
+      } else {
+        sheet.style.transform = '';
+      }
+      dy = 0;
+    };
+    sheet.addEventListener('touchend', done, { passive: true });
+    sheet.addEventListener('touchcancel', done, { passive: true });
+  });
 })();

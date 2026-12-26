@@ -712,6 +712,8 @@ function connectEventStream() {
           const ce = document.getElementById('cErr'); if (ce) ce.textContent = ec;
           const ib = document.getElementById('inboxBadge');
           if (ib) { if (wc + ec > 0) { ib.style.display = 'inline-block'; ib.textContent = wc + ec; } else ib.style.display = 'none'; }
+          const mwp = document.getElementById('mobWaitPill'), mwc = document.getElementById('mobWaitCnt');
+          if (mwp && mwc) { mwc.textContent = wc + ec; mwp.style.display = (wc + ec > 0) ? 'inline-flex' : 'none'; }
           if (typeof updateTabTitleAndFavicon === 'function') updateTabTitleAndFavicon(c);
         }
         if (d.sig) {
@@ -854,7 +856,14 @@ function _maybeShowSelAskPop() {
   }
   if (!rect || (!rect.width && !rect.height)) { hideSelAskPop(); return; }
   selAskState = { text: raw.slice(0, 6000), sourceLabel: ctx.sourceLabel, pane: ctx.pane, slotIdx: ctx.slotIdx, inMdModal: ctx.inMdModal };
+  const touchMob = (typeof isTouchPhone === 'function') && isTouchPhone();
+  pop.classList.toggle('mob-pinned', touchMob);
   pop.classList.add('open');
+  if (touchMob) {
+    pop.style.left = '';
+    pop.style.top = '';
+    return;
+  }
   const pw = pop.offsetWidth || 180;
   const ph = pop.offsetHeight || 34;
   const vw = window.innerWidth || 1024;

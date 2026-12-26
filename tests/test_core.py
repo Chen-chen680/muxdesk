@@ -3479,6 +3479,25 @@ class TestAnsiSkillsHub(unittest.TestCase):
         for marker in ("memExtractBtn", "memEngineSel", "copyMemoryMcpConfig", "memScanHistory", "mem-evidence"):
             self.assertIn(marker, APP_HTML)
 
+    def test_v0313_mobile_ux_hardening(self):
+        from ai_panel.web_static import APP_HTML
+        for marker in (
+            'id="mobWaitPill"',
+            "initMobSheetSwipeDismiss",
+            "mob-pinned",
+            "overscroll-behavior-y: contain",
+            "touch-action: manipulation",
+            "font-size: 16px !important",
+            "openRightPanel('memory')",
+            "pickImageFiles()",
+            "body.kb-open .update-avail-bar",
+        ):
+            self.assertIn(marker, APP_HTML)
+        # Ensure kb-open composer no longer adds bogus safe-area-inset-bottom gap
+        self.assertIn("body.kb-open .composer {\n      padding-bottom: 8px;\n    }", APP_HTML)
+        # Ensure mobile textarea autoSize matches 44px button height
+        self.assertIn("const minH = 44, maxH = isMob ? 120 : 160;", APP_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

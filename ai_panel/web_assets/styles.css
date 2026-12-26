@@ -1822,8 +1822,24 @@
   .list, .rp-body, .rp-prompts-list, .rp-reader-content, .dv-table-scroll, .cv-root, .modal, .mob-sheet-body {
     overscroll-behavior: contain;
   }
+  .mob-wait-pill { display: none; }
   @media (max-width: 860px) {
-    html, body { height: var(--vvh, 100dvh); overflow: hidden; }
+    html, body { height: var(--vvh, 100dvh); overflow: hidden; overscroll-behavior-y: none; }
+    .btn, .card, .mob-nav-btn, .mob-act-btn, .rp-tab, .mem-sub-btn, .card-qa-btn, .kbtn {
+      touch-action: manipulation;
+    }
+    .list, .viewer, .rp-body, .rp-prompts-list, .mem-list, .mob-sheet-body, .modal, .dv-table-scroll, .rp-reader-content {
+      overscroll-behavior-y: contain;
+      -webkit-overflow-scrolling: touch;
+    }
+    /* Prevent iOS Safari forced zoom on ANY focused input/select/textarea (<16px) */
+    .aside-tools .input, .aside-tools .row select.input,
+    .term-search-bar .input, .mem-filter-bar .input, .mem-filter-bar .select,
+    .mem-form .input, .mem-form .select, .mem-form .textarea,
+    #promptSearchInput, .ml-input, .ml-pick-search, #mlBcInput, .dv-filter,
+    .modal .input, .modal .select, .modal textarea, .composer textarea {
+      font-size: 16px !important;
+    }
     header {
       height: calc(46px + env(safe-area-inset-top));
       padding: env(safe-area-inset-top) 10px 0;
@@ -1892,6 +1908,11 @@
     .ws-right { display: inline-flex; flex: 0 0 auto; gap: 4px; overflow: visible; padding: 0; }
     .ws-right > .btn, .ws-right > .menu-wrap { display: none; }
     .ws-right > #rightPanelToggleBtn { display: inline-flex; height: 30px; padding: 0 9px; font-size: 12px; }
+    .ws-right > #mobWaitPill {
+      display: inline-flex; align-items: center; gap: 3px; height: 30px; padding: 0 8px;
+      font-size: 11.5px; font-weight: 600; color: var(--wait);
+      border-color: rgba(251, 191, 36, .45); background: rgba(251, 191, 36, .12);
+    }
     body.kb-open .ws-bar { padding-top: calc(env(safe-area-inset-top) + 3px); padding-bottom: 3px; min-height: calc(38px + env(safe-area-inset-top)); }
 
     /* Hide bulky horizontal tabs bar on phone (replaced by bottom thumb bar); keep subwin/term controls compact when visible */
@@ -1934,7 +1955,7 @@
       position: relative; z-index: 12; background: var(--panel);
     }
     body.kb-open .composer {
-      padding-bottom: calc(8px + env(safe-area-inset-bottom));
+      padding-bottom: 8px;
     }
     .composer-box {
       display: grid; grid-template-columns: minmax(0, 1fr);
@@ -1968,6 +1989,9 @@
       padding: 6px 0 0; margin: 0; border-top: 1px solid var(--border);
       width: 100%; min-width: 0; max-width: 100%;
       -webkit-overflow-scrolling: touch; scrollbar-width: none;
+      -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
+      mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
+      padding-right: 18px;
     }
     .composer-bar::-webkit-scrollbar { display: none; }
     .composer-bar-left, .composer-bar-right {
@@ -1979,7 +2003,7 @@
     }
     #quickCmds { display: none !important; }
     .composer-bar .btn-sm {
-      height: 30px; padding: 0 10px; font-size: 12px;
+      height: 34px; padding: 0 11px; font-size: 12px;
       line-height: 1; flex: 0 0 auto;
     }
     #modelPickBtn {
@@ -2740,6 +2764,35 @@
       padding-top: env(safe-area-inset-top);
       padding-bottom: env(safe-area-inset-bottom);
     }
+    .rp-hdr { gap: 4px; padding: 4px 8px; }
+    .rp-tabs { flex: 1 1 auto; min-width: 0; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; gap: 2px; }
+    .rp-tabs::-webkit-scrollbar { display: none; }
+    .rp-tab { flex: 0 0 auto; min-height: 38px; padding: 6px 10px; font-size: 12.5px; white-space: nowrap; }
+    .mem-sub-tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+    .mem-sub-tabs::-webkit-scrollbar { display: none; }
+    .mem-sub-btn { flex: 0 0 auto; min-height: 34px; white-space: nowrap; }
+    .mem-tools-row { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+    .mem-tools-row::-webkit-scrollbar { display: none; }
+    .mem-tools-row .btn-sm, .mem-tools-row .select { flex: 0 0 auto; min-height: 32px; }
+    .update-avail-bar {
+      top: calc(env(safe-area-inset-top) + 52px); bottom: auto; left: 10px; right: 10px;
+      flex-wrap: wrap; justify-content: space-between;
+    }
+    body.kb-open .update-avail-bar { display: none !important; }
+    .reload-toast-bar {
+      top: calc(env(safe-area-inset-top) + 52px); bottom: auto; max-width: calc(100vw - 20px);
+    }
+    .sel-ask-pop.mob-pinned {
+      left: 50% !important; top: auto !important;
+      bottom: calc(68px + env(safe-area-inset-bottom)) !important;
+      transform: translateX(-50%);
+      max-width: calc(100vw - 16px); overflow-x: auto; scrollbar-width: none;
+      padding: 5px; gap: 4px; border-radius: 999px;
+    }
+    .sel-ask-pop.mob-pinned::-webkit-scrollbar { display: none; }
+    .sel-ask-pop.mob-pinned .sel-ask-btn { padding: 8px 12px; font-size: 12.5px; min-height: 34px; }
+    body.kb-open .sel-ask-pop.mob-pinned { bottom: 12px !important; }
+    .jump-bottom { height: 34px; padding: 0 13px; bottom: 12px; }
     .rp-resize, #rpWideBtn { display: none; }
     .rp-reader-content { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
     #rpRendered { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }

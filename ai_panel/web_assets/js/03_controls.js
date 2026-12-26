@@ -966,7 +966,7 @@ const sendTa = document.getElementById('sendText');
 function autoSizeComposer() {
   if (!sendTa) return;
   const isMob = window.matchMedia && window.matchMedia('(max-width: 860px)').matches;
-  const minH = isMob ? 46 : 44, maxH = isMob ? 120 : 160;
+  const minH = 44, maxH = isMob ? 120 : 160;
   sendTa.style.height = minH + 'px';
   if (sendTa.value && sendTa.scrollHeight > minH) {
     sendTa.style.height = Math.min(sendTa.scrollHeight, maxH) + 'px';

@@ -904,11 +904,15 @@ class WebConsoleServer:
                     target = (qs.get("target", [""])[0] or "").strip()
                     cwd = (qs.get("cwd", [""])[0] or "").strip()
                     file_path = (qs.get("file", [""])[0] or "").strip()
+                    mode_val = (qs.get("mode", ["work"])[0] or "work").strip()
+                    commit_val = (qs.get("commit", [""])[0] or "").strip()
                     if node_id and node_id != "local":
-                        res = app.hub.call_node(node_id, "git_diff", {"cwd": cwd, "file": file_path})
+                        res = app.hub.call_node(node_id, "git_diff", {"cwd": cwd, "file": file_path, "mode": mode_val, "commit": commit_val})
                     else:
                         res = app.router.execute(
-                            "git_diff", {"target": target, "cwd": cwd, "file": file_path}, source="web:{}".format(user)
+                            "git_diff",
+                            {"target": target, "cwd": cwd, "file": file_path, "mode": mode_val, "commit": commit_val},
+                            source="web:{}".format(user),
                         )
                     self._send_json(200 if res.get("ok") else 400, res)
                     return

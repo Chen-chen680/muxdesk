@@ -1531,8 +1531,28 @@ function _mlCaptureScrollAnchor(body) {
 
 function _mlRestoreScrollAnchor(body, snap, forceScroll) {
   if (!body) return;
+  if (!body._mlSettleBound) {
+    body._mlSettleBound = true;
+    ['wheel', 'touchstart', 'pointerdown'].forEach(ev => body.addEventListener(ev, () => {
+      body._mlSettleTok = (body._mlSettleTok || 0) + 1;
+    }, { passive: true }));
+  }
   if (forceScroll || (snap && snap.nearBottom)) {
+    const tok = (body._mlSettleTok = (body._mlSettleTok || 0) + 1);
+    let lastH = -1, stable = 0, step = 0;
     body.scrollTop = body.scrollHeight;
+    const tick = () => {
+      if (tok !== body._mlSettleTok) return;
+      const h = body.scrollHeight;
+      const target = Math.max(0, h - body.clientHeight);
+      if (Math.abs(target - body.scrollTop) > 1) body.scrollTop = target;
+      if (h === lastH && Math.abs(target - body.scrollTop) <= 2) stable++;
+      else stable = 0;
+      lastH = h;
+      step++;
+      if (stable < 2 && step < 6) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
     return;
   }
   if (snap && snap.sig) {

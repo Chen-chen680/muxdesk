@@ -893,11 +893,13 @@ class CommandRouter:
         target = str(args.get("target", "")).strip()
         cwd = str(args.get("cwd", "")).strip()
         file_path = str(args.get("file", "")).strip()
+        mode = str(args.get("mode", "work")).strip()
+        commit = str(args.get("commit", "")).strip()
         if target and not cwd:
             pane = self._resolve_pane(target)
             if pane:
                 cwd = str(pane.get("cwd", ""))
-        return git_view.inspect_git_diff(cwd=cwd, file_path=file_path)
+        return git_view.inspect_git_diff(cwd=cwd, file_path=file_path, mode=mode, commit=commit)
 
     def _cmd_artifact(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
         kind = str(args.get("kind", "")).strip()

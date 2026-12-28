@@ -4111,6 +4111,152 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 srv.stop()
                 st.close()
 
+    def test_v0319_git_diff_redesign(self):
+        import subprocess
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from ai_panel import git_view
+        from ai_panel.web_static import APP_HTML
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = os.path.join(td, "repo")
+            os.makedirs(os.path.join(repo, "dist"))
+
+            def g(*args):
+                subprocess.check_call(["git", "-C", repo] + list(args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            g("init")
+            g("config", "user.email", "test@example.com")
+            g("config", "user.name", "Test User")
+
+            with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as f:
+                f.write("line1\nline2\n")
+            g("add", "a.txt")
+            g("commit", "-m", "first commit")
+            sha1 = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+
+            with open(os.path.join(repo, "b.txt"), "w", encoding="utf-8") as f:
+                f.write("beta1\n")
+            g("add", "b.txt")
+            g("commit", "-m", "second commit")
+            sha2 = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+
+            # Staged edit to a.txt, unstaged edit to b.txt, untracked text/binary/artifact
+            with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as f:
+                f.write("line1\nline2-staged\n")
+            g("add", "a.txt")
+            with open(os.path.join(repo, "b.txt"), "w", encoding="utf-8") as f:
+                f.write("beta1\nbeta2-unstaged\n")
+            with open(os.path.join(repo, "new.txt"), "w", encoding="utf-8") as f:
+                f.write("hello\ntoken=sk-1234567890abcdefghij\n")
+            with open(os.path.join(repo, "bin.dat"), "wb") as f:
+                f.write(b"\x89PNG\x00\x01\x02")
+            with open(os.path.join(repo, "dist", "out.txt"), "w", encoding="utf-8") as f:
+                f.write("build artifact\n")
+
+            # 1) Work mode grouping, counts, artifacts, recent commits
+            w = git_view.inspect_git_diff(repo, mode="work")
+            self.assertTrue(w["ok"])
+            self.assertTrue(w["is_git"])
+            self.assertEqual(w["counts"]["staged"], 1)
+            self.assertEqual(w["counts"]["unstaged"], 1)
+            self.assertEqual(w["counts"]["untracked"], 3)
+            self.assertEqual(w["counts"]["tracked"], 2)
+            self.assertGreaterEqual(w["counts"]["add"], 2)
+            self.assertEqual(len(w["recent_commits"]), 2)
+            self.assertEqual(w["last_commit"]["hash"], sha2)
+            by_path = {f["path"]: f for f in w["files"]}
+            self.assertTrue(by_path["dist/out.txt"]["is_artifact"])
+            self.assertFalse(by_path["new.txt"]["is_artifact"])
+            self.assertEqual(by_path["a.txt"]["group"], "staged")
+            self.assertEqual(by_path["b.txt"]["group"], "unstaged")
+
+            # 2) Untracked text preview (with secret redaction) and binary detection
+            pt = git_view.inspect_git_diff(repo, file_path="new.txt", mode="work")
+            self.assertTrue(pt["ok"])
+            self.assertIsNotNone(pt["untracked_preview"])
+            self.assertFalse(pt["untracked_preview"]["binary"])
+            self.assertNotIn("1234567890abcdefghij", pt["untracked_preview"]["content"])
+            self.assertIn("hello", pt["untracked_preview"]["content"])
+
+            pb = git_view.inspect_git_diff(repo, file_path="bin.dat", mode="work")
+            self.assertTrue(pb["ok"])
+            self.assertTrue(pb["untracked_preview"]["binary"])
+
+            # 3) last, commit, history, invalid SHA, path traversal
+            last = git_view.inspect_git_diff(repo, mode="last")
+            self.assertTrue(last["ok"])
+            self.assertEqual(last["active_commit"]["hash"], sha2)
+            self.assertIn("beta1", last["diff"])
+            self.assertTrue(any(f["path"] == "b.txt" for f in last["files"]))
+
+            c1 = git_view.inspect_git_diff(repo, mode="commit", commit=sha1)
+            self.assertTrue(c1["ok"])
+            self.assertEqual(c1["active_commit"]["hash"], sha1)
+            self.assertIn("line1", c1["diff"])
+
+            self.assertFalse(git_view.inspect_git_diff(repo, mode="commit", commit="bad;rm -rf /")["ok"])
+            hist = git_view.inspect_git_diff(repo, mode="history")
+            self.assertTrue(hist["ok"])
+            self.assertEqual(len(hist["recent_commits"]), 2)
+            self.assertEqual(hist["diff"], "")
+            self.assertFalse(git_view.inspect_git_diff(repo, file_path="../../etc/passwd", mode="work")["ok"])
+
+            # 4) HTTP /api/git_diff forwards mode and commit
+            st = StateStore(os.path.join(td, "state.db"))
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg, st, Notifier(cfg, st))
+            srv = WebConsoleServer(
+                {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
+                router, full_cfg=cfg,
+            )
+            srv.start()
+            base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
+            try:
+                rq_lg = urllib.request.Request(
+                    base + "/api/auth/login",
+                    data=json.dumps({"username": "admin", "password": "pw123"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with op.open(rq_lg, timeout=5) as r_lg:
+                    self.assertEqual(r_lg.status, 200)
+                q_last = urllib.parse.urlencode({"cwd": repo, "mode": "last"})
+                with op.open(base + "/api/git_diff?" + q_last, timeout=5) as r_last:
+                    d_last = json.loads(r_last.read().decode("utf-8"))
+                self.assertEqual(d_last["active_commit"]["hash"], sha2)
+                q_bad = urllib.parse.urlencode({"cwd": repo, "mode": "commit", "commit": "invalid!"})
+                try:
+                    op.open(base + "/api/git_diff?" + q_bad, timeout=5)
+                    self.fail("expected 400")
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 400)
+            finally:
+                srv.stop()
+                st.close()
+
+        # 5) Frontend markers
+        for marker in ("diff-hdr-bar", "diff-mode-tabs", "switchGitDiffMode", "_renderDiffBlocksHtml", "未追踪构建产物", "查看最近提交", "openWorkspaceFile"):
+            self.assertIn(marker, APP_HTML)
+
+        # 6) Session-switch scroll settle & unread fingerprint markers
+        for marker in (
+            "scrollViewerToBottomSettled",
+            "scrollViewerToElSettled",
+            "cancelViewerScrollSettle",
+            "canAutoMarkTranscriptRead",
+            "_txMsgSig",
+            "_resolveUnreadAnchorIndex",
+            "lastMsgSig",
+            "条新消息",
+            "content-visibility: visible",
+        ):
+            self.assertIn(marker, APP_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

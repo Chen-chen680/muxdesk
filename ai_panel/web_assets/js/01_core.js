@@ -141,6 +141,56 @@ function isViewerNearBottom() {
   const v = document.getElementById('viewerArea');
   return !v || (v.scrollHeight - v.scrollTop - v.clientHeight) < 80;
 }
+let _viewerScrollSettleTok = 0;
+function cancelViewerScrollSettle() { _viewerScrollSettleTok++; }
+function scrollViewerToBottomSettled(v, expectedKey, maxFrames) {
+  if (!v) return;
+  const tok = ++_viewerScrollSettleTok;
+  const limit = maxFrames || 10;
+  let lastH = -1, stable = 0, step = 0;
+  v.scrollTop = v.scrollHeight;
+  const tick = () => {
+    if (tok !== _viewerScrollSettleTok) return;
+    if (expectedKey && selectedKey !== expectedKey) return;
+    const h = v.scrollHeight;
+    const target = Math.max(0, h - v.clientHeight);
+    if (Math.abs(target - v.scrollTop) > 1) v.scrollTop = target;
+    if (h === lastH && Math.abs(target - v.scrollTop) <= 2) stable++;
+    else stable = 0;
+    lastH = h;
+    step++;
+    if (stable < 2 && step < limit) requestAnimationFrame(tick);
+    else if (typeof updateJumpPill === 'function') updateJumpPill();
+  };
+  requestAnimationFrame(tick);
+}
+function scrollViewerToElSettled(v, elId, expectedKey, maxFrames) {
+  if (!v) return;
+  const tok = ++_viewerScrollSettleTok;
+  const limit = maxFrames || 10;
+  let lastTop = -1, stable = 0, step = 0;
+  const place = () => {
+    const el = document.getElementById(elId);
+    if (!el) return null;
+    return Math.max(0, Math.round(v.scrollTop + (el.getBoundingClientRect().top - v.getBoundingClientRect().top) - 12));
+  };
+  const t0 = place();
+  if (t0 !== null) v.scrollTop = t0;
+  const tick = () => {
+    if (tok !== _viewerScrollSettleTok) return;
+    if (expectedKey && selectedKey !== expectedKey) return;
+    const tgt = place();
+    if (tgt === null) return;
+    if (Math.abs(tgt - v.scrollTop) > 1) v.scrollTop = tgt;
+    if (Math.abs(tgt - lastTop) <= 2 && Math.abs(tgt - v.scrollTop) <= 2) stable++;
+    else stable = 0;
+    lastTop = tgt;
+    step++;
+    if (stable < 2 && step < limit) requestAnimationFrame(tick);
+    else if (typeof updateJumpPill === 'function') updateJumpPill();
+  };
+  requestAnimationFrame(tick);
+}
 function updateJumpPill() {
   const btn = document.getElementById('jumpBottomBtn');
   if (!btn) return;
@@ -160,17 +210,24 @@ function jumpToBottom() {
     return;
   }
   const v = document.getElementById('viewerArea');
-  v.scrollTop = v.scrollHeight;
+  scrollViewerToBottomSettled(v, selectedKey);
   if (activeTab === 'transcript' && typeof markCurrentTranscriptRead === 'function') markCurrentTranscriptRead();
   updateJumpPill();
 }
-document.getElementById('viewerArea').addEventListener('scroll', () => {
-  updateJumpPill();
-  syncActivePromptOnScroll();
-  if (activeTab === 'transcript' && isViewerNearBottom() && typeof markCurrentTranscriptRead === 'function') {
-    markCurrentTranscriptRead();
-  }
-}, { passive: true });
+(function(){
+  const va = document.getElementById('viewerArea');
+  if (!va) return;
+  ['wheel', 'touchstart', 'pointerdown'].forEach(ev => va.addEventListener(ev, cancelViewerScrollSettle, { passive: true }));
+  va.addEventListener('scroll', () => {
+    updateJumpPill();
+    syncActivePromptOnScroll();
+    if (activeTab === 'transcript' && isViewerNearBottom() && typeof markCurrentTranscriptRead === 'function') {
+      if (typeof canAutoMarkTranscriptRead !== 'function' || canAutoMarkTranscriptRead()) {
+        markCurrentTranscriptRead();
+      }
+    }
+  }, { passive: true });
+})();
 
 /* Offline recursive-descent LaTeX -> HTML renderer (no CDN needed) */
 const _TEX_SYMS = {

@@ -4257,6 +4257,29 @@ class TestAnsiSkillsHub(unittest.TestCase):
         ):
             self.assertIn(marker, APP_HTML)
 
+    def test_v0320_multi_pane_scroll_opt(self):
+        from ai_panel import web_static
+
+        # 1) Multi-pane messages drop content-visibility thrashing while single-pane keeps it
+        ml_msg_blk = web_static.APP_CSS.split(".ml-msg {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("content-visibility: auto", ml_msg_blk)
+        self.assertIn("content-visibility: auto", web_static.APP_CSS.split(".msg-card {", 1)[1].split("}", 1)[0])
+        self.assertIn("will-change: scroll-position", web_static.APP_CSS)
+        self.assertIn(".ml-body.is-scrolling > .ml-msg", web_static.APP_CSS)
+
+        # 2) Passive scroll listener, hover suppression, scroll-defer, and tail if_sig in multi-pane JS
+        for marker in (
+            "_mlBindBodyScroll",
+            "_mlScheduleDeferredRefresh",
+            "tailServerSig",
+            "userScrollUntil",
+            "classList.add('is-scrolling')",
+            "rt.jumpShown !== show",
+            "addEventListener('scroll', () => mlOnBodyScroll(idx, true), { passive: true })",
+        ):
+            self.assertIn(marker, web_static.APP_JS)
+        self.assertNotIn('onscroll="mlOnBodyScroll(', web_static.APP_JS)
+
 
 if __name__ == "__main__":
     unittest.main()

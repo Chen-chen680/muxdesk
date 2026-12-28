@@ -3148,7 +3148,10 @@
     display: block; flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden;
     padding: 8px 10px; font-size: 12.5px; line-height: 1.55;
     contain: layout style paint; overflow-anchor: none; overscroll-behavior: contain; scroll-behavior: auto;
+    will-change: scroll-position;
   }
+  .ml-body.is-scrolling > .ml-msg,
+  .ml-body.is-scrolling .ml-opt-wrap { pointer-events: none; }
   .ml-body.ml-empty {
     display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 20px;
   }
@@ -3160,7 +3163,6 @@
     display: block; margin: 0 0 8px; padding: 8px 10px; border-radius: 8px;
     border: 1px solid var(--border); box-sizing: border-box;
     max-width: 100%; overflow-wrap: anywhere; word-break: break-word;
-    content-visibility: auto; contain-intrinsic-size: auto 84px;
   }
   .ml-msg.optimistic { border-style: dashed; border-color: var(--accent); opacity: .92; }
   .ml-msg.optimistic.is-err { border-color: var(--err); opacity: 1; }
@@ -3168,7 +3170,7 @@
   .ml-opt-tag { font-size: 10.5px; color: var(--muted); margin-top: 4px; }
   .ml-msg.optimistic.is-err .ml-opt-tag { color: var(--err); margin-top: 0; }
   .ml-opt-wrap { display: flex; flex-direction: column; margin-top: 8px; }
-  .ml-msg:last-child { margin-bottom: 0; content-visibility: visible; }
+  .ml-msg:last-child { margin-bottom: 0; }
   .ml-msg.user { background: var(--msg-user); border-color: var(--border-strong); margin-left: auto; max-width: 90%; width: fit-content; }
   .ml-msg.assistant { background: var(--msg-ai); }
   .ml-msg .md-view { font-size: 12.5px; line-height: 1.55; }

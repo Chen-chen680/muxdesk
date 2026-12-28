@@ -283,8 +283,9 @@ function _syncMultiModeUI() {
 function _mlEnsureRuntime(count) {
   while (mlRuntime.length < count) {
     mlRuntime.push({
-      reqSeq: 0, busy: false, sig: '', serverSig: '', lastDraft: '',
+      reqSeq: 0, busy: false, sig: '', serverSig: '', tailServerSig: '', lastDraft: '',
       paneListSig: '', lastPaneHash: '', lastData: null, scrollRaf: 0,
+      scrollIdleTimer: 0, deferredRefreshTimer: 0, userScrollUntil: 0, jumpShown: null,
       renderedKeys: [], lastKey: '', lastTab: '',
     });
   }
@@ -481,7 +482,7 @@ function _mlBuildTileInner(idx, slot) {
     : '';
   const bodyHtml = p
     ? `<div class="ml-body-wrap">
-         <div class="ml-body" id="mlBody_${idx}" onscroll="mlOnBodyScroll(${idx})"><div class="ml-loading">加载中...</div></div>
+         <div class="ml-body" id="mlBody_${idx}"><div class="ml-loading">加载中...</div></div>
          <button type="button" class="ml-jump-btn" id="mlJump_${idx}" onclick="mlScrollToBottom(${idx})" title="回到最新">↓</button>
        </div>`
     : `<div class="ml-body-wrap"><div class="ml-body ml-empty" id="mlBody_${idx}">
@@ -815,16 +816,51 @@ function mlRemoveImg(idx, id, ev) {
     mlRenderAllImgStripsForKey(p.remote_key);
   }
 }
-function mlOnBodyScroll(idx) {
+function _mlBindBodyScroll(idx, bodyEl) {
+  const body = bodyEl || document.getElementById('mlBody_' + idx);
+  if (!body || body._mlScrollBound) return;
+  body._mlScrollBound = true;
+  body.addEventListener('scroll', () => mlOnBodyScroll(idx, true), { passive: true });
+  ['wheel', 'touchstart', 'pointerdown'].forEach(ev => body.addEventListener(ev, () => {
+    body._mlSettleTok = (body._mlSettleTok || 0) + 1;
+    const rt = mlRuntime[idx];
+    if (rt) rt.userScrollUntil = Date.now() + 260;
+  }, { passive: true }));
+}
+function _mlScheduleDeferredRefresh(idx, rt) {
+  if (!rt || rt.deferredRefreshTimer) return;
+  const wait = Math.max(120, (rt.userScrollUntil || 0) - Date.now() + 40);
+  rt.deferredRefreshTimer = setTimeout(() => {
+    rt.deferredRefreshTimer = 0;
+    mlRefreshSlot(idx, false);
+  }, wait);
+}
+function mlOnBodyScroll(idx, fromUserEvent) {
   const rt = mlRuntime[idx];
+  const bodyNow = document.getElementById('mlBody_' + idx);
+  if (fromUserEvent && rt) {
+    rt.userScrollUntil = Date.now() + 220;
+    if (bodyNow && !bodyNow.classList.contains('is-scrolling')) bodyNow.classList.add('is-scrolling');
+    if (rt.scrollIdleTimer) clearTimeout(rt.scrollIdleTimer);
+    rt.scrollIdleTimer = setTimeout(() => {
+      rt.scrollIdleTimer = 0;
+      const b = document.getElementById('mlBody_' + idx);
+      if (b) b.classList.remove('is-scrolling');
+    }, 140);
+  }
   if (rt && rt.scrollRaf) return;
   const run = () => {
     if (rt) rt.scrollRaf = 0;
     const body = document.getElementById('mlBody_' + idx);
     const btn = document.getElementById('mlJump_' + idx);
     if (!body || !btn) return;
-    const near = (body.scrollHeight - body.scrollTop - body.clientHeight) < 90;
-    btn.classList.toggle('show', !near && body.scrollHeight > body.clientHeight + 60);
+    const sh = body.scrollHeight, ch = body.clientHeight;
+    const near = (sh - body.scrollTop - ch) < 90;
+    const show = !near && sh > ch + 60;
+    if (!rt || rt.jumpShown !== show) {
+      if (rt) rt.jumpShown = show;
+      btn.classList.toggle('show', show);
+    }
   };
   if (rt && typeof requestAnimationFrame === 'function') {
     rt.scrollRaf = requestAnimationFrame(run);
@@ -887,6 +923,7 @@ function renderMultiLayout(forceRebuild) {
       return `<div class="ml-tile${idx === mlFocusedSlot ? ' focused' : ''}${idx === mlZoomSlot ? ' zoomed' : ''}${urgCls}" id="mlTile_${idx}" data-slot="${idx}" onmousedown="mlFocusSlot(${idx})" onclick="mlFocusSlot(${idx})" ondragover="mlOnDragOver(event,${idx})" ondragleave="mlOnDragLeave(${idx})" ondrop="mlOnDrop(event,${idx})">${_mlBuildTileInner(idx, slot)}</div>`;
     }).join('');
     lay.slots.forEach((slot, idx) => {
+      _mlBindBodyScroll(idx);
       if (!slot.key) _mlFillEmptyPicks(idx);
       else {
         mlRenderImgStrip(idx);
@@ -952,11 +989,17 @@ function mlAssignSlot(idx, key) {
   // Clear stale popup when swapping/clearing slot.
   if (typeof mlCloseAc === 'function') mlCloseAc();
   const rt = mlRuntime[idx];
-  if (rt) { rt.reqSeq++; rt.busy = false; rt.sig = ''; rt.serverSig = ''; rt.lastData = null; rt.renderedKeys = []; rt.lastDraft = ''; }
+  if (rt) {
+    rt.reqSeq++; rt.busy = false; rt.sig = ''; rt.serverSig = ''; rt.tailServerSig = '';
+    rt.lastData = null; rt.renderedKeys = []; rt.lastDraft = ''; rt.jumpShown = null; rt.userScrollUntil = 0;
+    if (rt.deferredRefreshTimer) { clearTimeout(rt.deferredRefreshTimer); rt.deferredRefreshTimer = 0; }
+    if (rt.scrollIdleTimer) { clearTimeout(rt.scrollIdleTimer); rt.scrollIdleTimer = 0; }
+  }
   _mlSaveState();
   const tile = document.getElementById('mlTile_' + idx);
   if (tile) {
     tile.innerHTML = _mlBuildTileInner(idx, lay.slots[idx]);
+    _mlBindBodyScroll(idx);
     if (!lay.slots[idx].key) _mlFillEmptyPicks(idx);
     else {
       mlRenderImgStrip(idx);
@@ -1000,11 +1043,17 @@ function mlSetSlotTab(idx, tab) {
   lay.slots[idx].tab = tab === 'tail' ? 'tail' : 'transcript';
   if (lay.slots[idx].tab !== 'tail') mlBtwSlots.delete(idx);
   const rt = mlRuntime[idx];
-  if (rt) { rt.reqSeq++; rt.busy = false; rt.sig = ''; rt.serverSig = ''; rt.lastData = null; rt.renderedKeys = []; }
+  if (rt) {
+    rt.reqSeq++; rt.busy = false; rt.sig = ''; rt.serverSig = ''; rt.tailServerSig = '';
+    rt.lastData = null; rt.renderedKeys = []; rt.jumpShown = null; rt.userScrollUntil = 0;
+    if (rt.deferredRefreshTimer) { clearTimeout(rt.deferredRefreshTimer); rt.deferredRefreshTimer = 0; }
+    if (rt.scrollIdleTimer) { clearTimeout(rt.scrollIdleTimer); rt.scrollIdleTimer = 0; }
+  }
   _mlSaveState();
   const tile = document.getElementById('mlTile_' + idx);
   if (tile) {
     tile.innerHTML = _mlBuildTileInner(idx, lay.slots[idx]);
+    _mlBindBodyScroll(idx);
     if (!lay.slots[idx].key) _mlFillEmptyPicks(idx);
     else {
       mlRenderImgStrip(idx);
@@ -1531,12 +1580,6 @@ function _mlCaptureScrollAnchor(body) {
 
 function _mlRestoreScrollAnchor(body, snap, forceScroll) {
   if (!body) return;
-  if (!body._mlSettleBound) {
-    body._mlSettleBound = true;
-    ['wheel', 'touchstart', 'pointerdown'].forEach(ev => body.addEventListener(ev, () => {
-      body._mlSettleTok = (body._mlSettleTok || 0) + 1;
-    }, { passive: true }));
-  }
   if (forceScroll || (snap && snap.nearBottom)) {
     const tok = (body._mlSettleTok = (body._mlSettleTok || 0) + 1);
     let lastH = -1, stable = 0, step = 0;
@@ -1550,7 +1593,7 @@ function _mlRestoreScrollAnchor(body, snap, forceScroll) {
       else stable = 0;
       lastH = h;
       step++;
-      if (stable < 2 && step < 6) requestAnimationFrame(tick);
+      if (stable < 2 && step < 3) requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
     return;
@@ -1578,22 +1621,34 @@ async function mlRefreshSlot(idx, forceScroll) {
   if (!p) return;
   _mlEnsureRuntime(lay.slots.length);
   const rt = mlRuntime[idx];
+  _mlBindBodyScroll(idx, body);
   if (rt.lastKey !== p.remote_key || rt.lastTab !== slot.tab) {
     rt.lastKey = p.remote_key;
     rt.lastTab = slot.tab;
     rt.serverSig = '';
+    rt.tailServerSig = '';
     rt.sig = '';
     rt.renderedKeys = [];
     rt.lastData = null;
+    rt.jumpShown = null;
+  }
+  if (!forceScroll && Date.now() < (rt.userScrollUntil || 0)) {
+    _mlScheduleDeferredRefresh(idx, rt);
+    return;
   }
   if (rt.busy && !forceScroll) return;
   const seq = ++rt.reqSeq;
   rt.busy = true;
   try {
     if (slot.tab === 'tail') {
-      const data = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=120`);
+      const useTailSig = !forceScroll && rt.tailServerSig;
+      const tSigParam = useTailSig ? `&if_sig=${encodeURIComponent(rt.tailServerSig)}` : '';
+      const data = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=120${tSigParam}`);
       if (!data || seq !== rt.reqSeq || !multiLayoutActive) return;
+      if (data.ok && data.unchanged) { _mlUpdateLiveBars(idx, p, null); return; }
       if (!data.ok) { body.innerHTML = `<div class="ml-loading">${esc(data.error || '读取失败')}</div>`; return; }
+      if (data.sig) rt.tailServerSig = data.sig;
+      if (!forceScroll && Date.now() < (rt.userScrollUntil || 0)) { _mlScheduleDeferredRefresh(idx, rt); return; }
       const sig = 'tail|' + (data.text || '').slice(-400) + '|' + (data.text || '').length;
       if (forceScroll || sig !== rt.sig) {
         // Measure scroll state RIGHT before mutating DOM (never before await!)
@@ -1616,6 +1671,7 @@ async function mlRefreshSlot(idx, forceScroll) {
       if (!data.ok) { body.innerHTML = `<div class="ml-loading">${esc(data.error || '读取对话失败')}</div>`; return; }
       if (data.sig) rt.serverSig = data.sig;
       rt.lastData = data;
+      if (!forceScroll && Date.now() < (rt.userScrollUntil || 0)) { _mlScheduleDeferredRefresh(idx, rt); return; }
       const rawStatusLine = (data.live_status && data.live_status.status_line) || '';
       const pendList = _mlReconcileOptimistic(p, data.messages || [], rawStatusLine);
       if (data.available === false && !pendList.length) {

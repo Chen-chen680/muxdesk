@@ -1448,7 +1448,7 @@ def doctor_report(
     db_path: str = "",
     hub_nodes: Optional[List[Dict[str, Any]]] = None,
     project_aliases: Optional[Dict[str, str]] = None,
-    min_version: str = "0.3.28",
+    min_version: str = "0.3.29",
 ) -> Dict[str, Any]:
     """Read-only diagnostics for CLI thin guides, local snapshot/DB health, and remote node versions."""
     home = home_dir or os.path.expanduser("~")

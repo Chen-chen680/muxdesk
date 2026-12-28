@@ -4670,6 +4670,13 @@ class TestAnsiSkillsHub(unittest.TestCase):
             "--btw-w",
         ):
             self.assertIn(marker, web_static.APP_HTML)
+        # Ensure btwDrawer is docked inside <main> before rightPanel so it never overlaps rightPanel on desktop
+        h = web_static.APP_HTML
+        pos_main_open = h.index("<main>")
+        pos_btw = h.index('id="btwDrawer"')
+        pos_rp = h.index('id="rightPanel"')
+        pos_main_close = h.index("</main>")
+        self.assertTrue(pos_main_open < pos_btw < pos_rp < pos_main_close)
 
 
 if __name__ == "__main__":

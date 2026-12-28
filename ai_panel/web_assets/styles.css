@@ -2488,11 +2488,13 @@
   .btw-banner-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .btw-cmd-switch { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
   .btw-drawer {
-    position: fixed; top: 44px; right: 0; bottom: 0; height: calc(100vh - 44px); z-index: 44;
-    width: var(--btw-w, min(460px, 92vw)); max-width: 78vw; max-height: none;
+    position: relative; z-index: 11;
+    width: var(--btw-w, 460px); flex: 0 1 var(--btw-w, 460px);
+    min-width: 0; max-width: 55vw; height: 100%; max-height: none;
     display: none; flex-direction: column; overflow: hidden;
     background: var(--panel); border-left: 2px solid rgba(192, 132, 252, .55);
-    border-radius: 0; box-shadow: -12px 0 32px rgba(0, 0, 0, .28);
+    border-right: 1px solid var(--border);
+    border-radius: 0; box-shadow: none;
     overscroll-behavior: contain;
   }
   .btw-resize {
@@ -2639,7 +2641,7 @@
     font-size: 11px; color: var(--muted); flex: 0 0 auto;
   }
   @media (max-width: 860px) {
-    .btw-drawer { top: auto; left: 0; right: 0; bottom: 0; width: auto; max-width: none; height: 78vh; border-left: none; border-top: 2px solid rgba(192, 132, 252, .55); border-radius: 14px 14px 0 0; }
+    .btw-drawer { position: fixed; top: auto; left: 0; right: 0; bottom: 0; z-index: 44; width: auto; flex: none; max-width: none; height: 78vh; border-left: none; border-right: none; border-top: 2px solid rgba(192, 132, 252, .55); border-radius: 14px 14px 0 0; box-shadow: 0 -10px 30px rgba(0, 0, 0, .3); }
   .btw-resize { display: none; }
   }
   .sel-ask-pop {

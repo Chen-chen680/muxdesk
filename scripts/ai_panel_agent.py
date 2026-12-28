@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.16"
+AGENT_VERSION = "0.3.17"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -3283,6 +3283,8 @@ def memory_cli_main(argv):
                         "kind": {"type": "string", "enum": ["gotcha", "preference", "decision", "fact", "procedure"], "default": "gotcha"},
                         "tags": {"type": "string"},
                         "cwd": {"type": "string"},
+                        "evidence": {"type": "string"},
+                        "valid_when": {"type": "string"},
                         "replaces_id": {"type": "string"},
                     },
                     "required": ["content"],
@@ -3354,7 +3356,7 @@ def memory_cli_main(argv):
                     sc = sc_in if (sc_in != "project" or matched) else "node"
                     sk = "" if sc == "global" else (pk if pk else node_n)
                     try:
-                        r_obj = _mem_http(hub_u, tok, "POST", "/api/memories", {"title": str(ta.get("title") or ""), "content": str(ta.get("content") or ""), "scope": sc, "scope_key": sk, "kind": str(ta.get("kind") or "gotcha"), "tags": str(ta.get("tags") or ""), "cwd": c_dir, "replaces_id": str(ta.get("replaces_id") or ""), "node_id": node_n, "tool": "mcp", "run_git": False})
+                        r_obj = _mem_http(hub_u, tok, "POST", "/api/memories", {"title": str(ta.get("title") or ""), "content": str(ta.get("content") or ""), "scope": sc, "scope_key": sk, "kind": str(ta.get("kind") or "gotcha"), "tags": str(ta.get("tags") or ""), "cwd": c_dir, "evidence": str(ta.get("evidence") or ""), "valid_when": str(ta.get("valid_when") or ""), "replaces_id": str(ta.get("replaces_id") or ""), "node_id": node_n, "tool": "mcp", "run_git": False})
                         ok_f = bool(r_obj.get("ok"))
                         if not ok_f:
                             txt = "Error: " + str(r_obj.get("error") or "propose failed")

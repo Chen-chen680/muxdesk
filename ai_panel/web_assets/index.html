@@ -898,6 +898,14 @@
           <input class="input" id="memInpScopeKey" oninput="updateMemScopeHint()" placeholder="留空自动按 git remote 归一化">
         </div>
         <div class="mem-field">
+          <div class="mem-field-hdr"><span>适用前提 / 版本边界（可选）</span></div>
+          <input class="input" id="memInpValidWhen" placeholder="例如：SQLite 3.6.20 / GLIBC < 2.28 / 本机离线环境">
+        </div>
+        <div class="mem-field">
+          <div class="mem-field-hdr"><span>验证依据 / 报错锚点（可选）</span></div>
+          <input class="input" id="memInpEvidence" placeholder="例如：报错原文、关键命令或文件位置">
+        </div>
+        <div class="mem-field">
           <div class="mem-field-hdr"><span>替代旧记忆（保存后旧条自动归档）</span></div>
           <select class="select" id="memInpSupersede"></select>
         </div>

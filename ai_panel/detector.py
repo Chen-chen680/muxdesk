@@ -53,6 +53,26 @@ RUNNING_TEXT_PATTERNS = [
 
 CLAUDE_IDLE_TITLE_RE = re.compile(r"^[✳✦]\s*")
 
+_UNNUM_LINE_RE = re.compile(r"^\s*[❯>›]?\s*(?:Chat about this|Type something\.?|Other)\s*$", re.IGNORECASE | re.MULTILINE)
+_COMPOSER_FOOTER_RE = re.compile(r"\?\s+for\s+shortcuts|press\s+esc\s+again\s+to\s+rewind|esc\s+to\s+interrupt|auto\s*[·•]\s*gemini", re.IGNORECASE)
+_MENU_NAV_RE = re.compile(
+    r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)|(?:enter|return)\s+to\s+(?:confirm|submit|select)|space\s+to\s+(?:select|toggle)",
+    re.IGNORECASE,
+)
+_OPT1_RE = re.compile(r"^\s*[❯>›]?\s*1\.\s+")
+_HDR_RE = re.compile(r"ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model|do you trust|do you want to|☐|←.*→", re.IGNORECASE)
+_STOP_RE = re.compile(r"^\s*(?:●\s|✻\s|✢\s|▸\s*Thought for\s|Thought for\s|›\s)", re.IGNORECASE)
+_OPT_RE = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<num>\d+)\.\s*(?:(?P<chk>\[[\s✔✓xX]\])\s*)?(?P<text>.+)$")
+_UNNUM_OPT_RE = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Chat about this|Type something\.?|Other))\s*$", re.IGNORECASE)
+_SUBMIT_RE = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$", re.IGNORECASE)
+_TRUST_RE = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Yes,.*|No,.*))$", re.IGNORECASE)
+_HINT_RE = re.compile(r"↑\s*/\s*↓|←\s*/\s*→|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
+_TITLE_RE = re.compile(r"^\s*((?:Ask\s*[·•]\s*Question\s+\d+|Select\s+model|Choose\s+(?:the\s+)?(?:default\s+)?model).*?)\s*$", re.IGNORECASE)
+_DIV_LINE_RE = re.compile(r"^[─━═\-]{12,}$")
+_PROSE_RE = re.compile(r"^\s*(?:[•●▸✻✢]|-\s+)")
+_DIV20_RE = re.compile(r"^[─━═\-]{20,}$")
+_FOOTER_SHORT_RE = re.compile(r"\?\s+for\s+shortcuts|press\s+esc\s+again\s+to\s+rewind|auto\s*[·•]\s*gemini", re.IGNORECASE)
+
 
 def detect_tool(
     current_command: str,
@@ -126,11 +146,11 @@ def _dedupe_repeated_text(parts: List[str]) -> str:
     return joined
 
 
-def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
+def parse_interactive_prompt(raw_output: str, _lines: Optional[List[str]] = None) -> Optional[Dict[str, object]]:
     """Parse an active interactive option menu (Ask · Question / numbered choices / trust prompt)."""
     if not raw_output:
         return None
-    lines = clean_lines(raw_output)
+    lines = _lines if _lines is not None else clean_lines(raw_output)
     # Work on bottom portion after the last long horizontal divider if present.
     non_empty = [ln.rstrip() for ln in lines if ln.strip()]
     if not non_empty:
@@ -146,17 +166,14 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
     window = lines[-75:]
     div_idxs = [i for i, ln in enumerate(window) if len(ln.strip()) >= 20 and all(ch in "─━═-" for ch in ln.strip())]
     block = window
-    unnum_line_re = re.compile(r"^\s*[❯>›]?\s*(?:Chat about this|Type something\.?|Other)\s*$", re.IGNORECASE | re.MULTILINE)
-    composer_footer_re = re.compile(r"\?\s+for\s+shortcuts|press\s+esc\s+again\s+to\s+rewind|esc\s+to\s+interrupt|auto\s*[·•]\s*gemini", re.IGNORECASE)
-    menu_nav_re = re.compile(
-        r"↑\s*/\s*↓\s+to\s+(?:navigate|select|choose|move)|←\s*/\s*→\s+to\s+(?:adjust|change|select|cycle)|(?:enter|return)\s+to\s+(?:confirm|submit|select)|space\s+to\s+(?:select|toggle)",
-        re.IGNORECASE,
-    )
+    unnum_line_re = _UNNUM_LINE_RE
+    composer_footer_re = _COMPOSER_FOOTER_RE
+    menu_nav_re = _MENU_NAV_RE
     if div_idxs:
         chosen = div_idxs[-1]
-        opt1_re = re.compile(r"^\s*[❯>›]?\s*1\.\s+")
-        hdr_re = re.compile(r"ask\s*[·•]\s*question\s+\d+|select\s+model|choose\s+(?:the\s+)?(?:default\s+)?model|do you trust|do you want to|☐|←.*→", re.IGNORECASE)
-        stop_re = re.compile(r"^\s*(?:●\s|✻\s|✢\s|▸\s*Thought for\s|Thought for\s|›\s)", re.IGNORECASE)
+        opt1_re = _OPT1_RE
+        hdr_re = _HDR_RE
+        stop_re = _STOP_RE
         block = window[chosen + 1 :]
         bottom_txt = "\n".join(block)
         is_menu_tail = bool(unnum_line_re.search(bottom_txt) or menu_nav_re.search(bottom_txt))
@@ -214,13 +231,13 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
     multi = False
     cursor_idx = -1
 
-    opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<num>\d+)\.\s*(?:(?P<chk>\[[\s✔✓xX]\])\s*)?(?P<text>.+)$")
-    unnum_opt_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Chat about this|Type something\.?|Other))\s*$", re.IGNORECASE)
-    submit_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?:Submit|Confirm|提交|确认)\s*$", re.IGNORECASE)
-    trust_re = re.compile(r"^\s*(?P<cur>[❯>›])?\s*(?P<text>(?:Yes,.*|No,.*))$", re.IGNORECASE)
-    hint_re = re.compile(r"↑\s*/\s*↓|←\s*/\s*→|(?:enter|return) to (?:confirm|submit|select|continue|proceed|acknowledge|dismiss)|esc to (?:cancel|exit|go back)|space to (?:select|toggle)|enter confirm", re.IGNORECASE)
-    title_re = re.compile(r"^\s*((?:Ask\s*[·•]\s*Question\s+\d+|Select\s+model|Choose\s+(?:the\s+)?(?:default\s+)?model).*?)\s*$", re.IGNORECASE)
-    div_line_re = re.compile(r"^[─━═\-]{12,}$")
+    opt_re = _OPT_RE
+    unnum_opt_re = _UNNUM_OPT_RE
+    submit_re = _SUBMIT_RE
+    trust_re = _TRUST_RE
+    hint_re = _HINT_RE
+    title_re = _TITLE_RE
+    div_line_re = _DIV_LINE_RE
 
     cur_opt_parts: List[str] = []
 
@@ -352,14 +369,14 @@ def parse_interactive_prompt(raw_output: str) -> Optional[Dict[str, object]]:
 def _active_waiting_text(raw_output: str, lines: List[str]) -> str:
     """Extract only the active bottom prompt region, skipping assistant prose bullets."""
     # Strip bullet/prose output lines (e.g. "• 补齐上述 请确认是否 ...") so replies never trigger waiting_input.
-    prose_re = re.compile(r"^\s*(?:[•●▸✻✢]|-\s+)")
-    div_re = re.compile(r"^[─━═\-]{20,}$")
+    prose_re = _PROSE_RE
+    div_re = _DIV20_RE
     tail = lines[-28:]
     div_idxs = [i for i, ln in enumerate(tail) if div_re.match(ln.strip())]
     cand = tail[div_idxs[-1] + 1 :] if div_idxs else tail[-10:]
     # If the slice below the last divider is just a composer/status bar, only scan the very bottom lines.
     cand_txt = "\n".join(cand)
-    if re.search(r"\?\s+for\s+shortcuts|press\s+esc\s+again\s+to\s+rewind|auto\s*[·•]\s*gemini", cand_txt, re.IGNORECASE):
+    if _FOOTER_SHORT_RE.search(cand_txt):
         cand = lines[-5:]
     filtered = [ln for ln in cand if not prose_re.match(ln)]
     return "\n".join(filtered[-14:])
@@ -374,11 +391,12 @@ def infer_status(
     prev_record: Optional[Dict[str, object]],
 ) -> Tuple[str, str, str]:
     """Return (new_status, new_hash, error_hint)."""
-    lines = [line for line in clean_lines(raw_output) if line.strip()]
+    all_lines = clean_lines(raw_output)
+    lines = [line for line in all_lines if line.strip()]
     tail_text = "\n".join(lines[-28:])
     wait_text = _active_waiting_text(raw_output, lines)
     bottom_text = "\n".join(lines[-5:])
-    new_hash = output_hash(raw_output)
+    new_hash = hashlib.sha1("\n".join(all_lines[-40:]).encode("utf-8", errors="replace")).hexdigest()[:16]
 
     prev_status = str(prev_record.get("status", "")) if prev_record else ""
     prev_hash = str(prev_record.get("last_output_hash", "")) if prev_record else ""
@@ -394,7 +412,7 @@ def infer_status(
         return "idle", new_hash, ""
 
     # 1. Strong signal: structured interactive prompt OR waiting markers in active prompt region.
-    if parse_interactive_prompt(raw_output) is not None or _matches_any(WAITING_PATTERNS, wait_text):
+    if parse_interactive_prompt(raw_output, _lines=all_lines) is not None or _matches_any(WAITING_PATTERNS, wait_text):
         return "waiting_input", new_hash, ""
 
     # 2. Strong signal: spinner in title or bottom lines, or explicit active markers.

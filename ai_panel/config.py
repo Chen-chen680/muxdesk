@@ -133,6 +133,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "memory": {
         "require_approval": False,
+        "global_require_approval": True,
         "stale_quarantine_threshold": 2,
         "stale_cooldown_sec": 60,
         "project_aliases": {},

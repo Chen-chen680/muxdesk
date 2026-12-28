@@ -66,6 +66,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 },
                 "tags": {"type": "string", "description": "Optional comma-separated bilingual keywords"},
                 "cwd": {"type": "string", "description": "Optional working directory for project normalization and readable label"},
+                "evidence": {"type": "string", "description": "Brief factual proof (command output, error snippet, or file/line anchor) verifying this lesson"},
+                "valid_when": {"type": "string", "description": "Precondition or version boundary where this lesson applies (e.g. 'SQLite 3.6.20' or 'GLIBC < 2.28')"},
                 "replaces_id": {"type": "string", "description": "Optional old memory ID this new lesson supersedes (non-destructive hint for human 1-click replacement)"},
             },
             "required": ["content"],
@@ -98,7 +100,7 @@ def handle_mcp_request(
     msg: Dict[str, Any],
     search_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
-    version: str = "0.3.16",
+    version: str = "0.3.17",
     get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
@@ -227,7 +229,7 @@ def serve_mcp_stdio(
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     in_stream: Optional[TextIO] = None,
     out_stream: Optional[TextIO] = None,
-    version: str = "0.3.16",
+    version: str = "0.3.17",
     get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> int:

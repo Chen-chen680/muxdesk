@@ -732,8 +732,8 @@ def main(argv=None) -> int:
             if args.json:
                 print(json.dumps(rep, ensure_ascii=False, indent=2))
             else:
-                print("Audit: stale={} quarantined={} duplicates={} cold={} unmatched_projects={}".format(
-                    len(rep["stale"]), len(rep["quarantined"]), len(rep["duplicates"]), len(rep["cold"]), len(rep["unmatched_projects"])
+                print("Audit: high_hit_risk={} stale={} quarantined={} duplicates={} cold={} unmatched_projects={}".format(
+                    len(rep.get("high_hit_stale_risk") or []), len(rep["stale"]), len(rep["quarantined"]), len(rep["duplicates"]), len(rep["cold"]), len(rep["unmatched_projects"])
                 ))
             return 0
 
@@ -945,6 +945,8 @@ def main(argv=None) -> int:
                         "kind": str(a_obj.get("kind") or "gotcha"),
                         "tags": str(a_obj.get("tags") or ""),
                         "cwd": cv,
+                        "evidence": str(a_obj.get("evidence") or ""),
+                        "valid_when": str(a_obj.get("valid_when") or ""),
                         "replaces_id": str(a_obj.get("replaces_id") or ""),
                         "node_id": args.node, "tool": "mcp", "run_git": False,
                     },

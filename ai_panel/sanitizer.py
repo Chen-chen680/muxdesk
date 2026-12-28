@@ -45,10 +45,17 @@ _SECRET_PATTERNS: List[Tuple[re.Pattern, str]] = [
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-", re.IGNORECASE
 )
+_SECRET_HINT_RE = re.compile(
+    r"PRIVATE KEY|sk-|gh[pousr]_|github_pat_|glpat-|xox[bp]-|AKIA|ASIA|eyJ|://|bearer\s|basic\s|key|token|secret|password|passwd|cookie",
+    re.IGNORECASE,
+)
 
 
 def contains_private_key(text: str) -> bool:
     if not text:
+        return False
+    tu = text.upper()
+    if "PRIVATE KEY" not in tu and "PUTTY-USER-KEY-FILE-" not in tu:
         return False
     return bool(_PRIVATE_KEY_RE.search(text))
 
@@ -56,15 +63,16 @@ def contains_private_key(text: str) -> bool:
 def strip_ansi(text: str) -> str:
     if not text:
         return ""
-    cleaned = _ANSI_RE.sub("", text)
-    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _ANSI_RE.sub("", text) if "\x1b" in text else text
+    if "\r" in cleaned:
+        cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
     cleaned = _CTRL_RE.sub("", cleaned)
     return cleaned
 
 
 def redact_secrets(text: str) -> str:
-    if not text:
-        return ""
+    if not text or not _SECRET_HINT_RE.search(text):
+        return text or ""
     out = text
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)

@@ -3220,16 +3220,16 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 self.assertIn("n1 GPU proxy", snap_titles)
                 self.assertNotIn("n2 secret path", snap_titles)
 
-                # Bearer write auto-activates by default (bumps rev), idempotent dedup, rate limit 429
+                # Bearer write auto-activates node/project by default (bumps rev), idempotent dedup, rate limit 429
                 rev_before_p = s2.memory.memories_rev
                 code, b_add = do_json(b_op, "POST", "/api/memories", {
-                    "title": "cand1", "content": "agent candidate note one", "scope": "global", "status": "active", "node_id": "n1",
+                    "title": "cand1", "content": "agent candidate note one", "scope": "node", "status": "active", "node_id": "n1",
                 }, headers=bh)
                 self.assertEqual(code, 200)
                 self.assertEqual(b_add["item"]["status"], "active")
                 self.assertNotEqual(s2.memory.memories_rev, rev_before_p)
                 code, b_dup = do_json(b_op, "POST", "/api/memories", {
-                    "title": "cand1", "content": "agent candidate note one", "scope": "global", "node_id": "n1",
+                    "title": "cand1", "content": "agent candidate note one", "scope": "node", "node_id": "n1",
                 }, headers=bh)
                 self.assertEqual(code, 200)
                 self.assertTrue(b_dup["deduped"])
@@ -3597,12 +3597,13 @@ class TestAnsiSkillsHub(unittest.TestCase):
             self.assertEqual(c_p, 200)
             self.assertEqual(r_p["item"]["status"], "pending")
 
-            # Auto-approve mode hub server
+            # Auto-approve mode hub server (explicitly allow global auto-ingest for search/precision assertions)
             cfg2 = json.loads(json.dumps(DEFAULT_CONFIG))
             cfg2["notifiers"]["tmux_message"]["enabled"] = False
             cfg2["notifiers"]["log_file"]["enabled"] = False
+            cfg2["memory"]["global_require_approval"] = False
             router = CommandRouter(cfg2, st, Notifier(cfg2, st))
-            srv = WebConsoleServer({"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")}, router)
+            srv = WebConsoleServer({"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")}, router, full_cfg=cfg2)
             srv.start()
             base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
             b_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -3720,6 +3721,7 @@ class TestAnsiSkillsHub(unittest.TestCase):
             cfg = json.loads(json.dumps(DEFAULT_CONFIG))
             cfg["notifiers"]["tmux_message"]["enabled"] = False
             cfg["notifiers"]["log_file"]["enabled"] = False
+            cfg["memory"]["global_require_approval"] = False
             router = CommandRouter(cfg, st, Notifier(cfg, st))
             srv = WebConsoleServer(
                 {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
@@ -3886,6 +3888,127 @@ class TestAnsiSkillsHub(unittest.TestCase):
 
         # 10) Frontend markers for P0/P1/P2
         for marker in ("memStatsBar", "memChipFilters", "memOpenAudit", "memOpenDoctor", "memSuppress", "memSupersedeOld", "归档禁重记", "已自动隔离", "禁止重入库"):
+            self.assertIn(marker, APP_HTML)
+
+        # 10) Frontend markers for P0/P1/P2
+        for marker in ("memStatsBar", "memChipFilters", "memOpenAudit", "memOpenDoctor", "memSuppress", "memSupersedeOld", "归档禁重记", "已自动隔离", "禁止重入库"):
+            self.assertIn(marker, APP_HTML)
+
+    def test_v0317_memory_safety_and_cpu_opt(self):
+        import io
+        import urllib.error
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from ai_panel import detector, memory as mem_mod, memory_mcp as mmcp, sanitizer
+        from ai_panel.web_static import APP_HTML
+
+        # 1) Kind-differentiated decay curve
+        now = time.time()
+        ts_60d = now - 60.0 * 86400.0
+        d_dec = mem_mod._verify_decay({"kind": "decision", "last_verified_at": ts_60d}, now)
+        d_got = mem_mod._verify_decay({"kind": "gotcha", "last_verified_at": ts_60d}, now)
+        d_fac = mem_mod._verify_decay({"kind": "fact", "last_verified_at": ts_60d}, now)
+        self.assertGreater(d_dec, d_got)
+        self.assertGreater(d_got, d_fac)
+
+        # 2) Sanitizer fast-paths still catch secrets and case-insensitive PuTTY keys
+        self.assertTrue(sanitizer.contains_private_key("putty-user-key-file-2: ssh-rsa"))
+        self.assertEqual(sanitizer.redact_secrets("plain text without secrets"), "plain text without secrets")
+        self.assertNotIn("1234567890abcdefghij", sanitizer.redact_secrets("token=sk-1234567890abcdefghij"))
+        self.assertEqual(sanitizer.strip_ansi("plain\nline"), "plain\nline")
+        self.assertEqual(sanitizer.strip_ansi("\x1b[31mhi\x1b[0m\r\n"), "hi\n")
+
+        # 3) detector.infer_status uses single-pass pre-cleaned lines with identical hash
+        sample = "line one\n\x1b[32m❯ 1. Yes\x1b[0m\n↑/↓ to navigate · enter to confirm · esc to cancel\n"
+        st_inf, h_inf, _ = detector.infer_status("claude", "title", sample, now, 8.0, None)
+        self.assertEqual(st_inf, "waiting_input")
+        self.assertEqual(h_inf, detector.output_hash(sample))
+
+        # 4) MCP schema exposes evidence & valid_when
+        out_buf = io.StringIO()
+        mmcp.serve_mcp_stdio(
+            search_fn=lambda a: {"ok": True, "context_block": ""},
+            propose_fn=lambda a: {"ok": True},
+            in_stream=io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"),
+            out_stream=out_buf,
+            version="0.3.17",
+        )
+        tools = json.loads(out_buf.getvalue().splitlines()[0])["result"]["tools"]
+        prop_p = [t for t in tools if t["name"] == "memory_propose"][0]["inputSchema"]["properties"]
+        self.assertIn("evidence", prop_p)
+        self.assertIn("valid_when", prop_p)
+
+        # 5) Default global_require_approval=True guards global proposals while node auto-activates
+        with tempfile.TemporaryDirectory() as td:
+            st = StateStore(os.path.join(td, "state.db"))
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg, st, Notifier(cfg, st))
+            srv = WebConsoleServer(
+                {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
+                router, full_cfg=cfg,
+            )
+            srv.start()
+            base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+            b_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            c_op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
+
+            def req_j(op, method, path, body=None, hdrs=None):
+                h = dict(hdrs or {})
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                if data is not None:
+                    h["Content-Type"] = "application/json"
+                rq = urllib.request.Request(base + path, data=data, headers=h, method=method)
+                try:
+                    with op.open(rq, timeout=5) as rp:
+                        return rp.status, json.loads(rp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read().decode("utf-8"))
+
+            try:
+                bh = {"Authorization": "Bearer " + srv.agent_token}
+                ch = {"X-Requested-With": "ai-panel"}
+                # global via Bearer -> pending review by default
+                _, g_res = req_j(b_op, "POST", "/api/memories", {
+                    "title": "global convention", "content": "always use strict utf-8 encoding across all scripts",
+                    "scope": "global", "evidence": "seen UnicodeDecodeError", "valid_when": "Python 3.7+",
+                }, hdrs=bh)
+                self.assertEqual(g_res["item"]["status"], "pending")
+                self.assertEqual(g_res["item"]["source_ref"]["valid_when"], "Python 3.7+")
+                self.assertEqual(g_res["item"]["source_ref"]["evidence_quote"], "seen UnicodeDecodeError")
+
+                # node via Bearer -> auto-activates immediately!
+                _, n_res = req_j(b_op, "POST", "/api/memories", {
+                    "title": "local sqlite wal", "content": "avoid sqlite wal mode on old centos host",
+                    "scope": "node", "node_id": "n1", "evidence": "sqlite3.OperationalError", "valid_when": "SQLite 3.6.20",
+                }, hdrs=bh)
+                self.assertEqual(n_res["item"]["status"], "active")
+                _, sr = req_j(b_op, "GET", "/api/memories?q=sqlite+wal&node=n1", hdrs=bh)
+                self.assertIn("[前提: SQLite 3.6.20]", sr["context_block"])
+
+                # Web edit updates valid_when / evidence cleanly
+                self.assertEqual(req_j(c_op, "POST", "/api/auth/login", {"username": "admin", "password": "pw123"})[0], 200)
+                _, u_res = req_j(c_op, "POST", "/api/memories/update", {
+                    "id": n_res["item"]["id"], "version": n_res["item"]["version"],
+                    "valid_when": "SQLite < 3.7", "evidence": "PRAGMA journal_mode=WAL returns delete",
+                }, hdrs=ch)
+                self.assertEqual(u_res["item"]["source_ref"]["valid_when"], "SQLite < 3.7")
+
+                # audit().high_hit_stale_risk flags hit_count>=3 & age>=30d
+                with st._lock:
+                    old_ts = now - 40.0 * 86400.0
+                    st._conn.execute("UPDATE memories SET hit_count=7, last_verified_at=? WHERE id=?", (old_ts, n_res["item"]["id"]))
+                    st._conn.commit()
+                srv.memory._bump_rev()
+                _, aud = req_j(c_op, "GET", "/api/memories/audit")
+                self.assertTrue(any(x["id"] == n_res["item"]["id"] for x in aud["high_hit_stale_risk"]))
+            finally:
+                srv.stop()
+                st.close()
+
+        # 6) Frontend markers
+        for marker in ("memInpValidWhen", "memInpEvidence", "高频命中待复核", "全局·自动入库"):
             self.assertIn(marker, APP_HTML)
 
 

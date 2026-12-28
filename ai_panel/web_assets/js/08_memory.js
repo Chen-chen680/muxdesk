@@ -263,8 +263,11 @@ function _memRenderItems(listEl) {
       : '';
     const conflictNote = sr.conflict_with ? `<span class="mem-chip warn" title="与现有记忆相似">疑似重复</span>` : '';
     const srcChip = it.source_kind === 'transcript' ? `<span class="mem-chip">提炼</span>`
-      : (it.source_kind === 'agent' ? `<span class="mem-chip">自动入库</span>` : '');
+      : (it.source_kind === 'agent' ? `<span class="mem-chip${it.scope === 'global' ? ' warn' : ''}">${it.scope === 'global' ? '全局·自动入库' : '自动入库'}</span>` : '');
     const cwdLbl = sr.cwd_label ? `<span title="${esc(it.scope_key || '')}">目录: ${esc(sr.cwd_label)}</span>` : '';
+    const validNote = sr.valid_when
+      ? `<div class="mem-evidence">前提：${esc(sr.valid_when)}</div>`
+      : '';
     const evQuote = sr.evidence_quote
       ? `<div class="mem-evidence">证据：${esc(sr.evidence_quote)}</div>`
       : '';
@@ -285,7 +288,7 @@ function _memRenderItems(listEl) {
         </div>
       </div>
       <div class="mem-card-body">${esc(it.content || '')}</div>
-      ${evQuote}${staleQuote}${staleHist}
+      ${validNote}${evQuote}${staleQuote}${staleHist}
       <div class="mem-card-meta">
         <span>验证: ${esc(dt)}</span>
         <span>命中: ${Number(it.hit_count) || 0}</span>
@@ -481,6 +484,10 @@ function openMemEditModal(memId, prefill) {
   document.getElementById('memInpScopeKey').value = e.scope_key || '';
   document.getElementById('memInpKind').value = e.kind || 'gotcha';
   document.getElementById('memInpTags').value = Array.isArray(e.tags) ? e.tags.join(', ') : (e.tags || '');
+  const vwEl = document.getElementById('memInpValidWhen');
+  if (vwEl) vwEl.value = (e.source_ref && e.source_ref.valid_when) || '';
+  const evEl = document.getElementById('memInpEvidence');
+  if (evEl) evEl.value = (e.source_ref && e.source_ref.evidence_quote) || '';
   document.getElementById('memInpPinned').checked = !!e.pinned;
   const warnBox = document.getElementById('memDupWarn');
   if (warnBox) { warnBox.style.display = 'none'; warnBox.innerHTML = ''; }
@@ -508,7 +515,7 @@ function openMemEditModal(memId, prefill) {
   const supBtn = document.getElementById('memModalSuppressBtn');
   if (supBtn) supBtn.style.display = (e.id && e.status === 'active') ? 'inline-flex' : 'none';
   const adv = document.getElementById('memAdvancedDet');
-  if (adv) adv.open = !!(e.scope_key);
+  if (adv) adv.open = !!(e.scope_key || (e.source_ref && (e.source_ref.valid_when || e.source_ref.evidence_quote)));
   updateMemCharCounts();
   updateMemScopeHint();
   bg.classList.add('open');
@@ -559,6 +566,8 @@ async function saveMemEditModal(forceDup) {
   const scopeKey = (document.getElementById('memInpScopeKey').value || '').trim();
   const kind = document.getElementById('memInpKind').value || 'gotcha';
   const tags = (document.getElementById('memInpTags').value || '').trim();
+  const validWhen = ((document.getElementById('memInpValidWhen') || {}).value || '').trim();
+  const evidence = ((document.getElementById('memInpEvidence') || {}).value || '').trim();
   const pinned = !!document.getElementById('memInpPinned').checked;
   const supersedesId = (document.getElementById('memInpSupersede').value || '').trim();
   if (!content) { toast('记忆正文不能为空', true); return; }
@@ -570,6 +579,8 @@ async function saveMemEditModal(forceDup) {
       id: e.id,
       version: e.version,
       title, content, scope, scope_key: scopeKey, kind, tags, pinned,
+      valid_when: validWhen,
+      evidence,
       status: e.status === 'pending' ? 'active' : e.status,
       supersedes_id: supersedesId,
       cwd: e.cwd || ctx.cwd || '',
@@ -579,6 +590,8 @@ async function saveMemEditModal(forceDup) {
   } else {
     res = await apiPostJson('/api/memories', {
       title, content, scope, scope_key: scopeKey, kind, tags, pinned,
+      valid_when: validWhen,
+      evidence,
       status: 'active',
       source_kind: e.source_kind || 'manual',
       source_ref: e.source_ref || {},
@@ -706,7 +719,7 @@ function copyMemoryGuide() {
   const guide = [
     '## MuxDesk 跨 Agent 长期记忆（默认自动入库，已接入 `muxdesk-memory` MCP）',
     '- 排查环境/构建/部署报错、进入陌生模块或新项目沿用历史经验前，调用 `memory_search`（可用 `mode="index"` 先看单行索引，再用 `memory_get` 取全文）。',
-    '- 发现跨会话可复用的踩坑（gotcha）、环境怪癖（node）或已拍板决策（decision）时，调用 `memory_propose`（默认自动生效；禁存密钥、临时 PID/端口或未提交状态）。',
+    '- 发现跨会话可复用的踩坑（gotcha）、环境怪癖（node）或已拍板决策（decision）时，优先用窄作用域（`project`/`node`，`global` 会进待审）调用 `memory_propose`，并尽量附上 `evidence` 与 `valid_when`（前提/版本）；禁存密钥、临时 PID/端口或未提交状态。',
     '- 若某条记忆与当前代码或实测冲突，以实测为准，并调用 `memory_flag_stale` 标记。',
   ].join('\n');
   copyText(guide, '已复制 Agent 记忆接入指引');
@@ -727,8 +740,10 @@ async function memOpenAudit() {
     listEl.innerHTML = `<div class="empty" style="padding:20px">${esc((d && d.error) || '体检失败')}</div>`;
     return;
   }
-  const staleL = d.stale || [], quarL = d.quarantined || [], dupL = d.duplicates || [], coldL = d.cold || [], unmL = d.unmatched_projects || [];
+  const hhL = d.high_hit_stale_risk || [], staleL = d.stale || [], quarL = d.quarantined || [], dupL = d.duplicates || [], coldL = d.cold || [], unmL = d.unmatched_projects || [];
   let h = `<div class="mem-ctx-row"><span>记忆库体检结果</span><button type="button" class="btn btn-sm" onclick="loadMemoryPanel(true)">返回列表</button></div>`;
+  h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>高频命中待复核（命中>=3且超30天: ${hhL.length}）</span></div>`
+    + (hhL.length ? hhL.slice(0, 8).map(x => `<div class="mem-doc-row"><span>${esc(x.title)} <span class="mem-chip warn">命中 ${Number(x.hit_count)||0}</span></span><button type="button" class="btn btn-sm" onclick="memQuickAction('${esc(x.id)}','verify',${Number(x.version)||1})">仍有效</button></div>`).join('') : '<div style="font-size:11px;color:var(--muted)">无高频待复核条目</div>') + '</div>';
   h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>疑似过期 (${staleL.length})</span><button type="button" class="btn btn-sm" onclick="memSetFilter('stale')">去筛查</button></div>`
     + (staleL.length ? staleL.slice(0, 8).map(x => `<div class="mem-doc-row"><span>${esc(x.title)}</span><span class="mem-chip err">标错 ${(x.source_ref && x.source_ref.stale_flags) || 1}</span></div>`).join('') : '<div style="font-size:11px;color:var(--muted)">无疑似过期条目</div>') + '</div>';
   h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>多次标错已自动隔离 (${quarL.length})</span><button type="button" class="btn btn-sm" onclick="memSetFilter('quarantined')">去查看</button></div>`

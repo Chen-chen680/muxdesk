@@ -229,6 +229,7 @@ class WebConsoleServer:
         mem_cfg = (full_cfg or {}).get("memory") if isinstance((full_cfg or {}).get("memory"), dict) else {}
         mem_aliases = mem_cfg.get("project_aliases") if isinstance(mem_cfg.get("project_aliases"), dict) else {}
         mem_req_app = bool(mem_cfg.get("require_approval", False))
+        mem_glob_req = bool(mem_cfg.get("global_require_approval", True))
         mem_q_thr = int(mem_cfg.get("stale_quarantine_threshold", 2) or 2)
         mem_q_cd = float(mem_cfg.get("stale_cooldown_sec", 60.0) if mem_cfg.get("stale_cooldown_sec") is not None else 60.0)
         self.full_cfg = full_cfg
@@ -237,6 +238,7 @@ class WebConsoleServer:
                 router.store,
                 aliases=mem_aliases,
                 require_approval=mem_req_app,
+                global_require_approval=mem_glob_req,
                 stale_quarantine_threshold=mem_q_thr,
                 stale_cooldown_sec=mem_q_cd,
             )

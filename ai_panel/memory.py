@@ -332,6 +332,9 @@ def format_context_block(
                 used += len(idx_line) + 1
             continue
         body_short = content if len(content) <= 320 else (content[:319].rstrip() + "…")
+        vw = escape_context_text(sref.get("valid_when") or "").replace("\n", " ").strip()
+        if vw:
+            body_short = "{} [前提: {}]".format(body_short, vw[:120])
         full_line = "{}: {}".format(idx_line, body_short)
         if used + len(full_line) + 1 <= budget:
             lines.append(full_line)
@@ -515,15 +518,22 @@ def _scope_boost(item: Dict[str, Any], project_key: str, node_id: str) -> float:
 
 
 def _verify_decay(item: Dict[str, Any], now: float) -> float:
+    kind = str(item.get("kind") or "gotcha").strip().lower()
+    # Differentiated half-life by kind: decisions/prefs last longest; env facts/procedures rot fastest.
+    if kind in ("decision", "preference"):
+        win_days, mid_v, floor_v = 180.0, 0.85, 0.70
+    elif kind in ("fact", "procedure"):
+        win_days, mid_v, floor_v = 45.0, 0.65, 0.45
+    else:
+        win_days, mid_v, floor_v = 90.0, 0.75, 0.60
     ref_ts = float(item.get("last_verified_at") or item.get("updated_at") or 0.0)
     if ref_ts <= 0:
-        return 0.6
+        return floor_v
     age_days = max(0.0, (now - ref_ts) / 86400.0)
-    if age_days <= 90.0:
-        return 1.0 - (0.25 * (age_days / 90.0))
-    # Bounded floor 0.6x so old valid memories remain discoverable.
-    extra = min(180.0, age_days - 90.0) / 180.0
-    return max(0.6, 0.75 - (0.15 * extra))
+    if age_days <= win_days:
+        return 1.0 - ((1.0 - mid_v) * (age_days / win_days))
+    extra = min(win_days * 2.0, age_days - win_days) / (win_days * 2.0)
+    return max(floor_v, mid_v - ((mid_v - floor_v) * extra))
 
 
 class MemoryService:
@@ -534,12 +544,14 @@ class MemoryService:
         store: Any,
         aliases: Optional[Dict[str, str]] = None,
         require_approval: bool = False,
+        global_require_approval: bool = True,
         stale_quarantine_threshold: int = 2,
         stale_cooldown_sec: float = 60.0,
     ):
         self.store = store
         self.aliases = dict(aliases or {})
         self.require_approval = bool(require_approval)
+        self.global_require_approval = bool(global_require_approval)
         self.stale_quarantine_threshold = max(1, int(stale_quarantine_threshold or 2))
         self.stale_cooldown_sec = max(0.0, float(stale_cooldown_sec if stale_cooldown_sec is not None else 60.0))
         self.boot_id = secrets.token_hex(4)
@@ -747,7 +759,8 @@ class MemoryService:
                     "error": "内容过短或疑似临时状态（如 PID/刚才重启/未提交），请只沉淀跨会话可复用的踩坑、环境约束或决策",
                 }
             pinned = False
-            if self.require_approval:
+            force_pending = self.require_approval or (self.global_require_approval and scope == "global")
+            if force_pending:
                 status = "pending"
                 s_cnt, g_cnt = self.store.count_pending_memories(username, scope=scope, scope_key=scope_key)
                 if s_cnt >= PENDING_CAP_PER_SCOPE or g_cnt >= PENDING_CAP_GLOBAL:
@@ -768,10 +781,16 @@ class MemoryService:
         source_kind = str(payload.get("source_kind") or ("agent" if is_bearer else "manual")).strip()[:24]
         source_ref = payload.get("source_ref") if isinstance(payload.get("source_ref"), dict) else {}
         clean_sref: Dict[str, Any] = {}
-        for k in ("node_id", "tool", "session", "source_file", "msg_ts", "bookmark_id", "evidence_quote", "conflict_with", "engine", "cwd_label", "stale_reason", "replaces_id"):
+        for k in ("node_id", "tool", "session", "source_file", "msg_ts", "bookmark_id", "evidence_quote", "valid_when", "conflict_with", "engine", "cwd_label", "stale_reason", "replaces_id"):
             if k in source_ref and source_ref[k] is not None:
                 max_len = 280 if k == "evidence_quote" else (64 if k == "replaces_id" else 160)
                 clean_sref[k] = sanitizer.redact_secrets(str(source_ref[k]))[:max_len]
+        raw_ev = str(payload.get("evidence") or payload.get("evidence_quote") or "").strip()
+        if raw_ev and not clean_sref.get("evidence_quote"):
+            clean_sref["evidence_quote"] = sanitizer.redact_secrets(raw_ev)[:280]
+        raw_vw = str(payload.get("valid_when") or "").strip()
+        if raw_vw and not clean_sref.get("valid_when"):
+            clean_sref["valid_when"] = sanitizer.redact_secrets(raw_vw)[:160]
         raw_rep = str(payload.get("replaces_id") or "").strip()
         if raw_rep and re.match(r"^mem_[0-9]+_[0-9a-f]{4,16}$", raw_rep):
             clean_sref["replaces_id"] = raw_rep
@@ -914,13 +933,31 @@ class MemoryService:
             fields["scope_key"] = new_sk
             fields["content_hash"] = compute_content_hash(new_scope, new_sk, cc)
             # Substantive text correction clears stale penalties and refreshes verification timestamp.
+            sref_e = dict(cur.get("source_ref") or {})
+            sref_dirty = False
             if ct != cur.get("title") or cc != cur.get("content"):
                 fields["last_verified_at"] = now
-                sref_e = dict(cur.get("source_ref") or {})
                 if sref_e.get("stale_flags") or sref_e.get("stale_reason") or sref_e.get("quarantined"):
                     _clear_stale_meta(sref_e)
-                    fields["source_ref_json"] = json.dumps(sref_e, ensure_ascii=False)
+                    sref_dirty = True
                 touched_active = True
+            if "valid_when" in payload:
+                vw_val = sanitizer.redact_secrets(str(payload.get("valid_when") or "").strip())[:160]
+                if vw_val:
+                    sref_e["valid_when"] = vw_val
+                else:
+                    sref_e.pop("valid_when", None)
+                sref_dirty = True
+                touched_active = True
+            if "evidence" in payload or "evidence_quote" in payload:
+                ev_val = sanitizer.redact_secrets(str(payload.get("evidence", payload.get("evidence_quote", "")) or "").strip())[:280]
+                if ev_val:
+                    sref_e["evidence_quote"] = ev_val
+                else:
+                    sref_e.pop("evidence_quote", None)
+                sref_dirty = True
+            if sref_dirty:
+                fields["source_ref_json"] = json.dumps(sref_e, ensure_ascii=False)
             if "kind" in payload:
                 k = str(payload["kind"]).strip().lower()
                 if k in VALID_KINDS:
@@ -1258,6 +1295,7 @@ class MemoryService:
         arch_rows = self.store.list_memories_raw(username, statuses=["archived"], limit=1000)
 
         stale_items: List[Dict[str, Any]] = []
+        high_hit_risk: List[Dict[str, Any]] = []
         cold_items: List[Dict[str, Any]] = []
         unmatched_items: List[Dict[str, Any]] = []
         for it in active_rows:
@@ -1265,10 +1303,15 @@ class MemoryService:
             if int(sref.get("stale_flags") or 0) > 0:
                 stale_items.append(it)
             ref_ts = float(it.get("last_verified_at") or it.get("updated_at") or 0.0)
-            if int(it.get("hit_count") or 0) == 0 and not it.get("pinned") and ref_ts > 0 and (now - ref_ts) >= 60.0 * 86400.0:
+            hits_n = int(it.get("hit_count") or 0)
+            if hits_n >= 3 and ref_ts > 0 and (now - ref_ts) >= 30.0 * 86400.0:
+                high_hit_risk.append(it)
+            if hits_n == 0 and not it.get("pinned") and ref_ts > 0 and (now - ref_ts) >= 60.0 * 86400.0:
                 cold_items.append(it)
             if it.get("scope") == "node" and str(it.get("scope_key") or "").startswith("node:"):
                 unmatched_items.append(it)
+        high_hit_risk.sort(key=lambda x: -int(x.get("hit_count") or 0))
+        high_hit_risk = high_hit_risk[:10]
 
         quarantined_items = [r for r in arch_rows if bool((r.get("source_ref") or {}).get("quarantined"))]
 
@@ -1305,6 +1348,7 @@ class MemoryService:
         dup_pairs.sort(key=lambda x: -x["score"])
         return {
             "ok": True,
+            "high_hit_stale_risk": high_hit_risk,
             "stale": stale_items,
             "quarantined": quarantined_items,
             "duplicates": dup_pairs,
@@ -1404,7 +1448,7 @@ def doctor_report(
     db_path: str = "",
     hub_nodes: Optional[List[Dict[str, Any]]] = None,
     project_aliases: Optional[Dict[str, str]] = None,
-    min_version: str = "0.3.16",
+    min_version: str = "0.3.17",
 ) -> Dict[str, Any]:
     """Read-only diagnostics for CLI thin guides, local snapshot/DB health, and remote node versions."""
     home = home_dir or os.path.expanduser("~")

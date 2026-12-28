@@ -1,12 +1,13 @@
 """Background monitoring daemon, lifecycle helpers, and RPC client."""
 
+import hashlib
 import logging
 import os
 import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import detector, tmux_ctl
 from .config import get_db_path, get_log_path, get_pid_path, get_socket_path, load_config
@@ -77,6 +78,7 @@ class MonitorDaemon:
         self._stop = False
         self._last_prune_at = 0.0
         self._last_mem_flush_at = 0.0
+        self._pane_raw_cache: Dict[str, Tuple[str, str, str, str]] = {}
 
     def _maybe_flush_memory_hits(self, now: float) -> None:
         if (now - self._last_mem_flush_at) < 60.0:
@@ -171,14 +173,44 @@ class MonitorDaemon:
             if not ok:
                 raw_out = ""
 
-            new_status, new_hash, err_hint = detector.infer_status(
-                tool=tool,
-                title=str(info["title"]),
-                raw_output=raw_out,
-                now=now,
-                idle_done_sec=poll_idle_done,
-                prev_record=prev,
+            raw_sig = ""
+            if prev is not None:
+                raw_sig = hashlib.sha1(
+                    "{}|{}|{}|{}|{}|{}|{}".format(
+                        tool,
+                        info["title"],
+                        prev.get("status", ""),
+                        prev.get("source", ""),
+                        prev.get("last_hook_at", 0.0),
+                        prev.get("last_output_hash", ""),
+                        raw_out,
+                    ).encode("utf-8", errors="replace")
+                ).hexdigest()
+            cached = self._pane_raw_cache.get(pane_id) if prev is not None else None
+            need_timeout = (
+                prev is not None
+                and str(prev.get("status", "")) == "running"
+                and (now - float(prev.get("last_change_at") or now)) >= (1.5 if tool == "claude" else poll_idle_done)
             )
+            need_hook_expire = (
+                prev is not None
+                and str(prev.get("source", "")) == "hook"
+                and float(prev.get("last_hook_at") or 0.0) > 0.0
+                and (now - float(prev.get("last_hook_at") or 0.0)) >= 300.0
+            )
+            if cached is not None and cached[0] == raw_sig and not need_timeout and not need_hook_expire:
+                new_status, new_hash, err_hint = cached[1], cached[2], cached[3]
+            else:
+                new_status, new_hash, err_hint = detector.infer_status(
+                    tool=tool,
+                    title=str(info["title"]),
+                    raw_output=raw_out,
+                    now=now,
+                    idle_done_sec=poll_idle_done,
+                    prev_record=prev,
+                )
+                if raw_sig:
+                    self._pane_raw_cache[pane_id] = (raw_sig, new_status, new_hash, err_hint)
             if prev is None:
                 summary = extract_summary(raw_out, max_lines=summary_lines) if raw_out else ""
                 rec = {
@@ -311,6 +343,7 @@ class MonitorDaemon:
             if pid_key.startswith("hook:"):
                 continue
             if pid_key not in seen_ids:
+                self._pane_raw_cache.pop(pid_key, None)
                 old_status = str(existing.get("status", "idle"))
                 old_since = float(existing.get("status_since") or now)
                 existing["prev_status"] = old_status

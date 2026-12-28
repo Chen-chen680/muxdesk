@@ -4639,6 +4639,15 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertEqual(item["repo_name"], "RepoX")
         self.assertEqual(item["summary"], "Hello world")
         self.assertTrue(item["updated"].startswith("2023-"))
+        with mock.patch.object(ku_doc, "find_ku_bin", return_value="/bin/true"), mock.patch.object(
+            ku_doc,
+            "_run_ku",
+            return_value=(0, {"result": {"content": None, "text": "# Hello\n\nBody text", "docInfo": {"name": "Spec Doc"}}}, "", False),
+        ):
+            rd = ku_doc.read_doc(url="https://example.com/knowledge/a/b/c", cfg={})
+            self.assertTrue(rd["ok"])
+            self.assertEqual(rd["name"], "Spec Doc")
+            self.assertIn("Body text", rd["content"])
 
         # 3. Frontend markers for per-pane binding, multi-tab side sessions, scroll & tools, managed ku-doc
         for marker in (

@@ -322,6 +322,45 @@ def search_docs(query: str, cfg: Optional[Dict[str, Any]] = None, limit: int = 1
     return {"ok": True, "managed": True, "query": q, "items": items}
 
 
+def _extract_block_text(node: Any) -> List[str]:
+    lines: List[str] = []
+    if isinstance(node, list):
+        for child in node:
+            lines.extend(_extract_block_text(child))
+    elif isinstance(node, dict):
+        t = node.get("text")
+        if isinstance(t, str) and t.strip():
+            lines.append(t.strip())
+        if isinstance(node.get("children"), list):
+            sub = _extract_block_text(node["children"])
+            if sub:
+                btype = str(node.get("type") or "").lower()
+                if btype in ("heading", "h1", "h2", "h3", "title"):
+                    lines.append("### " + " ".join(sub))
+                elif btype in ("list-item", "li"):
+                    lines.append("- " + " ".join(sub))
+                else:
+                    lines.extend(sub)
+    return lines
+
+
+def _extract_doc_content(data: Dict[str, Any]) -> str:
+    # Upstream `query-content -protocol markdown` returns Markdown in `result.text` (with `result.content = null`).
+    for key in ("text", "markdown"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    raw_c = data.get("content")
+    if isinstance(raw_c, str) and raw_c.strip():
+        return raw_c.strip()
+    if isinstance(raw_c, (dict, list)):
+        extracted = [ln for ln in _extract_block_text(raw_c) if ln.strip()]
+        if extracted:
+            return "\n\n".join(extracted)
+        return json.dumps(raw_c, ensure_ascii=False, indent=2)
+    return ""
+
+
 def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     ku_bin = find_ku_bin(cfg)
     info = parse_ku_url(url) if url else {}
@@ -394,17 +433,20 @@ def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = No
     title = doc_id or url or "知识库文档"
     content = ""
     if isinstance(payload, dict):
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-        doc_info = data.get("docInfo") if isinstance(data.get("docInfo"), dict) else {}
-        title = str(doc_info.get("title") or data.get("title") or data.get("name") or title)
-        raw_c = data.get("content") or data.get("markdown") or ""
-        if isinstance(raw_c, (dict, list)):
-            content = json.dumps(raw_c, ensure_ascii=False, indent=2)
+        if isinstance(payload.get("result"), dict):
+            data = payload["result"]
+        elif isinstance(payload.get("data"), dict):
+            data = payload["data"]
         else:
-            content = str(raw_c)
+            data = payload
+        doc_info = data.get("docInfo") if isinstance(data.get("docInfo"), dict) else {}
+        title = str(doc_info.get("title") or doc_info.get("name") or data.get("title") or data.get("name") or title)
+        content = _extract_doc_content(data)
     else:
         content = json.dumps(payload, ensure_ascii=False, indent=2) if payload is not None else ""
 
+    if not content.strip():
+        content = "> 该文档暂无可提取的 Markdown/文本正文（可能为空文档、画板或纯图片演示页），可点击右上角「↗」在浏览器中查看原文。"
     content = redact_secrets(content)
     truncated = len(content) > _MAX_CONTENT_CHARS
     return {

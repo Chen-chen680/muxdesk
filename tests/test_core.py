@@ -4352,6 +4352,75 @@ class TestAnsiSkillsHub(unittest.TestCase):
         ):
             self.assertIn(marker, web_static.APP_HTML)
 
+    def test_v0323_dup_agent_guard_and_remote_noise_filter(self):
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from ai_panel.hub import NodeHub
+
+        changes = []
+        hub = NodeHub(on_change=lambda: changes.append(1))
+        r_new = hub.heartbeat({"node_id": "n1", "version": "0.3.17", "panes": [{"pane_id": "%1", "status": "running", "tracked": True}]})
+        self.assertTrue(r_new["ok"])
+        self.assertFalse(r_new.get("superseded", False))
+        c0 = len(changes)
+
+        # Older duplicate heartbeat is ignored without overwriting version or triggering SSE
+        r_old = hub.heartbeat({"node_id": "n1", "version": "0.2.2", "panes": [{"pane_id": "%1", "status": "idle", "tracked": True}]})
+        self.assertTrue(r_old["ok"])
+        self.assertTrue(r_old.get("superseded"))
+        self.assertEqual(len(changes), c0)
+        nodes = hub.list_nodes()
+        self.assertEqual(nodes[0]["version"], "0.3.17")
+        self.assertIn("0.2.2", nodes[0]["duplicate_versions"])
+
+        # Older duplicate poll does not steal RPC from newer agent
+        hub._queues["n1"].append(type("R", (), {"req_id": "r1", "cmd": "ping", "args": {}})())
+        self.assertIsNone(hub.poll_command("n1", timeout_sec=1.0, agent_version="0.2.2"))
+        got = hub.poll_command("n1", timeout_sec=1.0, agent_version="0.3.17")
+        self.assertIsNotNone(got)
+        self.assertEqual(got["req_id"], "r1")
+
+        # Remote /api/transcript filters injected compact summary noise returned by stale agents
+        with tempfile.TemporaryDirectory() as td:
+            st = StateStore(os.path.join(td, "state.db"))
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg, st, Notifier(cfg, st))
+            srv = WebConsoleServer(
+                {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
+                router, full_cfg=cfg,
+            )
+            srv.start()
+            base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
+            try:
+                rq_lg = urllib.request.Request(
+                    base + "/api/auth/login",
+                    data=json.dumps({"username": "admin", "password": "pw123"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with op.open(rq_lg, timeout=5) as r_lg:
+                    self.assertEqual(r_lg.status, 200)
+                fake_remote = {
+                    "ok": True,
+                    "messages": [
+                        {"role": "user", "text": "测试结果怎么样了"},
+                        {"role": "user", "text": "This session is being continued from a previous conversation...\n<system-reminder>..."},
+                        {"role": "assistant", "text": "done"},
+                    ],
+                    "message_count": 3,
+                }
+                with mock.patch.object(srv.hub, "call_node", return_value=fake_remote):
+                    with op.open(base + "/api/transcript?node=n1&tool=claude&target=%251&limit=32", timeout=5) as r_tr:
+                        d_tr = json.loads(r_tr.read().decode("utf-8"))
+                self.assertEqual(len(d_tr["messages"]), 2)
+                self.assertEqual(d_tr["messages"][0]["text"], "测试结果怎么样了")
+                self.assertEqual(d_tr["messages"][1]["role"], "assistant")
+            finally:
+                srv.stop()
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

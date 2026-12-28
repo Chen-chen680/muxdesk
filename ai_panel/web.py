@@ -521,7 +521,8 @@ class WebConsoleServer:
                         timeout = float(qs.get("timeout", ["20"])[0])
                     except ValueError:
                         timeout = 20.0
-                    cmd_obj = app.hub.poll_command(node_id, timeout_sec=timeout)
+                    agent_ver = (qs.get("ver", [""])[0] or "").strip()
+                    cmd_obj = app.hub.poll_command(node_id, timeout_sec=timeout, agent_version=agent_ver)
                     self.close_connection = True
                     self._send_json(200, {"ok": True, "command": cmd_obj}, extra_headers=[("Connection", "close")])
                     return
@@ -1026,6 +1027,15 @@ class WebConsoleServer:
                             "transcript",
                             {"tool": tool, "target": target, "cwd": cwd, "limit": limit, "if_sig": if_sig},
                         )
+                        if isinstance(res, dict) and res.get("ok") and not res.get("unchanged") and isinstance(res.get("messages"), list):
+                            cleaned_msgs = [
+                                m for m in res["messages"]
+                                if not (isinstance(m, dict) and m.get("role") == "user" and transcript._is_injected_user_prompt(str(m.get("text") or "")))
+                            ]
+                            if len(cleaned_msgs) != len(res["messages"]):
+                                res = dict(res)
+                                res["messages"] = cleaned_msgs
+                                res["message_count"] = len(cleaned_msgs)
                     else:
                         res = app.router.execute(
                             "transcript",

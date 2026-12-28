@@ -1,12 +1,18 @@
 """Multi-node Hub coordinator for remote dev machines connecting to the central Web console."""
 
 import collections
+import re
 import threading
 import time
 import uuid
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .ansi_html import ansi_to_html
+
+
+def _parse_semver(ver: str) -> Tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))[:4]]
+    return tuple(nums) if nums else (0,)
 
 
 class _PendingRPC:
@@ -37,6 +43,8 @@ class NodeHub:
         self._lock = threading.RLock()
         self._nodes: Dict[str, Dict[str, Any]] = {}
         self._node_persist_meta: Dict[str, Any] = {}
+        self._best_agent_ver: Dict[str, Tuple[Tuple[int, ...], str, float]] = {}
+        self._dup_agent_vers: Dict[str, Dict[str, float]] = {}
         self._queues: Dict[str, Deque[_PendingRPC]] = {}
         self._conds: Dict[str, threading.Condition] = {}
         self._inflight: Dict[str, _PendingRPC] = {}
@@ -85,7 +93,22 @@ class NodeHub:
 
         changed_for_sse = False
         should_persist = False
+        in_ver = str(payload.get("version", "")).strip()
+        in_ver_t = _parse_semver(in_ver)
         with self._lock:
+            best = self._best_agent_ver.get(node_id)
+            if best is not None and (now - best[2]) < 35.0:
+                if in_ver_t < best[0]:
+                    # Ignore stale duplicate agent on the same node_id so it cannot flap node state or trigger SSE storms.
+                    if in_ver:
+                        dups = self._dup_agent_vers.setdefault(node_id, {})
+                        dups[in_ver] = now
+                    return {"ok": True, "node_id": node_id, "server_ts": now, "superseded": True, "active_version": best[1]}
+                if in_ver_t > best[0] and best[1]:
+                    dups = self._dup_agent_vers.setdefault(node_id, {})
+                    dups[best[1]] = best[2]
+            if in_ver:
+                self._best_agent_ver[node_id] = (in_ver_t, in_ver, now)
             prev_node = self._nodes.get(node_id)
             prev_sig = self._node_persist_meta.get(node_id)
             node_rec = {
@@ -93,7 +116,7 @@ class NodeHub:
                 "hostname": str(payload.get("hostname", "")),
                 "ip": str(payload.get("ip", "") or remote_ip),
                 "remote_ip": remote_ip,
-                "version": str(payload.get("version", "")),
+                "version": in_ver,
                 "panes": norm_panes,
                 "counts": counts,
                 "last_seen": now,
@@ -128,11 +151,17 @@ class NodeHub:
                 pass
         return resp
 
-    def poll_command(self, node_id: str, timeout_sec: float = 20.0) -> Optional[Dict[str, Any]]:
+    def poll_command(self, node_id: str, timeout_sec: float = 20.0, agent_version: str = "") -> Optional[Dict[str, Any]]:
         timeout_sec = max(1.0, min(float(timeout_sec), 30.0))
         deadline = time.time() + timeout_sec
+        in_ver_t = _parse_semver(agent_version) if agent_version else None
         cond = self._get_cond(node_id)
         with cond:
+            best = self._best_agent_ver.get(node_id)
+            if in_ver_t is not None and best is not None and (time.time() - best[2]) < 35.0 and in_ver_t < best[0]:
+                # Stale duplicate process: do not steal RPCs from the newer agent (sleep briefly to avoid hot spin).
+                cond.wait(timeout=min(timeout_sec, 5.0))
+                return None
             # Refresh last_seen on active long-poll.
             if node_id in self._nodes:
                 self._nodes[node_id]["last_seen"] = time.time()
@@ -201,6 +230,8 @@ class NodeHub:
                 self._nodes.pop(nid, None)
                 existed = True
             self._node_persist_meta.pop(nid, None)
+            self._best_agent_ver.pop(nid, None)
+            self._dup_agent_vers.pop(nid, None)
             q = self._queues.pop(nid, None)
             if q:
                 while q:
@@ -224,12 +255,15 @@ class NodeHub:
         with self._lock:
             for nid, info in sorted(self._nodes.items()):
                 online = (now - float(info.get("last_seen", 0.0))) < self.offline_after_sec
+                dups_map = self._dup_agent_vers.get(nid) or {}
+                dup_vers = sorted(v for v, ts in dups_map.items() if (now - ts) < 60.0 and v != info.get("version", ""))
                 out.append(
                     {
                         "node_id": nid,
                         "hostname": info.get("hostname", ""),
                         "ip": info.get("ip", ""),
                         "version": info.get("version", ""),
+                        "duplicate_versions": dup_vers,
                         "online": online,
                         "last_seen": info.get("last_seen", 0.0),
                         "pane_count": len(info.get("panes") or []),

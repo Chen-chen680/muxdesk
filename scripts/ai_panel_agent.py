@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.22"
+AGENT_VERSION = "0.3.23"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -3046,7 +3046,9 @@ class RemoteAgent:
             sys.stderr.write("[agent] submit result error: {}\n".format(exc))
 
     def poll_loop(self):
-        q = "/api/agent/poll?node={}&timeout=20".format(urllib.parse.quote(self.node_id))
+        q = "/api/agent/poll?node={}&timeout=20&ver={}".format(
+            urllib.parse.quote(self.node_id), urllib.parse.quote(AGENT_VERSION)
+        )
         with ThreadPoolExecutor(max_workers=6) as pool:
             while not self.stop_flag:
                 try:

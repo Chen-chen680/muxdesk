@@ -2482,6 +2482,46 @@
   .btw-banner-l { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 12px; color: var(--text-soft); }
   .btw-banner-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .btw-cmd-switch { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+  .btw-drawer {
+    position: fixed; right: 18px; bottom: 18px; z-index: 44;
+    width: min(540px, calc(100vw - 28px)); max-height: min(68vh, 580px);
+    display: none; flex-direction: column; overflow: hidden;
+    background: var(--panel); border: 1px solid rgba(192, 132, 252, .38);
+    border-radius: 12px; box-shadow: var(--shadow);
+  }
+  .btw-drawer.open { display: flex; animation: modalIn .12s ease; }
+  .btw-drw-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; background: var(--panel2); border-bottom: 1px solid var(--border); flex: 0 0 auto;
+  }
+  .btw-drw-meta { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .btw-drw-st { font-size: 11px; color: var(--run); white-space: nowrap; flex: 0 0 auto; }
+  .btw-drw-st.is-done { color: var(--done); }
+  .btw-drw-st.is-err { color: var(--err); }
+  .btw-hbtn { height: 24px; padding: 0 6px; font-size: 11px; }
+  .btw-drw-q {
+    padding: 8px 12px; font-size: 12.5px; line-height: 1.5; color: var(--heading);
+    background: rgba(192, 132, 252, .07); border-bottom: 1px solid var(--border);
+    max-height: 84px; overflow-y: auto; flex: 0 0 auto; word-break: break-word;
+  }
+  .btw-drw-body {
+    flex: 1 1 auto; min-height: 80px; overflow-y: auto; padding: 12px 14px;
+    background: var(--viewer-bg);
+  }
+  .btw-drw-body .md-view { font-size: clamp(12.5px, calc(var(--chat-font-size) * 0.92), 15px); line-height: 1.62; }
+  .btw-drw-wait { color: var(--muted); font-size: 12.5px; padding: 18px 2px; text-align: center; }
+  .btw-raw-pre {
+    margin: 0; white-space: pre-wrap; word-break: break-word; color: var(--text-soft);
+    font-family: "JetBrains Mono", ui-monospace, Menlo, monospace; font-size: 12px; line-height: 1.55;
+  }
+  .btw-drw-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 10px; border-top: 1px solid var(--border); background: var(--panel2);
+    font-size: 11px; color: var(--muted); flex: 0 0 auto;
+  }
+  @media (max-width: 860px) {
+    .btw-drawer { left: 8px; right: 8px; bottom: 8px; width: auto; max-height: 76vh; }
+  }
   .sel-ask-pop {
     position: fixed; z-index: 95; display: none; align-items: center; gap: 2px;
     padding: 4px; border-radius: 9px;

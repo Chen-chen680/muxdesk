@@ -127,10 +127,10 @@ function openBtwModal(targetPane, cmdOverride, slotIdx, prefill) {
   if (tagEl) tagEl.textContent = `${p.session} · ${p.tool} · ${p.node_id}`;
   const hintEl = document.getElementById('btwHint');
   if (hintEl) {
-    if (p.tool === 'claude') hintEl.textContent = 'Claude Code 临时旁路覆盖层，不污染主上下文；提问后切到终端查看，可用 Space / Enter / Esc 关闭。';
-    else if (p.tool === 'codex') hintEl.textContent = 'Codex 旁路追问（/btw 为 /side 别名），不打断主线任务；发送后在终端查看结果。';
-    else if (p.tool === 'agy') hintEl.textContent = 'agy 旁路提问，不写入主对话记录；发送后在终端查看结果。';
-    else hintEl.textContent = '发送 /btw 旁路说明或追问（不打断主任务），在终端视图实时查看。';
+    if (p.tool === 'claude') hintEl.textContent = 'Claude Code 临时旁路提问，不污染主上下文；结果在右下角浮窗渲染为 Markdown，关闭时自动发 Esc。';
+    else if (p.tool === 'codex') hintEl.textContent = 'Codex 旁路追问（/btw 为 /side 别名），不打断主线任务；自动提取分栏内容并渲染为 Markdown。';
+    else if (p.tool === 'agy') hintEl.textContent = 'agy 旁路提问，不写入主对话记录；结果在右下角浮窗渲染为 Markdown。';
+    else hintEl.textContent = '发送 /btw 旁路追问（不打断主任务），后台提取并在浮窗渲染为 Markdown。';
   }
   const sw = document.getElementById('btwCmdSwitch');
   if (sw) sw.style.display = (p.tool === 'codex') ? 'flex' : 'none';
@@ -153,27 +153,232 @@ function onBtwInputKeydown(ev) {
     submitBtwModal();
   }
 }
-async function sendBtwQuestion(question, cmdOverride, targetPane, slotIdx) {
-  const p = targetPane || currentPane();
-  if (!p) return false;
-  const q = String(question || '').trim();
-  const cmd = (cmdOverride === '/side' && p.tool === 'codex') ? '/side' : '/btw';
-  const fullTxt = q ? `${cmd} ${q}` : cmd;
-  const inTile = (typeof slotIdx === 'number' && slotIdx >= 0 && typeof mlSetSlotTab === 'function');
-  const d = await apiCmd('send', { target: p.pane_id, text: fullTxt, queue: false, force: true }, p.node_id);
-  if (!d || !d.ok) return false;
-  if (typeof pushPromptHistory === 'function') pushPromptHistory(p.remote_key, fullTxt);
-  fastPollUntil = Date.now() + 12000;
-  if (inTile) {
+let btwDrawerState = {
+  open: false, pane: null, slotIdx: -1, cmd: '/btw', question: '',
+  beforeText: '', rawText: '', answerText: '', mode: 'md',
+  status: 'idle', timer: 0, pollCount: 0, stableCount: 0, lastSig: '', reqSeq: 0,
+};
+const _BTW_NOISE_RE = /^(?:press\s+(?:space|enter|esc)|esc\s+to\s+(?:interrupt|cancel|close)|←\s*for\s+agents|\?\s*for\s+shortcuts|\^\/\s*for\s+side|goal\s+stalled|gpt-\d|claude-|ask\s+codex|type\s+your\s+message|queued\s+follow-up|working\s*\(|running\s+|[›❯>]\s*$|[─━╭╮╰╯┌┐└┘├┤┬┴┼│┃\s]+$|⚠\s*\d+\s+warning)/i;
+
+function _btwStripAnsi(s) {
+  return String(s || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\r\n?/g, '\n');
+}
+function _btwCleanLine(ln) {
+  return String(ln || '')
+    .replace(/^[\s╭╮╰╯┌┐└┘├┤│┃]+/, '')
+    .replace(/[\s╭╮╰╯┌┐└┘├┤│┃]+$/, '')
+    .replace(/\s+$/, '');
+}
+function _btwIsChromeLine(ln) {
+  const t = String(ln || '').trim();
+  if (!t) return false;
+  if (_BTW_NOISE_RE.test(t)) return true;
+  if (/^(?:enter|space|esc)\s*\/\s*(?:enter|space|esc)/i.test(t)) return true;
+  if (/to\s+dismiss\s*$/i.test(t)) return true;
+  return false;
+}
+function _extractBtwOverlayText(tool, afterRaw, beforeRaw, question) {
+  const afterTxt = _btwStripAnsi(afterRaw);
+  const beforeTxt = _btwStripAnsi(beforeRaw);
+  const aLines = afterTxt.split('\n');
+  const qNorm = String(question || '').trim().toLowerCase();
+  const qPrefix = qNorm.slice(0, 22);
+
+  // 1) Codex vertical split side-pane (e.g. "main output │ side answer").
+  if (tool === 'codex') {
+    const splitCols = [];
+    for (let i = 0; i < aLines.length; i++) {
+      const idxBar = aLines[i].lastIndexOf('│');
+      if (idxBar >= 36 && idxBar < aLines[i].length - 1) splitCols.push(idxBar);
+    }
+    if (splitCols.length >= 4) {
+      // Pick the dominant right-column split position.
+      const buckets = {};
+      let bestPos = splitCols[0], bestCnt = 0;
+      splitCols.forEach(p => {
+        const bk = Math.round(p / 2) * 2;
+        buckets[bk] = (buckets[bk] || 0) + 1;
+        if (buckets[bk] > bestCnt) { bestCnt = buckets[bk]; bestPos = bk; }
+      });
+      if (bestCnt >= 4) {
+        const side = [];
+        for (let i = 0; i < aLines.length; i++) {
+          const ln = aLines[i];
+          const bar = ln.lastIndexOf('│');
+          if (bar >= bestPos - 4 && bar <= bestPos + 4) {
+            const right = ln.slice(bar + 1).replace(/\s+$/, '');
+            if (!_btwIsChromeLine(right)) side.push(right);
+          }
+        }
+        const trimmed = side.join('\n').trim();
+        if (trimmed) {
+          if (qPrefix) {
+            const ql = trimmed.toLowerCase().lastIndexOf(qPrefix);
+            if (ql >= 0) {
+              const afterQ = trimmed.slice(ql + Math.min(qNorm.length, trimmed.length - ql)).trim();
+              if (afterQ) return afterQ;
+            }
+          }
+          return trimmed;
+        }
+      }
+    }
+  }
+
+  // 2) Claude Code /btw modal overlay box (header "btw · ..." -> "Press Space, Enter, or Esc to dismiss").
+  let btwStart = -1, btwEnd = aLines.length;
+  for (let i = aLines.length - 1; i >= 0; i--) {
+    const clean = _btwCleanLine(aLines[i]);
+    if (/^\s*\/?btw\b/i.test(clean) && (clean.includes('·') || (qPrefix && clean.toLowerCase().includes(qPrefix)) || /^btw\s*$/i.test(clean))) {
+      btwStart = i + 1;
+      break;
+    }
+  }
+  if (btwStart >= 0) {
+    for (let i = btwStart; i < aLines.length; i++) {
+      const cl = _btwCleanLine(aLines[i]);
+      if (/press\s+(?:space|enter|esc)|to\s+dismiss/i.test(cl)) { btwEnd = i; break; }
+    }
+    const body = aLines.slice(btwStart, btwEnd).map(_btwCleanLine).filter(ln => !_btwIsChromeLine(ln));
+    const res = body.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    if (res) return res;
+  }
+
+  // 3) Fallback diff against baseline snapshot (agy / generic CLI / inline /btw).
+  const bSet = new Set(beforeTxt.split('\n').map(x => _btwCleanLine(x).trim()).filter(Boolean));
+  let fresh = aLines.map(_btwCleanLine).filter(ln => {
+    const t = ln.trim();
+    if (!t) return true;
+    if (_btwIsChromeLine(t)) return false;
+    return !bSet.has(t);
+  });
+  let joined = fresh.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (qPrefix && joined) {
+    const qIdx = joined.toLowerCase().indexOf(qPrefix);
+    if (qIdx >= 0) {
+      const rest = joined.slice(qIdx).split('\n').slice(1).join('\n').trim();
+      if (rest) joined = rest;
+    }
+  }
+  return joined;
+}
+
+function _renderBtwDrawer() {
+  const drw = document.getElementById('btwDrawer');
+  if (!drw) return;
+  drw.classList.toggle('open', !!btwDrawerState.open);
+  if (!btwDrawerState.open) return;
+  const p = btwDrawerState.pane;
+  const tagEl = document.getElementById('btwDrwTag');
+  const metaEl = document.getElementById('btwDrwMeta');
+  const stEl = document.getElementById('btwDrwStatus');
+  const qEl = document.getElementById('btwDrwQ');
+  const bodyEl = document.getElementById('btwDrwBody');
+  const modeBtn = document.getElementById('btwDrwModeBtn');
+  if (tagEl) tagEl.textContent = btwDrawerState.cmd || '/btw';
+  if (metaEl) metaEl.textContent = p ? `${p.session} · ${p.tool}${p.node_id !== 'local' ? ' · ' + p.node_id : ''}` : '-';
+  if (stEl) {
+    stEl.className = 'btw-drw-st' + (btwDrawerState.status === 'done' ? ' is-done' : (btwDrawerState.status === 'err' ? ' is-err' : ''));
+    stEl.textContent = btwDrawerState.status === 'waiting' ? '回答中…' : (btwDrawerState.status === 'done' ? '已完成' : (btwDrawerState.status === 'err' ? '读取异常' : ''));
+  }
+  if (modeBtn) modeBtn.textContent = btwDrawerState.mode === 'md' ? '原文' : '渲染';
+  if (qEl) {
+    qEl.style.display = btwDrawerState.question ? 'block' : 'none';
+    qEl.textContent = btwDrawerState.question || '';
+  }
+  if (!bodyEl) return;
+  const txt = btwDrawerState.mode === 'md' ? (btwDrawerState.answerText || '') : (btwDrawerState.rawText || btwDrawerState.answerText || '');
+  if (!txt.trim()) {
+    bodyEl.innerHTML = `<div class="btw-drw-wait">${btwDrawerState.status === 'waiting' ? '已发往会话，正在后台抓取回答…' : '暂未捕获到旁路文本，可点右上角「终端」查看'}</div>`;
+    return;
+  }
+  if (btwDrawerState.mode === 'md' && typeof renderMarkdownRich === 'function') {
+    bodyEl.innerHTML = `<div class="md-view">${renderMarkdownRich(txt, false, p)}</div>`;
+  } else {
+    bodyEl.innerHTML = `<pre class="btw-raw-pre">${esc(txt)}</pre>`;
+  }
+  if (btwDrawerState.status === 'waiting') bodyEl.scrollTop = bodyEl.scrollHeight;
+}
+
+function _stopBtwPoll() {
+  if (btwDrawerState.timer) { clearTimeout(btwDrawerState.timer); btwDrawerState.timer = 0; }
+}
+function _scheduleBtwPoll(delayMs) {
+  _stopBtwPoll();
+  if (!btwDrawerState.open || !btwDrawerState.pane) return;
+  btwDrawerState.timer = setTimeout(_pollBtwOnce, delayMs);
+}
+async function _pollBtwOnce() {
+  btwDrawerState.timer = 0;
+  if (!btwDrawerState.open || !btwDrawerState.pane) return;
+  const p = btwDrawerState.pane;
+  const seq = btwDrawerState.reqSeq;
+  btwDrawerState.pollCount++;
+  const data = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=120`);
+  if (!btwDrawerState.open || seq !== btwDrawerState.reqSeq) return;
+  if (!data || !data.ok) {
+    btwDrawerState.status = 'err';
+    _renderBtwDrawer();
+    return;
+  }
+  const rawTxt = _btwStripAnsi(data.text || '');
+  const extracted = _extractBtwOverlayText(p.tool, rawTxt, btwDrawerState.beforeText, btwDrawerState.question);
+  const sig = extracted.length + '|' + extracted.slice(-80);
+  if (extracted) {
+    btwDrawerState.answerText = extracted;
+    btwDrawerState.rawText = rawTxt.split('\n').slice(-40).join('\n');
+    if (sig === btwDrawerState.lastSig) btwDrawerState.stableCount++;
+    else { btwDrawerState.lastSig = sig; btwDrawerState.stableCount = 0; }
+  }
+  if (extracted && btwDrawerState.stableCount >= 3) {
+    btwDrawerState.status = 'done';
+    _renderBtwDrawer();
+    return;
+  }
+  if (btwDrawerState.pollCount >= 35) {
+    btwDrawerState.status = extracted ? 'done' : 'idle';
+    _renderBtwDrawer();
+    return;
+  }
+  _renderBtwDrawer();
+  _scheduleBtwPoll(btwDrawerState.pollCount < 4 ? 750 : 1250);
+}
+function toggleBtwDrawerMode() {
+  btwDrawerState.mode = btwDrawerState.mode === 'md' ? 'raw' : 'md';
+  _renderBtwDrawer();
+}
+function copyBtwAnswer() {
+  const txt = btwDrawerState.answerText || btwDrawerState.rawText || '';
+  if (!txt.trim()) { toast('暂无可复制的回答', true); return; }
+  copyText(txt, '已复制旁路回答');
+}
+function followUpBtwDrawer() {
+  if (!btwDrawerState.pane) return;
+  openBtwModal(btwDrawerState.pane, btwDrawerState.cmd, btwDrawerState.slotIdx);
+}
+async function closeBtwDrawer(sendEsc) {
+  _stopBtwPoll();
+  const p = btwDrawerState.pane;
+  btwDrawerState.open = false;
+  btwDrawerState.reqSeq++;
+  _renderBtwDrawer();
+  if (sendEsc && p) {
+    await apiCmd('send_key', { target: p.pane_id, key: 'esc' }, p.node_id, true);
+  }
+}
+function openBtwInTerminal() {
+  const p = btwDrawerState.pane;
+  const slotIdx = btwDrawerState.slotIdx;
+  const cmd = btwDrawerState.cmd;
+  _stopBtwPoll();
+  btwDrawerState.open = false;
+  _renderBtwDrawer();
+  if (!p) return;
+  if (typeof slotIdx === 'number' && slotIdx >= 0 && typeof mlSetSlotTab === 'function') {
     mlSetSlotTab(slotIdx, 'tail');
     if (typeof mlSetBtwBar === 'function') mlSetBtwBar(slotIdx, true);
-    toast(q ? `已发起旁路提问 ${cmd}（终端视图，Esc 关闭）` : `已发送 ${cmd}`);
-    [220, 600, 1200, 2200].forEach(ms => setTimeout(() => {
-      if (typeof mlRefreshSlot === 'function') mlRefreshSlot(slotIdx, true);
-    }, ms));
-    return true;
+    return;
   }
-  closeModals(); closeModelPop(); closeAc();
   btwBannerKey = p.remote_key;
   btwBannerTool = p.tool;
   btwBannerCmd = cmd;
@@ -181,11 +386,46 @@ async function sendBtwQuestion(question, cmdOverride, targetPane, slotIdx) {
   switchTab('tail', true);
   toggleKeypad(true);
   syncBtwBanner();
-  ipProbeTs = 0;
-  toast(q ? `已发起旁路提问 ${cmd}（终端实时显示，Esc 关闭）` : `已发送 ${cmd}`);
-  [200, 550, 1000, 1600, 2600].forEach(ms => setTimeout(() => {
-    if (selectedKey === p.remote_key && activeTab === 'tail') fetchTail(false);
-  }, ms));
+}
+
+async function sendBtwQuestion(question, cmdOverride, targetPane, slotIdx) {
+  const p = targetPane || currentPane();
+  if (!p) return false;
+  const q = String(question || '').trim();
+  const cmd = (cmdOverride === '/side' && p.tool === 'codex') ? '/side' : '/btw';
+  const fullTxt = q ? `${cmd} ${q}` : cmd;
+  // Snapshot current terminal tail silently before sending so we can diff/extract the /btw overlay cleanly
+  // WITHOUT kicking the user out of Markdown chat or multi-pane view!
+  let beforeText = '';
+  try {
+    const snap = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=120`);
+    if (snap && snap.ok) beforeText = _btwStripAnsi(snap.text || '');
+  } catch (_) {}
+  const d = await apiCmd('send', { target: p.pane_id, text: fullTxt, queue: false, force: true }, p.node_id);
+  if (!d || !d.ok) return false;
+  if (typeof pushPromptHistory === 'function') pushPromptHistory(p.remote_key, fullTxt);
+  closeModals(); closeModelPop(); closeAc();
+  _stopBtwPoll();
+  btwDrawerState = {
+    open: true,
+    pane: p,
+    slotIdx: (typeof slotIdx === 'number') ? slotIdx : -1,
+    cmd,
+    question: q || `查看上次 ${cmd}`,
+    beforeText,
+    rawText: '',
+    answerText: '',
+    mode: 'md',
+    status: 'waiting',
+    timer: 0,
+    pollCount: 0,
+    stableCount: 0,
+    lastSig: '',
+    reqSeq: btwDrawerState.reqSeq + 1,
+  };
+  _renderBtwDrawer();
+  _scheduleBtwPoll(650);
+  toast(`已发送旁路 ${cmd}（在右侧卡片渲染回答，不切终端）`);
   return true;
 }
 async function submitBtwModal() {

@@ -4444,6 +4444,28 @@ class TestAnsiSkillsHub(unittest.TestCase):
         ):
             self.assertIn(marker, web_static.APP_HTML)
 
+    def test_v0325_native_btw_drawer(self):
+        from ai_panel import web_static
+
+        for marker in (
+            'id="btwDrawer"',
+            'id="btwDrwBody"',
+            'id="btwDrwModeBtn"',
+            "_extractBtwOverlayText",
+            "toggleBtwDrawerMode",
+            "copyBtwAnswer",
+            "followUpBtwDrawer",
+            "openBtwInTerminal",
+            "closeBtwDrawer(true)",
+            "closeBtwDrawer(false)",
+        ):
+            self.assertIn(marker, web_static.APP_HTML)
+        # Ensure sendBtwQuestion no longer forces switching straight into terminal tab
+        sbq = web_static.APP_JS.split("async function sendBtwQuestion(", 1)[1].split("async function submitBtwModal(", 1)[0]
+        self.assertNotIn("switchTab('tail'", sbq)
+        self.assertNotIn("mlSetSlotTab(slotIdx, 'tail')", sbq)
+        self.assertIn("_renderBtwDrawer();", sbq)
+
 
 if __name__ == "__main__":
     unittest.main()

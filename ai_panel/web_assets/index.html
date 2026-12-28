@@ -839,7 +839,7 @@
     <span class="row" style="gap:8px"><span id="btwTitle">旁路提问</span><span class="node-tag" id="btwMetaTag">-</span></span>
     <button type="button" class="btn btn-sm btn-ghost" onclick="closeModals()">关闭</button>
   </h3>
-  <div id="btwHint" style="font-size:12px;color:var(--muted);margin-bottom:8px;line-height:1.5">不污染主上下文；发送后切到终端实时查看，可用 Enter / Space / Esc 关闭覆盖层。</div>
+  <div id="btwHint" style="font-size:12px;color:var(--muted);margin-bottom:8px;line-height:1.5">不污染主上下文；提问后在右下角浮窗以 Markdown 渲染回答（不切终端），关闭时自动发送 Esc。</div>
   <div class="btw-cmd-switch" id="btwCmdSwitch" style="display:none">
     <button type="button" class="btn btn-sm btn-active" id="btwCmdBtnBtw" onclick="setBtwModalCmd('/btw')">/btw</button>
     <button type="button" class="btn btn-sm" id="btwCmdBtnSide" onclick="setBtwModalCmd('/side')">/side</button>
@@ -854,6 +854,29 @@
     </div>
   </div>
 </div></div>
+
+<div class="btw-drawer" id="btwDrawer" role="complementary" aria-label="旁路提问回答">
+  <div class="btw-drw-hdr">
+    <div class="row" style="gap:6px;min-width:0;flex:1">
+      <span class="sk-mode-tag btw" id="btwDrwTag">/btw</span>
+      <span class="btw-drw-meta" id="btwDrwMeta">-</span>
+      <span class="btw-drw-st" id="btwDrwStatus"></span>
+    </div>
+    <div class="row" style="gap:3px;flex:0 0 auto">
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" id="btwDrwModeBtn" onclick="toggleBtwDrawerMode()" title="切换 Markdown 渲染 / 原始提取文本">原文</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="copyBtwAnswer()" title="复制回答">复制</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="followUpBtwDrawer()" title="继续发起旁路提问">追问</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="openBtwInTerminal()" title="在终端查看原始界面">终端</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="closeBtwDrawer(true)" title="关闭卡片并向终端发送 Esc 退出旁路模式">关闭</button>
+    </div>
+  </div>
+  <div class="btw-drw-q" id="btwDrwQ"></div>
+  <div class="btw-drw-body" id="btwDrwBody"><div class="btw-drw-wait">正在等待旁路回答…</div></div>
+  <div class="btw-drw-foot">
+    <span id="btwDrwFootHint">独立于主对话上下文（后台抓取并渲染为 Markdown）</span>
+    <button type="button" class="btn btn-sm btn-ghost" style="height:22px;padding:0 6px;font-size:11px" onclick="closeBtwDrawer(false)" title="仅隐藏卡片，不向终端发送 Esc">仅收起</button>
+  </div>
+</div>
 
 <div class="modal-bg" id="tplModal"><div class="modal wide" style="max-width:680px">
   <h3><span>Prompt 模板库</span><div class="row"><button type="button" class="btn btn-sm" onclick="toggleAddTemplateForm()">+ 新建模板</button><button type="button" class="btn btn-sm" onclick="closeModals()">关闭</button></div></h3>

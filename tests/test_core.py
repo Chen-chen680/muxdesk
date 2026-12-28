@@ -4634,8 +4634,10 @@ class TestAnsiSkillsHub(unittest.TestCase):
             self.assertEqual(env.get("SANDBOX_USERNAME"), "tester")
             self.assertNotIn("http_proxy", env)
             self.assertNotIn("https_proxy", env)
-        item = ku_doc._norm_doc_item({"name": "Doc A", "url": "https://example.com/k", "modified": 1700000000000})
+        item = ku_doc._norm_doc_item({"name": "<em>Doc</em> A", "url": "https://example.com/k", "modified": 1700000000000, "repoName": "RepoX", "summary": "Hello <em>world</em>"})
         self.assertEqual(item["title"], "Doc A")
+        self.assertEqual(item["repo_name"], "RepoX")
+        self.assertEqual(item["summary"], "Hello world")
         self.assertTrue(item["updated"].startswith("2023-"))
 
         # 3. Frontend markers for per-pane binding, multi-tab side sessions, scroll & tools, managed ku-doc

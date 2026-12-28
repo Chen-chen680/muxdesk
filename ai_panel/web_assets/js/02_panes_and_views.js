@@ -1031,7 +1031,7 @@ function selectPane(key) {
     lastTranscriptPrompts = []; lastTranscriptAssistant = ''; activePromptIdx = -1; pendingJumpIdx = null; lastPromptsSig = '';
     lastTranscriptMsgCount = 0; lastTranscriptTotalCount = 0; lastTranscriptTailInfo = null;
     lastLiveActivity = null; sessionFileRefs = []; activeDiffCount = 0;
-    sessionKuDocs = []; kuPanelResults = []; kuPanelMsg = ''; kuPanelMode = ''; kuPanelBusy = false;
+    sessionKuDocs = []; kuPanelResults = []; kuPanelMsg = ''; kuPanelMode = ''; kuPanelBusy = false; kuLastQuery = '';
     expandedUserFolds.clear(); expandedToolFolds.clear();
     if (typeof syncBtwDrawerForSelectedPane === 'function') syncBtwDrawerForSelectedPane(key);
     const _prevRead = readPosMap[key];
@@ -2631,6 +2631,7 @@ function _classifyFileRef(pathStr) {
   return { cat: 'code', tag: codeTag, cls: 'ft-code' };
 }
 
+let kuLastQuery = '';
 let kuGlobalStatus = { loaded: false, busy: false, available: false, managed: true, connected: false, auth_required: false, user: '', error: '' };
 async function ensureKuStatusLoaded(force) {
   if (kuGlobalStatus.busy) return;
@@ -2642,17 +2643,20 @@ async function ensureKuStatusLoaded(force) {
   if (d && d.ok) {
     kuGlobalStatus = Object.assign({ loaded: true, busy: false }, d);
   }
-  if (rightPanelOpen && rightPanelTab === 'overview') renderRightOverview();
+  if (rightPanelOpen && rightPanelTab === 'overview') renderRightOverview(false);
 }
 function toggleKuPanelMode(mode) {
   kuPanelMode = kuPanelMode === mode ? '' : mode;
   kuPanelMsg = '';
   if (kuPanelMode === 'recent') { loadKuRecent(); return; }
-  renderRightOverview();
+  renderRightOverview(true);
+  if (kuPanelMode === 'search') {
+    setTimeout(() => { const el = document.getElementById('kuSearchInput'); if (el) el.focus(); }, 20);
+  }
 }
 async function loadKuRecent(refresh) {
   kuPanelMode = 'recent'; kuPanelBusy = true; kuPanelMsg = ''; kuPanelResults = [];
-  renderRightOverview();
+  renderRightOverview(true);
   const d = await apiGet('/api/ku_doc?action=recent' + (refresh ? '&refresh=1' : ''));
   kuPanelBusy = false;
   if (!d || !d.ok) {
@@ -2666,19 +2670,26 @@ async function loadKuRecent(refresh) {
     kuGlobalStatus.auth_required = false;
     if (!kuPanelResults.length) kuPanelMsg = '暂无最近浏览记录';
   }
-  renderRightOverview();
+  renderRightOverview(true);
 }
 async function searchKuDocs() {
   const inp = document.getElementById('kuSearchInput');
-  const q = inp ? inp.value.trim() : '';
-  if (!q) { toast('请输入搜索关键词', true); return; }
+  const q = (inp ? inp.value : kuLastQuery).trim();
+  if (!q) { toast('请输入搜索关键词', true); if (inp) inp.focus(); return; }
+  kuLastQuery = q;
   kuPanelMode = 'search'; kuPanelBusy = true; kuPanelMsg = ''; kuPanelResults = [];
-  renderRightOverview();
+  renderRightOverview(true);
   const d = await apiGet(`/api/ku_doc?action=search&q=${encodeURIComponent(q)}`);
   kuPanelBusy = false;
-  if (!d || !d.ok) { kuPanelMsg = (d && d.error) || '搜索失败'; }
-  else { kuPanelResults = d.items || []; if (!kuPanelResults.length) kuPanelMsg = '未找到匹配文档'; }
-  renderRightOverview();
+  if (!d || !d.ok) {
+    kuPanelMsg = (d && d.error) || '搜索失败';
+    if (d && d.auth_required) { kuGlobalStatus.connected = false; kuGlobalStatus.auth_required = true; }
+  } else {
+    kuGlobalStatus.loaded = true; kuGlobalStatus.connected = true; kuGlobalStatus.auth_required = false;
+    kuPanelResults = d.items || [];
+    if (!kuPanelResults.length) kuPanelMsg = `未找到与「${q}」匹配的文档`;
+  }
+  renderRightOverview(true);
 }
 function addPinnedKuDoc() {
   const p = currentPane();
@@ -2739,10 +2750,15 @@ async function openKuDoc(url, title) {
   });
 }
 
-function renderRightOverview() {
+function renderRightOverview(force) {
   const box = document.getElementById('rpOverviewBody');
   const p = currentPane();
   if (!box) return;
+  // Never clobber active typing inside ku-doc search or URL mount inputs during live transcript polls.
+  if (!force) {
+    const ae = document.activeElement;
+    if (ae && box.contains(ae) && (ae.id === 'kuSearchInput' || ae.id === 'kuUrlInput' || ae.id === 'kuTitleInput')) return;
+  }
   if (!p) { box.innerHTML = '<div class="rp-empty">请选择一个会话以查看产物与知识库</div>'; return; }
   const parts = [];
 
@@ -2828,7 +2844,7 @@ function renderRightOverview() {
     return `<div class="rp-item rp-ku-item">
       <button type="button" class="rp-ku-main" onclick="openKuDoc('${esc(safeU)}','${esc(safeT)}')">
         <div class="rp-item-row">${badge}<span class="rp-item-title">${esc(it.title || rawU)}</span></div>
-        <div class="rp-item-sub">${esc(it.updated || rawU)}</div>
+        <div class="rp-item-sub">${esc([it.repo_name, it.updated, it.summary].filter(Boolean).join(' · ') || rawU)}</div>
       </button>
       <div class="rp-ku-acts">
         ${safeHref ? `<a class="rp-icon-btn" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" title="新标签打开">↗</a>` : ''}
@@ -2859,7 +2875,7 @@ function renderRightOverview() {
     </div>`;
   } else if (kuPanelMode === 'search') {
     kuHtml += `<div class="ku-form row" style="gap:4px">
-      <input class="input" id="kuSearchInput" placeholder="搜索知识库关键词..." onkeydown="if(event.key==='Enter')searchKuDocs()">
+      <input class="input" id="kuSearchInput" value="${esc(kuLastQuery)}" placeholder="输入关键词（逗号分隔多词），Enter 搜索" oninput="kuLastQuery=this.value" onkeydown="if(event.key==='Enter'){event.preventDefault();searchKuDocs();}">
       <button type="button" class="btn btn-sm btn-primary" style="flex:0 0 auto" onclick="searchKuDocs()">搜</button>
     </div>`;
   }

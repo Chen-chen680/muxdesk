@@ -203,11 +203,17 @@ def _pick_list(payload: Any) -> List[Dict[str, Any]]:
     return []
 
 
+def _strip_hl_tags(s: str) -> str:
+    return re.sub(r"</?(?:em|strong|mark|b)>", "", str(s or ""), flags=re.IGNORECASE).strip()
+
+
 def _norm_doc_item(it: Dict[str, Any]) -> Dict[str, Any]:
-    title = str(it.get("title") or it.get("docName") or it.get("name") or it.get("docTitle") or "").strip()
+    title = _strip_hl_tags(it.get("title") or it.get("docName") or it.get("name") or it.get("docTitle") or "")
     url = str(it.get("url") or it.get("docUrl") or it.get("link") or "").strip()
     doc_id = str(it.get("docGuid") or it.get("doc_id") or it.get("docId") or it.get("guid") or "").strip()
     repo_id = str(it.get("repositoryGuid") or it.get("repoGuid") or it.get("repo_id") or "").strip()
+    repo_name = _strip_hl_tags(it.get("repoName") or "")
+    summary = re.sub(r"\s+", " ", _strip_hl_tags(it.get("summary") or "")).strip()[:120]
     updated = _fmt_ts(
         it.get("updateTime") or it.get("modifyTime") or it.get("modified")
         or it.get("visitTime") or it.get("viewTime") or it.get("publishTime") or ""
@@ -218,6 +224,8 @@ def _norm_doc_item(it: Dict[str, Any]) -> Dict[str, Any]:
         "url": url,
         "doc_id": doc_id,
         "repo_id": repo_id,
+        "repo_name": repo_name,
+        "summary": summary,
         "updated": updated,
         "kind": kind,
     }
@@ -294,12 +302,23 @@ def search_docs(query: str, cfg: Optional[Dict[str, Any]] = None, limit: int = 1
     if not q:
         return {"ok": False, "error": "请输入搜索关键词"}
     ku_bin = find_ku_bin(cfg)
-    rc, payload, err, auth_err = _run_ku(
-        ku_bin, ["search", "-word", q, "-page-size", str(max(1, min(int(limit or 12), 20)))], cfg=cfg
-    )
+    lim = str(max(1, min(int(limit or 12), 20)))
+    # Support comma-separated multi-keyword queries via `-words` (up to 10 terms).
+    parts = [p.strip() for p in re.split(r"[,，]+", q) if p.strip()]
+    if len(parts) > 1:
+        args = ["search", "-words", ",".join(parts[:10]), "-page-size", lim]
+    else:
+        args = ["search", "-word", q, "-page-size", lim]
+    rc, payload, err, auth_err = _run_ku(ku_bin, args, cfg=cfg)
     if rc != 0 and payload is None:
         return {"ok": False, "managed": True, "auth_required": auth_err, "error": err}
-    items = [_norm_doc_item(x) for x in _pick_list(payload)[:limit]]
+    raw_items = _pick_list(payload)
+    # Retry once if the upstream search API occasionally returns an empty page transiently.
+    if not raw_items and rc == 0:
+        rc2, payload2, _, _ = _run_ku(ku_bin, args, cfg=cfg)
+        if rc2 == 0 and payload2 is not None:
+            raw_items = _pick_list(payload2)
+    items = [_norm_doc_item(x) for x in raw_items[:limit]]
     return {"ok": True, "managed": True, "query": q, "items": items}
 
 

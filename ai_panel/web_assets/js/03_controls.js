@@ -375,8 +375,44 @@ function _extractBtwOverlayText(tool, afterRaw, beforeRaw, question) {
 }
 
 const _BTW_VTHREADS_KEY = 'aip_btw_vthreads_v1';
+const _BTW_W_KEY = 'aip_btw_w_v1';
 let btwPaneOpenMap = {};
 let btwPaneActiveThreadMap = {};
+let curBtwW = (function(){
+  try {
+    const v = parseInt(localStorage.getItem(_BTW_W_KEY) || '', 10);
+    return (!isNaN(v) && v >= 300 && v <= 980) ? v : 460;
+  } catch (_) { return 460; }
+})();
+function applyBtwWidth(w) {
+  const maxW = Math.max(360, Math.round(window.innerWidth * 0.78));
+  curBtwW = Math.max(300, Math.min(maxW, Math.round(Number(w) || 460)));
+  document.documentElement.style.setProperty('--btw-w', curBtwW + 'px');
+}
+function resetBtwWidth() {
+  applyBtwWidth(460);
+  try { localStorage.removeItem(_BTW_W_KEY); } catch (_) {}
+}
+function startBtwResize(ev) {
+  if (ev) ev.preventDefault();
+  const drw = document.getElementById('btwDrawer');
+  if (!drw) return;
+  const startX = ev ? ev.clientX : 0;
+  const startW = drw.getBoundingClientRect().width;
+  document.body.classList.add('btw-resizing');
+  const onMove = (mv) => {
+    applyBtwWidth(startW + (startX - mv.clientX));
+  };
+  const onUp = () => {
+    document.removeEventListener('mousemove', onMove);
+    document.removeEventListener('mouseup', onUp);
+    document.body.classList.remove('btw-resizing');
+    try { localStorage.setItem(_BTW_W_KEY, String(curBtwW)); } catch (_) {}
+  };
+  document.addEventListener('mousemove', onMove);
+  document.addEventListener('mouseup', onUp);
+}
+applyBtwWidth(curBtwW);
 
 function _loadBtwVThreadsAll() {
   try {

@@ -4654,6 +4654,23 @@ class TestAnsiSkillsHub(unittest.TestCase):
         ):
             self.assertIn(marker, web_static.APP_HTML)
 
+    def test_v0328_resizable_sidebars_and_unified_rp_width(self):
+        from ai_panel import web_static
+
+        # Unified right-panel width (no abrupt jump when clicking Reader tab)
+        self.assertNotIn("body.right-open.rp-reader-mode .right-panel", web_static.APP_CSS)
+        for marker in (
+            'id="btwResizer"',
+            "startBtwResize",
+            "resetBtwWidth",
+            "aip_btw_w_v1",
+            "aip_rp_w_v1",
+            "applyRightPanelWidth",
+            "resetRightPanelWidth",
+            "--btw-w",
+        ):
+            self.assertIn(marker, web_static.APP_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

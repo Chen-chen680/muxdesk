@@ -2875,20 +2875,48 @@ function renderRightOverview() {
 
   box.innerHTML = parts.join('');
 }
+const _RP_W_KEY = 'aip_rp_w_v1';
+let curRightPanelW = (function(){
+  try {
+    const v = parseInt(localStorage.getItem(_RP_W_KEY) || '', 10);
+    return (!isNaN(v) && v >= 260 && v <= 980) ? v : 380;
+  } catch (_) { return 380; }
+})();
+function applyRightPanelWidth(w) {
+  const maxW = Math.max(360, Math.round(window.innerWidth * 0.72));
+  curRightPanelW = Math.max(260, Math.min(maxW, Math.round(Number(w) || 380)));
+  document.documentElement.style.setProperty('--rp-w', curRightPanelW + 'px');
+}
+function resetRightPanelWidth() {
+  rightPanelWide = false;
+  applyRightPanelWidth(380);
+  try { localStorage.removeItem(_RP_W_KEY); } catch (_) {}
+  _syncRightPanelClasses();
+}
+applyRightPanelWidth(curRightPanelW);
 (function bindRightPanelResize(){
   const handle = document.getElementById('rpResize');
   const panel = document.getElementById('rightPanel');
   if (!handle || !panel) return;
+  handle.title = '拖动调整右侧面板宽度（双击恢复默认）';
+  handle.addEventListener('dblclick', resetRightPanelWidth);
   handle.addEventListener('mousedown', (e) => {
     e.preventDefault();
     const startX = e.clientX, startW = panel.getBoundingClientRect().width;
+    if (rightPanelWide) {
+      rightPanelWide = false;
+      applyRightPanelWidth(startW);
+      _syncRightPanelClasses();
+    }
+    document.body.classList.add('rp-resizing');
     const onMove = (mv) => {
-      const nextW = Math.max(260, Math.min(window.innerWidth * 0.68, startW + (startX - mv.clientX)));
-      document.documentElement.style.setProperty(rightPanelTab === 'reader' ? '--rp-rw' : '--rp-w', nextW + 'px');
+      applyRightPanelWidth(startW + (startX - mv.clientX));
     };
     const onUp = () => {
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
+      document.body.classList.remove('rp-resizing');
+      try { localStorage.setItem(_RP_W_KEY, String(curRightPanelW)); } catch (_) {}
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);

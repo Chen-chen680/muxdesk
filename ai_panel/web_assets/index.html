@@ -382,7 +382,7 @@
       <div class="rp-tabs">
         <button type="button" class="rp-tab active" id="rpTabOverview" onclick="switchRightTab('overview')">概览</button>
         <button type="button" class="rp-tab" id="rpTabPrompts" onclick="switchRightTab('prompts')">提问 <span class="rp-tab-cnt" id="promptCount">0</span></button>
-        <button type="button" class="rp-tab" id="rpTabMemory" onclick="switchRightTab('memory')">记忆 <span class="rp-tab-cnt" id="memPendingBadge" style="display:none;background:var(--warn,#d97706);color:#fff">0</span></button>
+        <button type="button" class="rp-tab" id="rpTabMemory" onclick="switchRightTab('memory')">记忆 <span class="rp-tab-cnt" id="memPendingBadge" style="display:none;background:var(--wait);color:#111113;font-weight:700">0</span></button>
         <button type="button" class="rp-tab" id="rpTabReader" onclick="switchRightTab('reader')">阅读</button>
       </div>
       <div class="row" style="gap:4px">
@@ -841,19 +841,27 @@
 
 <div class="modal-bg" id="memEditModal"><div class="modal wide" style="max-width:600px">
   <h3><span id="memModalTitle">新增长期记忆</span><button type="button" class="btn btn-sm" onclick="closeModals()">关闭</button></h3>
-  <div id="memDupWarn" class="dv-notice warn" style="display:none;margin-bottom:8px"></div>
-  <div class="mem-form">
-    <label>标题（≤120 字）<input class="input" id="memInpTitle" maxlength="120" placeholder="例如：SQLite 3.6.20 无 WAL，禁读时写库"></label>
-    <label>正文（≤2000 字，自动脱敏，私钥块拒收）<textarea class="textarea" id="memInpContent" rows="5" maxlength="2000" placeholder="写下关键踩坑、约束或决策..."></textarea></label>
+  <div id="memDupWarn" class="dv-notice warn" style="display:none;margin-bottom:10px"></div>
+  <div class="mem-form" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();saveMemEditModal(false);}">
+    <div class="mem-field">
+      <div class="mem-field-hdr"><span>标题</span><span class="mem-char-cnt" id="memTitleCount">0 / 120</span></div>
+      <input class="input" id="memInpTitle" maxlength="120" oninput="updateMemCharCounts()" placeholder="例如：SQLite 3.6.20 无 WAL，禁读时写库">
+    </div>
+    <div class="mem-field">
+      <div class="mem-field-hdr"><span>正文（自动脱敏，私钥块拒收）</span><span class="mem-char-cnt" id="memContentCount">0 / 2000</span></div>
+      <textarea class="textarea" id="memInpContent" rows="6" maxlength="2000" oninput="updateMemCharCounts()" placeholder="写下关键踩坑、负向约束、环境怪癖或已拍板决策..."></textarea>
+    </div>
     <div class="mem-form-grid">
-      <label>作用域
-        <select class="select" id="memInpScope">
+      <div class="mem-field">
+        <div class="mem-field-hdr"><span>作用域</span></div>
+        <select class="select" id="memInpScope" onchange="updateMemScopeHint()">
           <option value="project">项目（跨机共享）</option>
           <option value="global">全局（跨项目共享）</option>
           <option value="node">本节点（机器环境）</option>
         </select>
-      </label>
-      <label>类型
+      </div>
+      <div class="mem-field">
+        <div class="mem-field-hdr"><span>类型</span></div>
         <select class="select" id="memInpKind">
           <option value="gotcha">踩坑 gotcha</option>
           <option value="preference">偏好 preference</option>
@@ -861,15 +869,36 @@
           <option value="fact">事实 fact</option>
           <option value="procedure">步骤 procedure</option>
         </select>
-      </label>
+      </div>
     </div>
-    <label>自定义作用域键（可选，留空自动按 git remote 归一化）<input class="input" id="memInpScopeKey" placeholder="留空自动识别"></label>
-    <label>标签（逗号分隔，最多 8 个，可用中英双语词辅助检索）<input class="input" id="memInpTags" placeholder="例如：sqlite, tool:claude, 锁冲突"></label>
-    <label>替代旧记忆（可选，保存后将旧条标为归档）<select class="select" id="memInpSupersede"></select></label>
-    <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="memInpPinned"> 置顶此记忆</label>
-    <div class="row" style="justify-content:flex-end;gap:8px;margin-top:8px">
-      <button type="button" class="btn" onclick="closeModals()">取消</button>
-      <button type="button" class="btn btn-primary" id="memSaveBtn" onclick="saveMemEditModal(false)">保存</button>
+    <div class="mem-scope-hint" id="memScopeHint"></div>
+    <div class="mem-field">
+      <div class="mem-field-hdr"><span>标签（逗号分隔，最多 8 个）</span></div>
+      <input class="input" id="memInpTags" placeholder="例如：sqlite, tool:claude, 锁冲突">
+    </div>
+    <details class="mem-adv" id="memAdvancedDet">
+      <summary>高级选项（自定义作用域键 / 替代旧记忆）</summary>
+      <div class="mem-adv-body">
+        <div class="mem-field">
+          <div class="mem-field-hdr"><span>自定义作用域键（留空自动识别）</span></div>
+          <input class="input" id="memInpScopeKey" oninput="updateMemScopeHint()" placeholder="留空自动按 git remote 归一化">
+        </div>
+        <div class="mem-field">
+          <div class="mem-field-hdr"><span>替代旧记忆（保存后旧条自动归档）</span></div>
+          <select class="select" id="memInpSupersede"></select>
+        </div>
+      </div>
+    </details>
+    <div class="mem-modal-foot">
+      <div class="row" style="gap:10px;flex-wrap:wrap">
+        <label class="mem-check-row"><input type="checkbox" id="memInpPinned"><span>置顶此记忆</span></label>
+        <button type="button" class="btn btn-sm btn-danger" id="memModalDelBtn" style="display:none" onclick="deleteEditingMemory()">删除</button>
+      </div>
+      <div class="row" style="gap:8px">
+        <span style="font-size:11px;color:var(--muted)" class="hide-sm">Ctrl/Cmd+Enter 保存</span>
+        <button type="button" class="btn" onclick="closeModals()">取消</button>
+        <button type="button" class="btn btn-primary" id="memSaveBtn" onclick="saveMemEditModal(false)">保存</button>
+      </div>
     </div>
   </div>
 </div></div>

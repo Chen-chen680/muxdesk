@@ -3498,6 +3498,28 @@ class TestAnsiSkillsHub(unittest.TestCase):
         # Ensure mobile textarea autoSize matches 44px button height
         self.assertIn("const minH = 44, maxH = isMob ? 120 : 160;", APP_HTML)
 
+    def test_v0314_memory_modal_theme_and_ux(self):
+        from ai_panel.web_static import APP_HTML
+        for marker in (
+            "color-scheme: dark;",
+            "color-scheme: light;",
+            ".select option, select.input option",
+            ".textarea {",
+            "mem-check-row",
+            'id="memTitleCount"',
+            'id="memContentCount"',
+            'id="memScopeHint"',
+            'id="memAdvancedDet"',
+            'id="memModalDelBtn"',
+            "updateMemCharCounts",
+            "updateMemScopeHint",
+            "deleteEditingMemory",
+        ):
+            self.assertIn(marker, APP_HTML)
+        # Ensure memory styles use real theme tokens (no undefined --ok/--warn fallbacks)
+        self.assertNotIn("var(--ok,", APP_HTML)
+        self.assertNotIn("var(--warn,", APP_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

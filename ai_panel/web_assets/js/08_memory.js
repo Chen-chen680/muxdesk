@@ -290,6 +290,51 @@ async function memDelete(id, hard) {
   loadMemoryPanel(true);
 }
 
+function updateMemCharCounts() {
+  const tEl = document.getElementById('memInpTitle');
+  const cEl = document.getElementById('memInpContent');
+  const tc = document.getElementById('memTitleCount');
+  const cc = document.getElementById('memContentCount');
+  if (tEl && tc) {
+    const n = (tEl.value || '').length;
+    tc.textContent = `${n} / 120`;
+    tc.classList.toggle('near', n >= 108);
+  }
+  if (cEl && cc) {
+    const n = (cEl.value || '').length;
+    cc.textContent = `${n} / 2000`;
+    cc.classList.toggle('near', n >= 1800);
+  }
+}
+function updateMemScopeHint() {
+  const h = document.getElementById('memScopeHint');
+  if (!h) return;
+  const sc = (document.getElementById('memInpScope') || {}).value || 'project';
+  const custom = ((document.getElementById('memInpScopeKey') || {}).value || '').trim();
+  const e = memState.editing || {};
+  const nid = e.node_id || _memCurrentPaneCtx().node_id || 'local';
+  const cwd = e.cwd || _memCurrentPaneCtx().cwd || '';
+  if (sc === 'global') {
+    h.textContent = '生效范围：global（所有项目与所有节点共享）';
+  } else if (custom) {
+    h.textContent = `生效范围：${sc} → ${custom}`;
+  } else if (sc === 'node') {
+    h.textContent = `生效范围：node → ${nid}（仅该机器可见）`;
+  } else {
+    h.textContent = cwd ? `生效范围：project（自动按 ${cwd} 的 git remote 归一化；非 Git 则降级为节点私有）` : '生效范围：project（无当前目录，将保存为全局记忆）';
+  }
+}
+async function deleteEditingMemory() {
+  const e = memState.editing;
+  if (!e || !e.id) return;
+  const res = await apiPostJson('/api/memories/delete', { id: e.id, hard: true });
+  if (!res || !res.ok) { toast((res && res.error) || '删除失败', true); return; }
+  closeModals();
+  toast('已删除记忆');
+  if (rightPanelOpen && rightPanelTab === 'memory') loadMemoryPanel(true);
+  else refreshMemBadgeQuiet();
+}
+
 function openMemEditModal(memId, prefill) {
   const bg = document.getElementById('memEditModal');
   if (!bg) return;
@@ -341,6 +386,12 @@ function openMemEditModal(memId, prefill) {
   }
   const btnSave = document.getElementById('memSaveBtn');
   if (btnSave) btnSave.textContent = (e.id && e.status === 'pending') ? '保存并批准' : '保存';
+  const delBtn = document.getElementById('memModalDelBtn');
+  if (delBtn) delBtn.style.display = e.id ? 'inline-flex' : 'none';
+  const adv = document.getElementById('memAdvancedDet');
+  if (adv) adv.open = !!(e.scope_key);
+  updateMemCharCounts();
+  updateMemScopeHint();
   bg.classList.add('open');
   setTimeout(() => {
     const inp = document.getElementById(e.title ? 'memInpContent' : 'memInpTitle');

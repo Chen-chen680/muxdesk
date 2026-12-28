@@ -1,5 +1,6 @@
   /* Curated calm themes: graphite | slate | tokyo | nord | gruvbox | paper | daylight | mint */
   :root, [data-theme="graphite"] {
+    color-scheme: dark;
     --bg: #111113;
     --panel: #161619;
     --panel2: #121215;
@@ -36,6 +37,7 @@
     --link-underline: rgba(122, 162, 247, 0.4);
   }
   [data-theme="paper"] {
+    color-scheme: light;
     --bg: #f7f6f2;
     --panel: #fdfcf9;
     --panel2: #f4f2ec;
@@ -913,11 +915,27 @@
   .row { display: flex; gap: 6px; align-items: center; }
   .input {
     width: 100%; height: 30px; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
-    border-radius: 7px; padding: 0 9px; font-size: 12.5px; outline: none;
-    transition: border-color .14s;
+    border-radius: 7px; padding: 0 9px; font-size: 12.5px; outline: none; font-family: inherit;
+    transition: border-color .14s, box-shadow .14s, background .14s;
   }
-  .input:focus { border-color: var(--border-strong); }
-  select.input { cursor: pointer; }
+  .input::placeholder, .textarea::placeholder { color: var(--muted); opacity: .78; }
+  .input:focus, .select:focus, .textarea:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  .select, select.input {
+    height: 30px; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 7px; padding: 0 8px; font-size: 12.5px; outline: none; font-family: inherit;
+    cursor: pointer; transition: border-color .14s, box-shadow .14s;
+  }
+  .select option, select.input option { background: var(--panel); color: var(--text); }
+  .textarea {
+    width: 100%; min-height: 112px; background: var(--panel2); border: 1px solid var(--border);
+    color: var(--text); border-radius: 8px; padding: 9px 11px; font-size: 13px; line-height: 1.55;
+    outline: none; font-family: inherit; resize: vertical;
+    transition: border-color .14s, box-shadow .14s;
+  }
+  input[type="checkbox"] { accent-color: var(--accent); }
   .list { flex: 1 1 auto; min-height: 120px; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 2px; }
   .rp-prompts {
     display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden;
@@ -1372,6 +1390,7 @@
   [data-theme="paper"] [data-tool="agy"], [data-theme="paper"] [data-tool=""],
   [data-theme="daylight"] [data-tool="agy"], [data-theme="daylight"] [data-tool=""],
   [data-theme="mint"] [data-tool="agy"], [data-theme="mint"] [data-tool=""] {
+    color-scheme: light;
     --cli-accent: #2f54eb;
     --cli-accent-soft: rgba(47, 84, 235, 0.08);
     --cli-code: #0b6b8a;
@@ -3312,45 +3331,60 @@
     border: 1px solid var(--border); background: var(--btn-bg); color: var(--muted);
     border-radius: 6px; padding: 4px 9px; font-size: 11.5px; cursor: pointer;
   }
-  .mem-sub-btn.active { background: var(--accent-soft, rgba(59,130,246,0.16)); color: var(--heading); border-color: var(--accent); font-weight: 600; }
+  .mem-sub-btn.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
   .mem-filter-bar { display: flex; gap: 6px; padding: 8px 10px 4px; align-items: center; flex-wrap: wrap; }
   .mem-filter-bar .input { flex: 1; min-width: 110px; height: 28px; font-size: 12px; }
   .mem-filter-bar .select { height: 28px; font-size: 11.5px; max-width: 116px; }
-  .mem-tools-row { display: flex; gap: 4px; padding: 2px 10px 6px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .mem-tools-row { display: flex; gap: 4px; padding: 2px 10px 6px; border-bottom: 1px solid var(--border); flex-wrap: wrap; align-items: center; }
   .mem-list { flex: 1; overflow-y: auto; padding: 8px 10px 16px; display: flex; flex-direction: column; gap: 8px; }
   .mem-ctx-row { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); padding: 0 2px; }
-  .mem-ctx-tag { padding: 1px 6px; border-radius: 99px; background: rgba(34,197,94,0.14); color: var(--ok, #22c55e); font-size: 10.5px; }
+  .mem-ctx-tag { padding: 1px 6px; border-radius: 99px; background: rgba(74, 222, 128, .14); color: var(--done); font-size: 10.5px; }
   .mem-ctx-tag.muted { background: var(--panel2); color: var(--muted); }
-  .mem-note { font-size: 11px; color: var(--muted); padding: 6px 8px; background: var(--panel2); border: 1px dashed var(--border); border-radius: 6px; }
+  .mem-note { font-size: 11px; color: var(--muted); padding: 6px 8px; background: var(--panel2); border: 1px dashed var(--border-strong); border-radius: 6px; }
   .mem-card {
     border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px;
     background: var(--panel2); display: flex; flex-direction: column; gap: 6px;
+    transition: border-color .14s;
   }
-  .mem-card.pinned { border-color: var(--accent); }
+  .mem-card:hover { border-color: var(--border-strong); }
+  .mem-card.pinned { border-color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
   .mem-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
   .mem-card-title { font-size: 12.5px; font-weight: 600; color: var(--heading); word-break: break-word; }
   .mem-chips { display: flex; gap: 4px; flex-wrap: wrap; flex-shrink: 0; }
   .mem-chip { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--viewer-bg); color: var(--muted); border: 1px solid var(--border); }
-  .mem-chip.warn { color: var(--warn, #d97706); border-color: rgba(217,119,6,0.4); }
-  .mem-chip.kind-gotcha { color: var(--err, #ef4444); }
-  .mem-chip.kind-preference { color: var(--accent); }
+  .mem-chip.warn { color: var(--wait); border-color: rgba(251, 191, 36, .4); background: rgba(251, 191, 36, .08); }
+  .mem-chip.kind-gotcha { color: var(--err); border-color: rgba(248, 113, 113, .35); background: rgba(248, 113, 113, .08); }
+  .mem-chip.kind-preference { color: var(--accent); border-color: var(--accent-soft); background: var(--accent-soft); }
   .mem-card-body { font-size: 12px; line-height: 1.5; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 150px; overflow-y: auto; }
   .mem-card-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 10.5px; color: var(--muted); }
-  .mem-tag { padding: 0 5px; border-radius: 4px; background: var(--btn-bg); border: 1px solid var(--border); color: var(--muted); font-size: 10px; }
+  .mem-tag { padding: 0 5px; border-radius: 4px; background: var(--btn-bg); border: 1px solid var(--border); color: var(--text-soft); font-size: 10px; }
   .mem-card-acts { display: flex; gap: 5px; flex-wrap: wrap; padding-top: 2px; }
   .mem-card-acts .btn-sm { min-height: 26px; padding: 2px 8px; font-size: 11px; }
-  .mem-act-primary { border-color: var(--accent) !important; color: var(--accent) !important; font-weight: 600; }
+  .mem-act-primary { border-color: var(--accent) !important; color: var(--accent) !important; background: var(--accent-soft) !important; font-weight: 600; }
   .mem-native-path { font-size: 10.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
   .mem-native-det summary { font-size: 11px; color: var(--accent); cursor: pointer; }
-  .mem-native-pre { margin: 6px 0 0; padding: 6px 8px; max-height: 180px; overflow: auto; background: var(--viewer-bg); border: 1px solid var(--border); border-radius: 6px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .mem-form { display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: var(--muted); }
-  .mem-form label { display: flex; flex-direction: column; gap: 4px; }
-  .mem-form .input, .mem-form .select, .mem-form .textarea { width: 100%; box-sizing: border-box; color: var(--text); }
-  .mem-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .mem-eng-sel { height: 24px; font-size: 11px; max-width: 72px; padding: 0 4px; }
+  .mem-native-pre { margin: 6px 0 0; padding: 6px 8px; max-height: 180px; overflow: auto; background: var(--viewer-bg); border: 1px solid var(--border); border-radius: 6px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+  .mem-form { display: flex; flex-direction: column; gap: 11px; font-size: 12px; color: var(--muted); }
+  .mem-form .mem-field { display: flex; flex-direction: column; gap: 5px; margin: 0; }
+  .mem-field-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-soft); font-weight: 500; }
+  .mem-char-cnt { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 400; }
+  .mem-char-cnt.near { color: var(--wait); font-weight: 600; }
+  .mem-form .input, .mem-form .select, .mem-form .textarea { width: 100%; box-sizing: border-box; color: var(--text); background: var(--panel2); border-color: var(--border-strong); }
+  .mem-form .input, .mem-form .select { height: 34px; font-size: 13px; }
+  .mem-form .textarea { min-height: 132px; font-size: 13px; }
+  .mem-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .mem-scope-hint { font-size: 11px; color: var(--muted); background: var(--viewer-bg); border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+  .mem-adv { border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; background: var(--viewer-bg); }
+  .mem-adv > summary { font-size: 12px; color: var(--text-soft); cursor: pointer; font-weight: 500; user-select: none; }
+  .mem-adv[open] > summary { margin-bottom: 9px; color: var(--accent); }
+  .mem-adv-body { display: flex; flex-direction: column; gap: 9px; }
+  .mem-check-row { display: inline-flex !important; flex-direction: row !important; align-items: center; gap: 7px; cursor: pointer; margin: 0 !important; color: var(--text-soft); font-size: 12.5px; }
+  .mem-check-row input[type="checkbox"] { width: 15px; height: 15px; margin: 0; cursor: pointer; }
+  .mem-modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--border); margin-top: 4px; }
+  .mem-eng-sel { height: 26px; font-size: 11px; max-width: 78px; padding: 0 5px; }
   .mem-evidence {
-    font-size: 11px; color: var(--muted); background: var(--viewer-bg);
-    border-left: 2px solid var(--accent); padding: 4px 8px; border-radius: 3px;
+    font-size: 11px; color: var(--text-soft); background: var(--viewer-bg);
+    border-left: 2px solid var(--accent); padding: 5px 8px; border-radius: 4px;
     white-space: pre-wrap; overflow-wrap: anywhere;
   }
   @media (max-width: 640px) {

@@ -3023,11 +3023,12 @@
   .ml-tile {
     display: flex; flex-direction: column; min-width: 0; min-height: 0;
     background: var(--viewer-bg); border: 1px solid var(--border); border-radius: 9px;
-    overflow: hidden; transition: border-color .14s ease, box-shadow .14s ease;
+    overflow: hidden;
     contain: layout style paint;
   }
   body.ml-resizing .ml-tile { transition: none !important; }
-  body.ml-resizing .ml-body { pointer-events: none; user-select: none; }
+  body.ml-resizing .ml-body { pointer-events: none; user-select: none; will-change: auto; }
+  body.ml-resizing .ml-msg-acts { display: none !important; }
   .ml-tile.focused { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
   .ml-tile.dragging { opacity: .48; }
   .ml-tile.drop-target { border-color: var(--run); border-style: dashed; background: var(--accent-soft); }

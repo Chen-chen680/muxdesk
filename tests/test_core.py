@@ -4280,6 +4280,33 @@ class TestAnsiSkillsHub(unittest.TestCase):
             self.assertIn(marker, web_static.APP_JS)
         self.assertNotIn('onscroll="mlOnBodyScroll(', web_static.APP_JS)
 
+    def test_v0321_multi_pane_fluency(self):
+        from ai_panel import web_static
+
+        # 1) Focused tile avoids box-shadow transition; resize hides action bars
+        tile_blk = web_static.APP_CSS.split(".ml-tile {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("transition:", tile_blk)
+        self.assertIn("body.ml-resizing .ml-msg-acts", web_static.APP_CSS)
+
+        # 2) rAF-batched inline MD preview, cached lineHeight autosize, targeted slot swap,
+        #    cross-slot HTML cache & SWR transcript cache, cached splitter hostRect
+        for marker in (
+            "_mdPreviewRafMap",
+            "_mlTranscriptCache",
+            "_mlHydrateSlotFromCache",
+            "_mlRebuildSingleTile",
+            "el._mlLineH",
+            "if (mkSig === prevKeys[k]) continue;",
+            "const hostRect = host.getBoundingClientRect();",
+            "{ passive: true }",
+        ):
+            self.assertIn(marker, web_static.APP_JS)
+        self.assertIn("const _ML_HTML_CACHE_MAX = 480;", web_static.APP_JS)
+        # Normal (non-long-user) message cache key must not vary by slot index
+        self.assertIn(": `${role}|${raw.length}|${raw.slice(0, 32)}|${raw.slice(-32)}|${tcnt}|${favOn ? 1 : 0}`;", web_static.APP_JS)
+        # Redundant onclick beside onmousedown on .ml-tile removed
+        self.assertNotIn('onmousedown="mlFocusSlot(${idx})" onclick="mlFocusSlot(${idx})"', web_static.APP_JS)
+
 
 if __name__ == "__main__":
     unittest.main()

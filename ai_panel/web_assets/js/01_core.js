@@ -989,8 +989,20 @@ function syncInlineMdBackdrop(el, hlEl) {
   hlEl.scrollLeft = el.scrollLeft;
 }
 
+const _mdPreviewRafMap = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
 function scheduleAutoMdPreview(el, hlEl) {
-  syncInlineMdBackdrop(el, hlEl);
+  if (!el || !hlEl) return;
+  if (!_mdPreviewRafMap || typeof requestAnimationFrame !== 'function') {
+    syncInlineMdBackdrop(el, hlEl);
+    return;
+  }
+  const prev = _mdPreviewRafMap.get(el);
+  if (prev) return;
+  const raf = requestAnimationFrame(() => {
+    _mdPreviewRafMap.delete(el);
+    syncInlineMdBackdrop(el, hlEl);
+  });
+  _mdPreviewRafMap.set(el, raf);
 }
 
 function mdApplyToEl(el, start, end, text, selStart, selEnd, onAfter) {

@@ -294,9 +294,46 @@ function _mlEnsureRuntime(count) {
 
 const mlOptimisticMap = {}; // remote_key -> [{ id, text, images, ts, state, errMsg, payloadText }]
 const _mlMsgHtmlCache = new Map();
-const _ML_HTML_CACHE_MAX = 320;
+const _ML_HTML_CACHE_MAX = 480;
+const _mlTranscriptCache = new Map(); // remote_key -> { data, ts }
+const _ML_TR_CACHE_MAX = 12;
 let _mlRefreshTimer = null;
 let _mlLastRefreshAt = 0;
+
+function _mlSetTranscriptCache(key, data) {
+  if (!key || !data || !data.ok) return;
+  if (_mlTranscriptCache.has(key)) _mlTranscriptCache.delete(key);
+  else if (_mlTranscriptCache.size >= _ML_TR_CACHE_MAX) {
+    _mlTranscriptCache.delete(_mlTranscriptCache.keys().next().value);
+  }
+  _mlTranscriptCache.set(key, { data, ts: Date.now() });
+}
+function _mlHydrateSlotFromCache(idx, slot) {
+  if (!slot || !slot.key || slot.tab === 'tail') return false;
+  const cached = _mlTranscriptCache.get(slot.key);
+  if (!cached || !cached.data || !Array.isArray(cached.data.messages) || !cached.data.messages.length) return false;
+  const body = document.getElementById('mlBody_' + idx);
+  const p = _mlFindPane(slot.key);
+  if (!body || !p) return false;
+  const rawStatusLine = (cached.data.live_status && cached.data.live_status.status_line) || '';
+  const pendList = _mlReconcileOptimistic(p, cached.data.messages, rawStatusLine);
+  body.innerHTML = _mlRenderTranscriptHtml(cached.data.messages, idx, p, pendList);
+  body.scrollTop = body.scrollHeight;
+  const rt = mlRuntime[idx];
+  if (rt) {
+    rt.lastKey = p.remote_key;
+    rt.lastTab = 'transcript';
+    rt.lastData = cached.data;
+    if (cached.data.sig) rt.serverSig = cached.data.sig;
+    const msgs = cached.data.messages;
+    const tailMsg = msgs.length ? String(msgs[msgs.length - 1].text || '') : '';
+    const optSig = pendList.map(x => `${x.id}:${x.state}`).join(',');
+    rt.sig = `tr|${msgs.length}|${tailMsg.length}|${tailMsg.slice(-120)}|${optSig}`;
+  }
+  _mlUpdateLiveBars(idx, p, cached.data);
+  mlOnBodyScroll(idx);
+  return true;
+}
 
 function _mlOptList(key) {
   if (!key) return [];
@@ -650,7 +687,11 @@ function renderMlPickerList() {
   if (localAi.length) secs.push(`<div class="ml-pick-grp">本机 AI 会话 (${localAi.length})</div>` + localAi.map(renderRow).join(''));
   if (remoteAi.length) secs.push(`<div class="ml-pick-grp">远端 AI 会话 (${remoteAi.length})</div>` + remoteAi.map(renderRow).join(''));
   if (shells.length) secs.push(`<div class="ml-pick-grp">普通 Shell (${shells.length})</div>` + shells.map(renderRow).join(''));
-  box.innerHTML = secs.join('') || '<div class="ml-loading">没有匹配的会话（可点右上角「含 Shell」查看普通终端）</div>';
+  const nextHtml = secs.join('') || '<div class="ml-loading">没有匹配的会话（可点右上角「含 Shell」查看普通终端）</div>';
+  if (box.getAttribute('data-sig') !== nextHtml) {
+    box.setAttribute('data-sig', nextHtml);
+    box.innerHTML = nextHtml;
+  }
 }
 
 /* ---- Per-Tile Image Paste / Drag-Drop / Upload / Strip ---- */
@@ -920,7 +961,7 @@ function renderMultiLayout(forceRebuild) {
     grid.innerHTML = lay.slots.map((slot, idx) => {
       const sp = _mlFindPane(slot.key);
       const urgCls = sp ? (sp.status === 'waiting_input' ? ' is-urgent' : (sp.status === 'error' ? ' is-err' : '')) : '';
-      return `<div class="ml-tile${idx === mlFocusedSlot ? ' focused' : ''}${idx === mlZoomSlot ? ' zoomed' : ''}${urgCls}" id="mlTile_${idx}" data-slot="${idx}" onmousedown="mlFocusSlot(${idx})" onclick="mlFocusSlot(${idx})" ondragover="mlOnDragOver(event,${idx})" ondragleave="mlOnDragLeave(${idx})" ondrop="mlOnDrop(event,${idx})">${_mlBuildTileInner(idx, slot)}</div>`;
+      return `<div class="ml-tile${idx === mlFocusedSlot ? ' focused' : ''}${idx === mlZoomSlot ? ' zoomed' : ''}${urgCls}" id="mlTile_${idx}" data-slot="${idx}" onmousedown="mlFocusSlot(${idx})" ondragover="mlOnDragOver(event,${idx})" ondragleave="mlOnDragLeave(${idx})" ondrop="mlOnDrop(event,${idx})">${_mlBuildTileInner(idx, slot)}</div>`;
     }).join('');
     lay.slots.forEach((slot, idx) => {
       _mlBindBodyScroll(idx);
@@ -928,8 +969,9 @@ function renderMultiLayout(forceRebuild) {
       else {
         mlRenderImgStrip(idx);
         _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
-      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdHl_' + idx));
-      if (slot.key && typeof syncPasteChips === 'function') syncPasteChips(slot.key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
+        if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdHl_' + idx));
+        if (slot.key && typeof syncPasteChips === 'function') syncPasteChips(slot.key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
+        _mlHydrateSlotFromCache(idx, slot);
       }
       const rt = mlRuntime[idx];
       if (rt) rt.paneListSig = allSessionPanes.map(p => `${p.remote_key}:${p.status}`).join('|');
@@ -962,8 +1004,10 @@ function syncMultiLayoutMeta() {
     }
     const dot = tile.querySelector('.ml-hdr > .dot');
     if (dot) {
-      dot.className = 'dot ' + (p ? p.status : 'idle');
-      dot.title = p ? (STATE_LABEL[p.status] || p.status) : '';
+      const nextCls = 'dot ' + (p ? p.status : 'idle');
+      const nextTitle = p ? (STATE_LABEL[p.status] || p.status) : '';
+      if (dot.className !== nextCls) dot.className = nextCls;
+      if (dot.title !== nextTitle) dot.title = nextTitle;
     }
   });
 }
@@ -978,6 +1022,21 @@ function mlFocusSlot(idx) {
   }
 }
 
+function _mlRebuildSingleTile(idx, slot) {
+  const tile = document.getElementById('mlTile_' + idx);
+  if (!tile) return false;
+  tile.innerHTML = _mlBuildTileInner(idx, slot);
+  _mlBindBodyScroll(idx);
+  if (!slot.key) {
+    _mlFillEmptyPicks(idx);
+    return false;
+  }
+  mlRenderImgStrip(idx);
+  _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
+  if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdHl_' + idx));
+  if (typeof syncPasteChips === 'function') syncPasteChips(slot.key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
+  return _mlHydrateSlotFromCache(idx, slot);
+}
 function mlAssignSlot(idx, key) {
   const lay = _mlActiveLayout();
   if (!lay) return;
@@ -996,19 +1055,8 @@ function mlAssignSlot(idx, key) {
     if (rt.scrollIdleTimer) { clearTimeout(rt.scrollIdleTimer); rt.scrollIdleTimer = 0; }
   }
   _mlSaveState();
-  const tile = document.getElementById('mlTile_' + idx);
-  if (tile) {
-    tile.innerHTML = _mlBuildTileInner(idx, lay.slots[idx]);
-    _mlBindBodyScroll(idx);
-    if (!lay.slots[idx].key) _mlFillEmptyPicks(idx);
-    else {
-      mlRenderImgStrip(idx);
-      _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
-      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdHl_' + idx));
-      if (lay.slots[idx] && lay.slots[idx].key && typeof syncPasteChips === 'function') syncPasteChips(lay.slots[idx].key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
-    }
-  }
-  mlRefreshSlot(idx, true);
+  const hydrated = _mlRebuildSingleTile(idx, lay.slots[idx]);
+  mlRefreshSlot(idx, !hydrated);
 }
 
 function mlAssignFocusedSlot(key) {
@@ -1050,19 +1098,8 @@ function mlSetSlotTab(idx, tab) {
     if (rt.scrollIdleTimer) { clearTimeout(rt.scrollIdleTimer); rt.scrollIdleTimer = 0; }
   }
   _mlSaveState();
-  const tile = document.getElementById('mlTile_' + idx);
-  if (tile) {
-    tile.innerHTML = _mlBuildTileInner(idx, lay.slots[idx]);
-    _mlBindBodyScroll(idx);
-    if (!lay.slots[idx].key) _mlFillEmptyPicks(idx);
-    else {
-      mlRenderImgStrip(idx);
-      _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
-      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdHl_' + idx));
-      if (lay.slots[idx] && lay.slots[idx].key && typeof syncPasteChips === 'function') syncPasteChips(lay.slots[idx].key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
-    }
-  }
-  mlRefreshSlot(idx, true);
+  const hydrated = _mlRebuildSingleTile(idx, lay.slots[idx]);
+  mlRefreshSlot(idx, !hydrated);
 }
 
 function mlSwapSlots(a, b) {
@@ -1078,6 +1115,24 @@ function mlSwapSlots(a, b) {
   mlRuntime[b] = rtmp;
   mlFocusedSlot = b;
   _mlSaveState();
+  const grid = document.getElementById('mlGrid');
+  if (grid && grid.children.length === lay.slots.length) {
+    [a, b].forEach(slotIdx => {
+      const rt = mlRuntime[slotIdx];
+      if (rt) { rt.reqSeq++; rt.busy = false; rt.jumpShown = null; }
+      const hy = _mlRebuildSingleTile(slotIdx, lay.slots[slotIdx]);
+      const tile = document.getElementById('mlTile_' + slotIdx);
+      if (tile) {
+        const sp = _mlFindPane(lay.slots[slotIdx].key);
+        tile.classList.toggle('focused', slotIdx === mlFocusedSlot);
+        tile.classList.toggle('zoomed', slotIdx === mlZoomSlot);
+        tile.classList.toggle('is-urgent', !!(sp && sp.status === 'waiting_input'));
+        tile.classList.toggle('is-err', !!(sp && sp.status === 'error'));
+      }
+      if (lay.slots[slotIdx].key) mlRefreshSlot(slotIdx, !hy);
+    });
+    return;
+  }
   renderMultiLayout(true);
 }
 
@@ -1138,15 +1193,25 @@ function _mlAutoSizeEl(el) {
   if (!el) return;
   const minH = 34, maxH = 180;
   const val = String(el.value || '');
-  el.style.height = minH + 'px';
-  let targetH = minH;
-  if (val) {
-    const lineH = Math.ceil((parseFloat(getComputedStyle(el).lineHeight) || 18));
-    const nlCount = val.split('\n').length;
-    const minByNl = Math.min(maxH, nlCount * lineH + 16);
-    targetH = Math.min(maxH, Math.max(minH, el.scrollHeight, minByNl));
+  if (!val) {
+    if (el._mlLastH !== minH) { el.style.height = minH + 'px'; el._mlLastH = minH; }
+    el._mlPrevLen = 0; el._mlPrevNl = 1;
+    return;
   }
-  el.style.height = targetH + 'px';
+  if (!el._mlLineH) el._mlLineH = Math.ceil(parseFloat(getComputedStyle(el).lineHeight) || 18);
+  const lineH = el._mlLineH;
+  const nlCount = val.split('\n').length;
+  const prevLen = el._mlPrevLen || 0;
+  const prevNl = el._mlPrevNl || 1;
+  const mayShrink = (val.length < prevLen || nlCount < prevNl) && (el._mlLastH || minH) > minH;
+  el._mlPrevLen = val.length; el._mlPrevNl = nlCount;
+  if (mayShrink) el.style.height = minH + 'px';
+  const minByNl = Math.min(maxH, nlCount * lineH + 16);
+  const targetH = Math.min(maxH, Math.max(minH, el.scrollHeight, minByNl));
+  if (el._mlLastH !== targetH) {
+    el.style.height = targetH + 'px';
+    el._mlLastH = targetH;
+  }
 }
 
 const mlSkillCache = {}; // remote_key -> { commands, skills, ts, loading }
@@ -1453,7 +1518,9 @@ function _mlRenderOneMsg(m, mi, idx, paneObj, storeArr) {
   const isLongU = role === 'user' && typeof isLongUserMessage === 'function' && isLongUserMessage(raw);
   const ufKey = isLongU ? `ml|${m.ts || mi}|${raw.length}|${raw.slice(0, 40)}` : '';
   const ufOpen = isLongU && typeof expandedUserFolds !== 'undefined' && expandedUserFolds.has(ufKey);
-  const cKey = `${role}|${raw.length}|${raw.slice(0, 32)}|${raw.slice(-32)}|${tcnt}|${favOn ? 1 : 0}|${ufOpen ? 1 : 0}|${idx}`;
+  const cKey = isLongU
+    ? `${role}|${raw.length}|${raw.slice(0, 32)}|${raw.slice(-32)}|${tcnt}|${favOn ? 1 : 0}|${ufOpen ? 1 : 0}|${idx}`
+    : `${role}|${raw.length}|${raw.slice(0, 32)}|${raw.slice(-32)}|${tcnt}|${favOn ? 1 : 0}`;
   let inner = _mlMsgHtmlCache.get(cKey);
   if (!inner) {
     let toolHtml = '';
@@ -1531,7 +1598,7 @@ function _mlUpdateLiveBars(idx, p, data) {
         actEl.setAttribute('data-sig', nextActHtml);
         actEl.innerHTML = nextActHtml;
       }
-    } else {
+    } else if (actEl.style.display !== 'none') {
       actEl.style.display = 'none';
       actEl.removeAttribute('data-sig');
     }
@@ -1551,7 +1618,7 @@ function _mlUpdateLiveBars(idx, p, data) {
       ipEl.style.display = 'flex';
       const nextIp = `<span class="ml-ip-lbl">等待审批</span><div class="ml-ip-opts"><button type="button" class="btn btn-sm btn-ok" onclick="mlQuickKey(${idx},'y')">批准 y</button><button type="button" class="btn btn-sm btn-warn" onclick="mlQuickKey(${idx},'n')">拒绝 n</button><button type="button" class="btn btn-sm" onclick="mlSendKey(${idx},'enter')">Enter</button><button type="button" class="btn btn-sm btn-ghost" onclick="mlSendKey(${idx},'esc')">Esc</button></div>`;
       if (ipEl.getAttribute('data-sig') !== nextIp) { ipEl.setAttribute('data-sig', nextIp); ipEl.innerHTML = nextIp; }
-    } else {
+    } else if (ipEl.style.display !== 'none') {
       ipEl.style.display = 'none';
       ipEl.removeAttribute('data-sig');
     }
@@ -1671,6 +1738,7 @@ async function mlRefreshSlot(idx, forceScroll) {
       if (!data.ok) { body.innerHTML = `<div class="ml-loading">${esc(data.error || '读取对话失败')}</div>`; return; }
       if (data.sig) rt.serverSig = data.sig;
       rt.lastData = data;
+      _mlSetTranscriptCache(p.remote_key, data);
       if (!forceScroll && Date.now() < (rt.userScrollUntil || 0)) { _mlScheduleDeferredRefresh(idx, rt); return; }
       const rawStatusLine = (data.live_status && data.live_status.status_line) || '';
       const pendList = _mlReconcileOptimistic(p, data.messages || [], rawStatusLine);
@@ -1704,7 +1772,11 @@ async function mlRefreshSlot(idx, forceScroll) {
             for (let k = prevKeys.length - 1; k < slice.length; k++) {
               const store = mlMsgStore[idx] || (mlMsgStore[idx] = []);
               if (k < domNodes.length) {
-                const out = _mlRenderOneMsg(slice[k], k, idx, p, store);
+                const mk = slice[k];
+                const mkT = (mk.tools && mk.tools.length) ? (mk.tool_count || mk.tools.length) : 0;
+                const mkSig = `${mk.role === 'user' ? 'user' : 'assistant'}|${String(mk.text || '').trim().length}|${String(mk.text || '').trim().slice(-48)}|${mkT}`;
+                if (mkSig === prevKeys[k]) continue;
+                const out = _mlRenderOneMsg(mk, k, idx, p, store);
                 if (out) {
                   const tmp = document.createElement('div');
                   tmp.innerHTML = out.html;
@@ -2043,16 +2115,21 @@ function mlStartSplitDrag(ev, axis) {
   if (!lay.ratios || typeof lay.ratios !== 'object') lay.ratios = { col: 50, row: 50 };
   if (handle) handle.classList.add('active');
   document.body.classList.add('ml-resizing');
+  const hostRect = host.getBoundingClientRect();
+  let lastCol = lay.ratios.col, lastRow = lay.ratios.row;
   let dragRaf = 0;
   let lastEv = null;
   const apply = () => {
     dragRaf = 0;
     if (!lastEv) return;
-    const r = host.getBoundingClientRect();
-    if (axis === 'col' && r.width > 0) {
-      lay.ratios.col = Math.round(Math.max(22, Math.min(78, ((lastEv.clientX - r.left) / r.width) * 100)) * 10) / 10;
-    } else if (axis === 'row' && r.height > 0) {
-      lay.ratios.row = Math.round(Math.max(22, Math.min(78, ((lastEv.clientY - r.top) / r.height) * 100)) * 10) / 10;
+    if (axis === 'col' && hostRect.width > 0) {
+      const nextCol = Math.round(Math.max(22, Math.min(78, ((lastEv.clientX - hostRect.left) / hostRect.width) * 100)) * 10) / 10;
+      if (nextCol === lastCol) return;
+      lay.ratios.col = lastCol = nextCol;
+    } else if (axis === 'row' && hostRect.height > 0) {
+      const nextRow = Math.round(Math.max(22, Math.min(78, ((lastEv.clientY - hostRect.top) / hostRect.height) * 100)) * 10) / 10;
+      if (nextRow === lastRow) return;
+      lay.ratios.row = lastRow = nextRow;
     }
     _mlApplyRatiosAndSplitters(lay);
   };
@@ -2068,7 +2145,7 @@ function mlStartSplitDrag(ev, axis) {
     document.removeEventListener('mouseup', onUp);
     _mlSaveState();
   };
-  document.addEventListener('mousemove', onMove);
+  document.addEventListener('mousemove', onMove, { passive: true });
   document.addEventListener('mouseup', onUp);
 }
 function mlResetSplitRatio(axis) {

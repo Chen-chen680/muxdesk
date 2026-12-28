@@ -538,12 +538,25 @@ function highlightCode(src, lang) {
 
 function onMdImgError(imgEl, rawPath, label) {
   if (!imgEl || !imgEl.parentElement) return;
+  const rp = String(rawPath || '').trim();
+  const isHttp = /^https?:\/\//i.test(rp);
+  if (isHttp) {
+    const a = document.createElement('a');
+    a.className = 'file-ref';
+    a.href = rp;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = '🖼 ' + (label || rp || 'image');
+    a.title = '图片加载失败，点击在新标签页打开: ' + rp;
+    imgEl.parentElement.replaceWith(a);
+    return;
+  }
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'file-ref';
-  btn.textContent = '🖼 ' + (label || rawPath || 'image');
-  btn.title = '点击在右侧尝试查看: ' + (rawPath || '');
-  btn.onclick = () => { if (typeof openWorkspaceFile === 'function') openWorkspaceFile(rawPath); };
+  btn.textContent = '🖼 ' + (label || rp || 'image');
+  btn.title = '点击在右侧尝试查看: ' + rp;
+  btn.onclick = () => { if (typeof openWorkspaceFile === 'function') openWorkspaceFile(rp); };
   imgEl.parentElement.replaceWith(btn);
 }
 
@@ -584,11 +597,12 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
       }
       return stash('<code>' + esc(c) + '</code>');
     });
-    // 1b. Markdown images ![alt](src) -> live inline preview + click lightbox (external or workspace/remote node!)
-    t = t.replace(/!\[([^\]]*)\]\(([^\s)]+)\)/g, (_, alt, rawSrc) => {
-      const cleanSrc = String(rawSrc || '').trim();
+    // 1b. Markdown images ![alt](src "optional title") or ![alt](<src>) -> live inline preview + click lightbox
+    t = t.replace(/!\[([^\]]*)\]\((?:<([^>\n]+)>|([^\s)"']+))(?:\s+(?:"([^"\n]*)"|'([^'\n]*)'))?\s*\)/g, (_, alt, angleSrc, plainSrc, dqTitle, sqTitle) => {
+      const cleanSrc = String(angleSrc || plainSrc || '').trim();
+      const imgTitle = String(dqTitle || sqTitle || '').trim();
       const url = buildWorkspaceImgUrl(cleanSrc, paneCtx, false);
-      const disp = String(alt || '').trim() || cleanSrc.split('/').pop() || 'image';
+      const disp = String(alt || imgTitle || '').trim() || cleanSrc.split('/').pop() || 'image';
       if (!url) {
         const safeArg = cleanSrc.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
         return stash(`<button type="button" class="file-ref" onclick="openWorkspaceFile('${esc(safeArg)}')">🖼 ${esc(disp)}</button>`);
@@ -596,7 +610,8 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
       const uSafe = esc(url.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
       const dSafe = esc(disp.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
       const pSafe = esc(cleanSrc.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
-      return stash(`<span class="md-inline-img-wrap"><img class="md-inline-img" src="${esc(url)}" alt="${esc(disp)}" loading="lazy" onclick="openImgLightbox('${uSafe}','${dSafe}','${pSafe}','')" onerror="onMdImgError(this,'${pSafe}','${dSafe}')"></span>`);
+      const titleAttr = imgTitle ? ` title="${esc(imgTitle)}"` : '';
+      return stash(`<span class="md-inline-img-wrap"><img class="md-inline-img" src="${esc(url)}" alt="${esc(disp)}"${titleAttr} loading="lazy" referrerpolicy="no-referrer" onclick="openImgLightbox('${uSafe}','${dSafe}','${pSafe}','')" onerror="onMdImgError(this,'${pSafe}','${dSafe}')"></span>`);
     });
     // 2. Protect inline LaTeX \( ... \)
     t = t.replace(/\\\((.+?)\\\)/g, (_, tex) => stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
@@ -609,8 +624,12 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
       const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
       return stash(`<button type="button" class="file-ref" title="${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
     });
-    // 3c. Protect markdown http(s) links before escaping / bare-URL linking
-    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => stash(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`));
+    // 3c. Protect markdown http(s) links (including optional "title" / 'title') before escaping / bare-URL linking
+    t = t.replace(/\[([^\]]+)\]\((?:<(https?:\/\/[^>\n]+)>|(https?:\/\/[^\s)"']+))(?:\s+(?:"([^"\n]*)"|'([^'\n]*)'))?\s*\)/g, (_, label, aUrl, pUrl, dqT, sqT) => {
+      const url = aUrl || pUrl || '';
+      const titleAttr = (dqT || sqT) ? ` title="${esc(dqT || sqT)}"` : '';
+      return stash(`<a href="${esc(url)}"${titleAttr} target="_blank" rel="noopener noreferrer">${esc(label)}</a>`);
+    });
     // 3d. Protect relative/workspace markdown links like [P0 报告](./P0.md), [统计](./data.json)
     t = t.replace(/\[([^\]]+)\]\((?!https?:\/\/|mailto:|#|data:|javascript:)([^\s)]+)\)/gi, (_, label, relPath) => {
       const cleanPath = relPath.trim();

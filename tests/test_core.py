@@ -4813,6 +4813,28 @@ class TestAnsiSkillsHub(unittest.TestCase):
         ):
             self.assertIn(marker, web_static.APP_HTML)
 
+    def test_v0333_md_image_and_link_optional_title(self):
+        import re
+        from ai_panel import web_static
+
+        js = web_static.APP_JS
+        self.assertIn('referrerpolicy="no-referrer"', js)
+        self.assertIn("a.href = rp;", js)
+        # Verify the regex extracted from JS handles both quoted title and angle-bracketed URLs
+        m = re.search(r"t = t\.replace\((/!\\\[[^\n]+?/g),", js)
+        self.assertIsNotNone(m)
+        pat_str = m.group(1)[1:-2].replace(r"\/", "/")
+        py_re = re.compile(pat_str)
+        sample = '![架构图](https://example.com/img?a=1&b=2 "架构图说明")'
+        hit = py_re.search(sample)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.group(1), "架构图")
+        self.assertEqual(hit.group(3), "https://example.com/img?a=1&b=2")
+        self.assertEqual(hit.group(4), "架构图说明")
+        hit_angle = py_re.search("![alt](<https://example.com/a b.png>)")
+        self.assertIsNotNone(hit_angle)
+        self.assertEqual(hit_angle.group(2), "https://example.com/a b.png")
+
 
 if __name__ == "__main__":
     unittest.main()

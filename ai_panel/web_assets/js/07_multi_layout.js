@@ -211,7 +211,11 @@ function mlFillFromOpenTabs() {
 }
 
 function _mlSaveState() {
-  try { localStorage.setItem(_LAYOUTS_KEY, JSON.stringify(mlState)); } catch (_) {}
+  if (typeof scheduleLocalSave === 'function') {
+    scheduleLocalSave('ml_state', () => { try { localStorage.setItem(_LAYOUTS_KEY, JSON.stringify(mlState)); } catch (_) {} }, 300);
+  } else {
+    try { localStorage.setItem(_LAYOUTS_KEY, JSON.stringify(mlState)); } catch (_) {}
+  }
 }
 
 function _mlGetPreset(id) {

@@ -244,15 +244,62 @@ def _find_codex_rollout(cwd: str, pane_pid: int = 0) -> Optional[str]:
     return None
 
 
+_TAIL_LINES_LOCK = threading.Lock()
+_TAIL_LINES_CACHE: "collections.OrderedDict[Tuple[str, int], Tuple[int, int, int, int, int, bool, List[str]]]" = collections.OrderedDict()
+_TAIL_LINES_CACHE_MAX = 32
+
+
 def _read_jsonl_tail_lines(path: str, max_bytes: int = _MAX_TAIL_BYTES) -> List[str]:
-    size = os.path.getsize(path)
+    """Read tail lines incrementally when file only grew (append-only JSONL optimization)."""
+    st = os.stat(path)
+    size = st.st_size
+    ino = getattr(st, "st_ino", 0)
+    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
     with open(path, "rb") as f:
-        if size > max_bytes:
-            f.seek(size - max_bytes)
+        if size > 256:
+            f.seek(size - 256)
+        tail_h = hash(f.read(256))
+    key = (path, max_bytes)
+    with _TAIL_LINES_LOCK:
+        prev = _TAIL_LINES_CACHE.get(key)
+    if prev is not None:
+        p_ino, p_size, p_mtime_ns, p_tail_h, p_head_sz, p_ended_nl, p_lines = prev
+        if p_ino == ino and size == p_size and p_mtime_ns == mtime_ns and p_tail_h == tail_h:
+            return p_lines
+        delta = size - p_size
+        if p_ino == ino and 0 < delta <= (1024 * 1024) and p_lines is not None and p_head_sz <= 0 and size <= max_bytes:
+            with open(path, "rb") as f:
+                f.seek(p_size)
+                raw = f.read()
+            if raw:
+                chunk_txt = raw.decode("utf-8", errors="replace")
+                ended_nl = raw.endswith(b"\n")
+                new_lines = chunk_txt.splitlines()
+                merged = list(p_lines)
+                if not p_ended_nl and merged and new_lines:
+                    merged[-1] = merged[-1] + new_lines[0]
+                    merged.extend(new_lines[1:])
+                else:
+                    merged.extend(new_lines)
+                with _TAIL_LINES_LOCK:
+                    _TAIL_LINES_CACHE[key] = (ino, size, mtime_ns, tail_h, 0, ended_nl, merged)
+                    _TAIL_LINES_CACHE.move_to_end(key)
+                return merged
+    start_off = max(0, size - max_bytes) if size > max_bytes else 0
+    with open(path, "rb") as f:
+        if start_off > 0:
+            f.seek(start_off)
             # Discard partial first line.
             f.readline()
         raw = f.read()
-    return raw.decode("utf-8", errors="replace").splitlines()
+    ended_nl = raw.endswith(b"\n") if raw else True
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    with _TAIL_LINES_LOCK:
+        _TAIL_LINES_CACHE[key] = (ino, size, mtime_ns, tail_h, start_off, ended_nl, lines)
+        _TAIL_LINES_CACHE.move_to_end(key)
+        while len(_TAIL_LINES_CACHE) > _TAIL_LINES_CACHE_MAX:
+            _TAIL_LINES_CACHE.popitem(last=False)
+    return lines
 
 
 def _summarize_claude_tool_use(block: Dict[str, Any]) -> str:

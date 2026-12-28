@@ -4011,6 +4011,106 @@ class TestAnsiSkillsHub(unittest.TestCase):
         for marker in ("memInpValidWhen", "memInpEvidence", "高频命中待复核", "全局·自动入库"):
             self.assertIn(marker, APP_HTML)
 
+    def test_v0318_perf_p0_p1_p2(self):
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from ai_panel import transcript as tr_mod, web_static
+
+        # 1) P2-1 Split static assets keep HTML shell tiny while preserving inline APP_HTML
+        self.assertLess(len(web_static.APP_HTML_SPLIT), len(web_static.APP_HTML) // 4)
+        self.assertIn("/static/styles.css?v=" + web_static.CSS_HASH, web_static.APP_HTML_SPLIT)
+        self.assertIn("/static/app.js?v=" + web_static.JS_HASH, web_static.APP_HTML_SPLIT)
+        self.assertIn("content-visibility: auto", web_static.APP_CSS)
+        self.assertIn("scheduleLocalSave", web_static.APP_JS)
+        self.assertIn("_txPatchState", web_static.APP_JS)
+        self.assertIn("changedKeys", web_static.APP_JS)
+        self.assertIn("lastTailServerSigMap", web_static.APP_JS)
+
+        # 2) Top tab bar instant highlight ordering (ensureWsTab after selectedKey = key)
+        sp_src = web_static.APP_JS.split("function selectPane(key) {", 1)[1].split("function renderSubwinBar()", 1)[0]
+        self.assertLess(sp_src.index("selectedKey = key;"), sp_src.index("ensureWsTab(key);"))
+
+        # 3) P2-3 Incremental JSONL tail reader handles partial appends cleanly
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "roll.jsonl")
+            with open(fp, "wb") as f:
+                f.write(b'{"n":1}\n{"n":2')
+            l1 = tr_mod._read_jsonl_tail_lines(fp, max_bytes=1024 * 1024)
+            self.assertEqual(l1, ['{"n":1}', '{"n":2'])
+            with open(fp, "ab") as f:
+                f.write(b'}\n{"n":3}\n')
+            l2 = tr_mod._read_jsonl_tail_lines(fp, max_bytes=1024 * 1024)
+            self.assertEqual(l2, ['{"n":1}', '{"n":2}', '{"n":3}'])
+            # No-change read hits cache cleanly
+            l3 = tr_mod._read_jsonl_tail_lines(fp, max_bytes=1024 * 1024)
+            self.assertEqual(l3, l2)
+
+        # 4) P0/P2 HTTP routes: split HTML, immutable static CSS/JS with 304, /api/tail if_sig, SSE changed_keys
+        with tempfile.TemporaryDirectory() as td:
+            st = StateStore(os.path.join(td, "state.db"))
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg, st, Notifier(cfg, st))
+            srv = WebConsoleServer(
+                {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
+                router, full_cfg=cfg,
+            )
+            srv.start()
+            base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
+            try:
+                # Immutable static assets served without auth + ETag 304
+                with op.open(base + "/static/styles.css?v=" + web_static.CSS_HASH, timeout=5) as r_css:
+                    self.assertEqual(r_css.status, 200)
+                    self.assertIn("immutable", r_css.headers.get("Cache-Control", ""))
+                    etag_css = r_css.headers.get("ETag", "")
+                rq_304 = urllib.request.Request(base + "/static/styles.css?v=" + web_static.CSS_HASH, headers={"If-None-Match": etag_css})
+                try:
+                    op.open(rq_304, timeout=5)
+                    self.fail("expected 304")
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 304)
+
+                with op.open(base + "/static/app.js?v=" + web_static.JS_HASH, timeout=5) as r_js:
+                    self.assertEqual(r_js.status, 200)
+                    self.assertIn("immutable", r_js.headers.get("Cache-Control", ""))
+
+                # Login + split HTML check
+                rq_lg = urllib.request.Request(
+                    base + "/api/auth/login",
+                    data=json.dumps({"username": "admin", "password": "pw123"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with op.open(rq_lg, timeout=5) as r_lg:
+                    self.assertEqual(r_lg.status, 200)
+                with op.open(base + "/", timeout=5) as r_idx:
+                    idx_txt = r_idx.read().decode("utf-8")
+                    self.assertIn("/static/styles.css?v=", idx_txt)
+                    self.assertIn("/static/app.js?v=", idx_txt)
+                    self.assertLess(len(idx_txt), 100000)
+
+                # SSE changed_keys ring tracking
+                v0 = srv._sse_version
+                srv.notify_state_change(changed_keys=["local::%9"])
+                self.assertEqual(srv._collect_sse_changed_keys(v0), ["local::%9"])
+                v1 = srv._sse_version
+                srv.notify_state_change()
+                self.assertEqual(srv._collect_sse_changed_keys(v1), ["*"])
+
+                # /api/tail if_sig short-circuit
+                fake_tail = {"ok": True, "text": "hello", "html": "hello", "pane_width": 80, "pane_height": 24, "alternate_on": False, "scrolled_hint": False}
+                with mock.patch.object(router, "execute", return_value=fake_tail):
+                    with op.open(base + "/api/tail?node=local&target=%1&lines=120", timeout=5) as rt1:
+                        d1 = json.loads(rt1.read().decode("utf-8"))
+                    self.assertTrue(d1.get("sig"))
+                    with op.open(base + "/api/tail?node=local&target=%1&lines=120&if_sig=" + d1["sig"], timeout=5) as rt2:
+                        d2 = json.loads(rt2.read().decode("utf-8"))
+                    self.assertTrue(d2.get("unchanged"))
+            finally:
+                srv.stop()
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

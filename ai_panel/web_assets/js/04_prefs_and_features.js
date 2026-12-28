@@ -698,12 +698,14 @@ function connectEventStream() {
     };
     es.addEventListener('state', (ev) => {
       let sigChanged = true;
+      let changedKeys = null;
       try {
         const d = JSON.parse((ev && ev.data) || '{}');
         if (d.app_etag) {
           if (!_loadedAppEtag) _loadedAppEtag = d.app_etag;
           else if (d.app_etag !== _loadedAppEtag) showReloadBanner(d.app_etag);
         }
+        if (Array.isArray(d.changed_keys)) changedKeys = d.changed_keys;
         if (d.counts) {
           const c = d.counts, wc = c.waiting_input || 0, ec = c.error || 0;
           const cw = document.getElementById('cWait'); if (cw) cw.textContent = wc;
@@ -723,11 +725,22 @@ function connectEventStream() {
       } catch (_) {}
       if (document.hidden || !sigChanged) return;
       fetchPanes();
+      const isWild = !changedKeys || !changedKeys.length || changedKeys.includes('*');
       if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof refreshMultiLayoutSlots === 'function') {
-        refreshMultiLayoutSlots(false);
-      } else if (selectedKey && activeTab === 'transcript') fetchTranscript(false);
-      else if (selectedKey && activeTab === 'tail') fetchTail(true);
-      else if (activeTab === 'events') fetchEvents();
+        if (isWild) {
+          refreshMultiLayoutSlots(false);
+        } else if (typeof _mlActiveLayout === 'function' && typeof mlRefreshSlot === 'function') {
+          const lay = _mlActiveLayout();
+          if (lay && Array.isArray(lay.slots)) {
+            lay.slots.forEach((s, i) => {
+              if (s && s.key && changedKeys.includes(s.key)) mlRefreshSlot(i, false);
+            });
+          }
+        }
+      } else if (selectedKey && (isWild || changedKeys.includes(selectedKey))) {
+        if (activeTab === 'transcript') fetchTranscript(false);
+        else if (activeTab === 'tail') fetchTail(true);
+      } else if (activeTab === 'events') fetchEvents();
     });
     es.onerror = () => {
       setSseState('warn');

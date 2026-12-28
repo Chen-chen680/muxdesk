@@ -22,10 +22,12 @@ logger = logging.getLogger("ai_panel.daemon")
 
 
 def _setup_logging(log_path: str) -> None:
+    from logging.handlers import RotatingFileHandler
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        handlers=[logging.FileHandler(log_path, encoding="utf-8")],
+        handlers=[RotatingFileHandler(log_path, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")],
     )
 
 
@@ -79,6 +81,11 @@ class MonitorDaemon:
         self._last_prune_at = 0.0
         self._last_mem_flush_at = 0.0
         self._pane_raw_cache: Dict[str, Tuple[str, str, str, str]] = {}
+        self._pane_tool_cache: Dict[str, Tuple[int, str, str, Optional[str]]] = {}
+        self._pane_last_cap: Dict[str, Tuple[float, int]] = {}
+        self._last_ps_at = 0.0
+        self._last_procs: Dict[int, Tuple[str, str]] = {}
+        self._last_children: Dict[int, List[int]] = {}
 
     def _maybe_flush_memory_hits(self, now: float) -> None:
         if (now - self._last_mem_flush_at) < 60.0:
@@ -139,11 +146,28 @@ class MonitorDaemon:
     def poll_once(self) -> int:
         now = time.time()
         panes = tmux_ctl.list_panes()
-        procs, children = tmux_ctl.list_process_tree()
+        need_ps = (not self._last_procs) or ((now - self._last_ps_at) >= 15.0)
+        if not need_ps:
+            for info_chk in panes:
+                if info_chk.get("dead"):
+                    continue
+                pid_c = str(info_chk["pane_id"])
+                c_ent = self._pane_tool_cache.get(pid_c)
+                if c_ent is None or c_ent[0] != int(info_chk["pane_pid"]) or c_ent[1] != str(info_chk["current_command"]):
+                    need_ps = True
+                    break
+        if need_ps:
+            procs, children = tmux_ctl.list_process_tree()
+            self._last_procs = procs
+            self._last_children = children
+            self._last_ps_at = now
+        else:
+            procs, children = self._last_procs, self._last_children
         existing_list = self.store.list_panes(include_dead=False)
         existing_map = {str(r["pane_id"]): r for r in existing_list}
         seen_ids: Set[str] = set()
         dirty_panes: List[Dict[str, Any]] = []
+        changed_keys: List[str] = []
         state_changed = False
 
         poll_idle_done = float(self.cfg.get("idle_done_sec", 8.0))
@@ -157,21 +181,39 @@ class MonitorDaemon:
                 continue
             pane_id = str(info["pane_id"])
             pane_pid = int(info["pane_pid"])
-            desc = tmux_ctl.get_descendants(pane_pid, procs, children)
-            tool = detector.detect_tool(
-                str(info["current_command"]),
-                str(info["title"]),
-                desc,
-                include_plain_shells=include_shells,
-            )
+            cur_cmd = str(info["current_command"])
+            cur_title = str(info["title"])
+            cur_act = int(info.get("activity") or 0)
+            c_ent = self._pane_tool_cache.get(pane_id)
+            if not need_ps and c_ent is not None and c_ent[0] == pane_pid and c_ent[1] == cur_cmd and c_ent[2] == cur_title:
+                tool = c_ent[3]
+            else:
+                desc = tmux_ctl.get_descendants(pane_pid, procs, children)
+                tool = detector.detect_tool(
+                    cur_cmd,
+                    cur_title,
+                    desc,
+                    include_plain_shells=include_shells,
+                )
+                self._pane_tool_cache[pane_id] = (pane_pid, cur_cmd, cur_title, tool)
             if not tool:
                 continue
 
             seen_ids.add(pane_id)
             prev = existing_map.get(pane_id)
+            # Adaptive tiered capture: hot panes stay at 2s; unchanged idle/done panes capture every 8s.
+            if prev is not None:
+                prev_st_chk = str(prev.get("status", "idle"))
+                last_cap_t, last_cap_act = self._pane_last_cap.get(pane_id, (0.0, -1))
+                is_cold = prev_st_chk in ("idle", "done")
+                act_unchanged = (cur_act > 0 and cur_act == last_cap_act)
+                title_same = (cur_title == str(prev.get("title", "")))
+                if is_cold and act_unchanged and title_same and (now - last_cap_t) < 8.0:
+                    continue
             ok, raw_out = tmux_ctl.capture_pane(pane_id, lines=capture_lines)
             if not ok:
                 raw_out = ""
+            self._pane_last_cap[pane_id] = (now, cur_act)
 
             raw_sig = ""
             if prev is not None:
@@ -237,6 +279,7 @@ class MonitorDaemon:
                     "alive": 1,
                 }
                 dirty_panes.append(rec)
+                changed_keys.append("local::{}".format(pane_id))
                 state_changed = True
                 continue
 
@@ -294,6 +337,7 @@ class MonitorDaemon:
                 rec["source"] = "poll"
                 rec["stuck_notified_at"] = 0.0
                 dirty_panes.append(rec)
+                changed_keys.append("local::{}".format(pane_id))
                 state_changed = True
                 self.store.add_event(
                     kind="transition",
@@ -333,6 +377,7 @@ class MonitorDaemon:
                     )
                 if output_changed or meta_changed or stuck_updated:
                     dirty_panes.append(rec)
+                    changed_keys.append("local::{}".format(pane_id))
                     state_changed = True
                 elif (now - float(prev.get("last_seen_at") or 0.0)) >= 30.0:
                     dirty_panes.append(rec)
@@ -344,6 +389,8 @@ class MonitorDaemon:
                 continue
             if pid_key not in seen_ids:
                 self._pane_raw_cache.pop(pid_key, None)
+                self._pane_tool_cache.pop(pid_key, None)
+                self._pane_last_cap.pop(pid_key, None)
                 old_status = str(existing.get("status", "idle"))
                 old_since = float(existing.get("status_since") or now)
                 existing["prev_status"] = old_status
@@ -352,6 +399,7 @@ class MonitorDaemon:
                 existing["alive"] = 0
                 existing["last_seen_at"] = now
                 dirty_panes.append(existing)
+                changed_keys.append("local::{}".format(pid_key))
                 state_changed = True
                 self.store.add_event(
                     kind="transition",
@@ -379,7 +427,10 @@ class MonitorDaemon:
                 for rec in dirty_panes:
                     self.store.upsert_pane(rec)
         if state_changed and self.web_server is not None and hasattr(self.web_server, "notify_state_change"):
-            self.web_server.notify_state_change()
+            try:
+                self.web_server.notify_state_change(changed_keys=changed_keys)
+            except TypeError:
+                self.web_server.notify_state_change()
 
         self._dispatch_queue()
         self._maybe_prune_storage(now)

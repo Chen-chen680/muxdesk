@@ -942,7 +942,11 @@ function pushPromptHistory(key, text) {
   const filtered = arr.filter(x => x !== t);
   filtered.unshift(t);
   promptHistMap[key] = filtered.slice(0, 40);
-  try { localStorage.setItem('aip_prompt_hist', JSON.stringify(promptHistMap)); } catch (e) {}
+  if (typeof scheduleLocalSave === 'function') {
+    scheduleLocalSave('prompt_hist', () => { try { localStorage.setItem('aip_prompt_hist', JSON.stringify(promptHistMap)); } catch (e) {} }, 400);
+  } else {
+    try { localStorage.setItem('aip_prompt_hist', JSON.stringify(promptHistMap)); } catch (e) {}
+  }
 }
 function buildRecallItems(p) {
   if (!p) return [];

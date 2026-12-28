@@ -303,8 +303,20 @@ const unreadPanesMap = {};
 let seenSeeded = Object.keys(seenPaneSigMap).length > 0;
 let pendingReadAnchor = 0, lastTranscriptMsgCount = 0, lastLiveActivity = null, sessionFileRefs = [], activeDiffCount = 0;
 
-function _saveSeenMap() { try { localStorage.setItem(_SEEN_KEY, JSON.stringify(seenPaneSigMap)); } catch (_) {} }
-function _saveReadPosMap() { try { localStorage.setItem(_READ_POS_KEY, JSON.stringify(readPosMap)); } catch (_) {} }
+function _saveSeenMap() {
+  if (typeof scheduleLocalSave === 'function') {
+    scheduleLocalSave('seen_map', () => { try { localStorage.setItem(_SEEN_KEY, JSON.stringify(seenPaneSigMap)); } catch (_) {} }, 350);
+  } else {
+    try { localStorage.setItem(_SEEN_KEY, JSON.stringify(seenPaneSigMap)); } catch (_) {}
+  }
+}
+function _saveReadPosMap() {
+  if (typeof scheduleLocalSave === 'function') {
+    scheduleLocalSave('read_pos', () => { try { localStorage.setItem(_READ_POS_KEY, JSON.stringify(readPosMap)); } catch (_) {} }, 350);
+  } else {
+    try { localStorage.setItem(_READ_POS_KEY, JSON.stringify(readPosMap)); } catch (_) {}
+  }
+}
 function markCurrentTranscriptRead() {
   if (!selectedKey || lastTranscriptMsgCount <= 0) return;
   const prev = readPosMap[selectedKey] || {};
@@ -895,7 +907,6 @@ function selectPane(key) {
     mlAssignFocusedSlot(key);
     return;
   }
-  if (typeof ensureWsTab === 'function') ensureWsTab(key);
   const prevKey = selectedKey;
   const changed = selectedKey !== key;
   if (changed && prevKey) {
@@ -929,6 +940,7 @@ function selectPane(key) {
     transcriptReqSeq++; transcriptBusy = false;
     ipProbeSeq++; ipProbeTs = 0;
     forceTailBottom = true; forceTranscriptBottom = false; lastRenderedTailKey = ''; lastRenderedTailHtml = '';
+    _txPatchState = { key: '', sigs: [], msgEnds: [], codeEnds: [] };
     lastPlainTail = ''; lastPaneCols = 0;
     lastTranscriptKey = ''; lastTranscriptSig = ''; lastEventsSig = ''; activeDiffFile = ''; lastGitDiffText = '';
     histIdx = -1; histDraft = ''; histItems = [];
@@ -963,6 +975,7 @@ function selectPane(key) {
     // Auto-show keypad if waiting for approval or in terminal mode.
     toggleKeypad(p.status === 'waiting_input' || activeTab === 'tail');
   }
+  if (typeof ensureWsTab === 'function') ensureWsTab(key);
   renderList(); updateDetailHeader(); updateMobileBackBadge(); renderPromptOutline(); updateComposerQueuePill(); switchTab(activeTab, true);
   if (typeof renderRightOverview === 'function') renderRightOverview();
   syncUrlHash();
@@ -1245,14 +1258,27 @@ function stepTermSearch(delta) {
   });
 })();
 
+const lastTailServerSigMap = {};
+let _txPatchState = { key: '', sigs: [], msgEnds: [], codeEnds: [] };
+
 async function fetchTail(isPoll) {
   const p = currentPane(); if (!p) return;
   if (isPoll && tailBusy) return;
   const key = p.remote_key, seq = ++tailReqSeq; tailBusy = true;
   const lines = document.getElementById('tailLines').value;
   try {
-    const data = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=${lines}`);
+    const prevSig = (isPoll && key === lastRenderedTailKey && lastTailServerSigMap[key]) ? `&if_sig=${encodeURIComponent(lastTailServerSigMap[key])}` : '';
+    const data = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=${lines}${prevSig}`);
     if (!data || seq !== tailReqSeq || selectedKey !== key) return;
+    if (data.ok && data.unchanged) {
+      if (forceTailBottom) {
+        const v0 = document.getElementById('viewerArea');
+        if (v0) v0.scrollTop = v0.scrollHeight;
+        forceTailBottom = false;
+      }
+      return;
+    }
+    if (data.ok && data.sig) lastTailServerSigMap[key] = data.sig;
     const pre = document.getElementById('tailPre'), dim = document.getElementById('dimBadge'), v = document.getElementById('viewerArea');
     const wasNearBottom = isViewerNearBottom(), prevScrollTop = v.scrollTop;
     if (data.ok) {
@@ -1530,7 +1556,34 @@ async function fetchTranscript(manual) {
       }
     }
   }
-  msgCopyStore = []; codeCopyStore = [];
+  const curMsgSigs = msgs.map((m, idx) => {
+    const isU = m.role === 'user';
+    const rt = m.text || '';
+    const tc = (m.tools && m.tools.length) ? (m.tool_count || m.tools.length) : 0;
+    return `${isU ? 'u' : 'a'}|${rt.length}|${tc}|${rt.slice(0, 24)}|${rt.slice(-24)}`;
+  });
+  const canPatch = !isNew
+    && _txPatchState.key === key
+    && !box.querySelector('#unreadDivider')
+    && !!box.querySelector(':scope > .chat-meta-bar');
+  const existingCards = canPatch ? box.querySelectorAll(':scope > .msg-card[data-msig]') : [];
+  let prefixLen = 0;
+  if (canPatch && existingCards.length > 0) {
+    const maxP = Math.min(msgs.length, _txPatchState.sigs.length, existingCards.length);
+    while (prefixLen < maxP && _txPatchState.sigs[prefixLen] === curMsgSigs[prefixLen]) {
+      prefixLen++;
+    }
+  }
+  if (prefixLen > 0) {
+    msgCopyStore.length = _txPatchState.msgEnds[prefixLen - 1] || 0;
+    codeCopyStore.length = _txPatchState.codeEnds[prefixLen - 1] || 0;
+  } else {
+    msgCopyStore = []; codeCopyStore = [];
+  }
+  const nextSigs = prefixLen > 0 ? _txPatchState.sigs.slice(0, prefixLen) : [];
+  const nextMsgEnds = prefixLen > 0 ? _txPatchState.msgEnds.slice(0, prefixLen) : [];
+  const nextCodeEnds = prefixLen > 0 ? _txPatchState.codeEnds.slice(0, prefixLen) : [];
+
   const metaParts = [`${data.message_count||msgs.length} 条`];
   if (meta.model) metaParts.push(esc(meta.model));
   const rawMetaModel = String(meta.model || '');
@@ -1539,8 +1592,11 @@ async function fetchTranscript(manual) {
   if (tok && (tok.input || tok.output)) {
     metaParts.push(`${fmtTok(tok.input)} / ${fmtTok(tok.output)} tok`);
   }
-  const hdr = `<div class="chat-meta-bar"><div class="meta-line">${metaParts.join('<span class="meta-sep">·</span>')}</div><button class="meta-link" onclick="switchTab('tail')">终端</button></div>`;
-  const cards = msgs.map((m, idx) => {
+  const metaInnerHtml = metaParts.join('<span class="meta-sep">·</span>');
+  const hdr = `<div class="chat-meta-bar"><div class="meta-line">${metaInnerHtml}</div><button class="meta-link" onclick="switchTab('tail')">终端</button></div>`;
+  const cardsArr = [];
+  for (let idx = prefixLen; idx < msgs.length; idx++) {
+    const m = msgs[idx];
     const isUser = m.role === 'user';
     const mid = msgCopyStore.length; msgCopyStore.push(m.text || '');
     const ts = m.ts ? new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
@@ -1556,16 +1612,9 @@ async function fetchTranscript(manual) {
     const lineCount = rawText ? rawText.split('\n').length : 0;
     const longAsst = !isUser && (rawText.length > 3600 || lineCount > 90);
     const bodyHtml = rawText ? renderMarkdownRich(rawText, true, p) : '';
-    let foldPreview = '';
     let ufKey = '';
-    let ufOpen = false;
     if (longUser) {
       ufKey = `${m.ts || idx}|${rawText.length}|${rawText.slice(0, 40)}`;
-      ufOpen = expandedUserFolds.has(ufKey);
-      foldPreview = rawText.slice(0, 220);
-      const fenceCnt = (foldPreview.match(/```/g) || []).length;
-      if (fenceCnt % 2 === 1) foldPreview += '\n```';
-      else foldPreview += '…';
     }
     let wrappedBody = '';
     if (longUser) {
@@ -1613,9 +1662,14 @@ async function fetchTranscript(manual) {
     const dividerHtml = (isNew && pendingReadAnchor > 0 && pendingReadAnchor < msgs.length && idx === pendingReadAnchor)
       ? `<div class="unread-divider" id="unreadDivider"><span>以下为新消息</span></div>`
       : '';
-    const _mSig = `${isUser?'u':'a'}|${rawText.length}|${rawText.slice(0,24)}|${rawText.slice(-24)}`;
-    return `${dividerHtml}<div${msgIdAttr} data-msig="${esc(_mSig)}" class="msg-card${isUser?' user':''}">${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`;
-  }).join('');
+    const _mSig = curMsgSigs[idx];
+    cardsArr.push(`${dividerHtml}<div${msgIdAttr} data-msig="${esc(_mSig)}" class="msg-card${isUser?' user':''}">${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`);
+    nextSigs.push(_mSig);
+    nextMsgEnds.push(msgCopyStore.length);
+    nextCodeEnds.push(codeCopyStore.length);
+  }
+  const cards = cardsArr.join('');
+  _txPatchState = { key, sigs: nextSigs, msgEnds: nextMsgEnds, codeEnds: nextCodeEnds };
 
   let optHtml = '';
   if (optActive) {
@@ -1678,7 +1732,22 @@ async function fetchTranscript(manual) {
   }
 
   box.setAttribute('data-tool', String(data.tool || p.tool || 'agy').toLowerCase());
-  box.innerHTML = hdr + cards + optHtml + actHtml + qHtml;
+  if (prefixLen > 0) {
+    const ml = box.querySelector(':scope > .chat-meta-bar .meta-line');
+    if (ml && ml.innerHTML !== metaInnerHtml) ml.innerHTML = metaInnerHtml;
+    const anchorNode = existingCards[prefixLen - 1];
+    while (anchorNode && anchorNode.nextSibling) {
+      box.removeChild(anchorNode.nextSibling);
+    }
+    const tailHtml = cards + optHtml + actHtml + qHtml;
+    if (tailHtml) {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = tailHtml;
+      box.appendChild(tpl.content);
+    }
+  } else {
+    box.innerHTML = hdr + cards + optHtml + actHtml + qHtml;
+  }
   lastTranscriptKey = key; lastTranscriptSig = sig;
   if (typeof renderRightOverview === 'function') renderRightOverview();
   if (pendingJumpIdx !== null) {

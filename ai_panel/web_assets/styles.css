@@ -1083,6 +1083,7 @@
   .msg-card {
     padding: 0 2px 18px; background: transparent; border: none; position: relative;
     border-bottom: 1px solid var(--border);
+    content-visibility: auto; contain-intrinsic-size: auto 120px;
   }
   .msg-card:last-of-type { border-bottom: none; padding-bottom: 4px; }
   .msg-card.user {
@@ -3091,6 +3092,7 @@
     display: block; margin: 0 0 8px; padding: 8px 10px; border-radius: 8px;
     border: 1px solid var(--border); box-sizing: border-box;
     max-width: 100%; overflow-wrap: anywhere; word-break: break-word;
+    content-visibility: auto; contain-intrinsic-size: auto 84px;
   }
   .ml-msg.optimistic { border-style: dashed; border-color: var(--accent); opacity: .92; }
   .ml-msg.optimistic.is-err { border-color: var(--err); opacity: 1; }

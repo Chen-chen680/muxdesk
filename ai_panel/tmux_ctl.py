@@ -39,6 +39,7 @@ def list_panes() -> List[Dict[str, object]]:
             "#{pane_current_path}",
             "#{pane_title}",
             "#{pane_dead}",
+            "#{pane_activity}",
         ]
     )
     rc, out, _ = _run(["tmux", "list-panes", "-a", "-F", fmt])
@@ -50,6 +51,7 @@ def list_panes() -> List[Dict[str, object]]:
         if len(parts) < 9:
             continue
         pane_id, session, win_idx, pane_idx, pid_str, cmd, cwd, title, dead = parts[:9]
+        act_str = parts[9] if len(parts) >= 10 else "0"
         try:
             win_i = int(win_idx)
         except ValueError:
@@ -62,6 +64,10 @@ def list_panes() -> List[Dict[str, object]]:
             pid = int(pid_str)
         except ValueError:
             pid = 0
+        try:
+            act_ts = int(act_str)
+        except ValueError:
+            act_ts = 0
         panes.append(
             {
                 "pane_id": pane_id,
@@ -74,6 +80,7 @@ def list_panes() -> List[Dict[str, object]]:
                 "cwd": cwd,
                 "title": title,
                 "dead": dead == "1",
+                "activity": act_ts,
             }
         )
     return panes
@@ -137,17 +144,57 @@ def capture_pane(target: str, lines: int = 120) -> Tuple[bool, str]:
     return True, out
 
 
+def _parse_pane_meta(meta_str: str) -> Tuple[int, int, bool, bool, int]:
+    width, height, hist = 0, 0, 0
+    alt_on, mouse_on = False, False
+    parts = meta_str.strip().split()
+    if len(parts) >= 2:
+        try:
+            width, height = int(parts[0]), int(parts[1])
+        except ValueError:
+            pass
+    if len(parts) >= 4:
+        alt_on = parts[2] == "1"
+        mouse_on = parts[3] == "1"
+    if len(parts) >= 5:
+        try:
+            hist = int(parts[4])
+        except ValueError:
+            pass
+    return width, height, alt_on, mouse_on, hist
+
+
 def capture_pane_ansi(target: str, lines: int = 120) -> Tuple[bool, str, int, int, bool, bool, int]:
     """Capture pane WITH ANSI escape sequences and exact layout (no -J joining).
 
+    Uses a single compound tmux invocation to halve subprocess fork overhead,
+    falling back gracefully if older tmux output omits the metadata prefix.
     Returns (ok, raw_or_err, width, height, alternate_on, mouse_on, history_size).
     """
     start = "-{}".format(max(10, int(lines)))
+    meta_marker = "__AIP_META__"
+    meta_fmt = meta_marker + "#{pane_width} #{pane_height} #{alternate_on} #{mouse_any_flag} #{history_size}"
+    rc, out, err = _run(
+        [
+            "tmux",
+            "display-message", "-p", "-t", target, meta_fmt,
+            ";",
+            "capture-pane", "-e", "-p", "-t", target, "-S", start,
+        ]
+    )
+    if rc == 0 and out.startswith(meta_marker):
+        nl_idx = out.find("\n")
+        if nl_idx >= 0:
+            meta_line = out[len(meta_marker):nl_idx]
+            body = out[nl_idx + 1:]
+        else:
+            meta_line = out[len(meta_marker):]
+            body = ""
+        width, height, alt_on, mouse_on, hist = _parse_pane_meta(meta_line)
+        return True, body, width, height, alt_on, mouse_on, hist
     rc, out, err = _run(["tmux", "capture-pane", "-e", "-p", "-t", target, "-S", start])
     if rc != 0:
         return False, err.strip() or "capture-pane failed", 0, 0, False, False, 0
-    width, height, hist = 0, 0, 0
-    alt_on, mouse_on = False, False
     rc_d, dim_out, _ = _run(
         [
             "tmux",
@@ -158,21 +205,7 @@ def capture_pane_ansi(target: str, lines: int = 120) -> Tuple[bool, str, int, in
             "#{pane_width} #{pane_height} #{alternate_on} #{mouse_any_flag} #{history_size}",
         ]
     )
-    if rc_d == 0 and dim_out.strip():
-        parts = dim_out.strip().split()
-        if len(parts) >= 2:
-            try:
-                width, height = int(parts[0]), int(parts[1])
-            except ValueError:
-                pass
-        if len(parts) >= 4:
-            alt_on = parts[2] == "1"
-            mouse_on = parts[3] == "1"
-        if len(parts) >= 5:
-            try:
-                hist = int(parts[4])
-            except ValueError:
-                pass
+    width, height, alt_on, mouse_on, hist = _parse_pane_meta(dim_out) if (rc_d == 0 and dim_out.strip()) else (0, 0, False, False, 0)
     return True, out, width, height, alt_on, mouse_on, hist
 
 

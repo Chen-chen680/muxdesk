@@ -115,6 +115,28 @@ function setHtmlIfChanged(el, html) {
   if (!el || el._lastHtml === html) return false;
   el._lastHtml = html; el.innerHTML = html; return true;
 }
+const _debouncedSaves = {};
+function scheduleLocalSave(id, fn, delayMs) {
+  const prev = _debouncedSaves[id];
+  if (prev && prev.t) clearTimeout(prev.t);
+  _debouncedSaves[id] = {
+    fn,
+    t: setTimeout(() => {
+      delete _debouncedSaves[id];
+      try { fn(); } catch (_) {}
+    }, delayMs || 300),
+  };
+}
+function flushLocalSaves() {
+  Object.keys(_debouncedSaves).forEach(k => {
+    const ent = _debouncedSaves[k];
+    delete _debouncedSaves[k];
+    if (ent && ent.t) clearTimeout(ent.t);
+    if (ent && typeof ent.fn === 'function') { try { ent.fn(); } catch (_) {} }
+  });
+}
+window.addEventListener('beforeunload', flushLocalSaves);
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushLocalSaves(); });
 function isViewerNearBottom() {
   const v = document.getElementById('viewerArea');
   return !v || (v.scrollHeight - v.scrollTop - v.clientHeight) < 80;

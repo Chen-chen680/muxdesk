@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
 from http.cookies import SimpleCookie
@@ -22,7 +23,7 @@ from . import ku_doc, memory, memory_extract, transcript, updater, uploads
 from .config import PROJECT_ROOT
 from .hub import NodeHub
 from .router import CommandRouter
-from .web_static import APP_HTML, LOGIN_HTML
+from .web_static import APP_CSS, APP_HTML, APP_HTML_SPLIT, APP_JS, CSS_HASH, JS_HASH, LOGIN_HTML
 
 logger = logging.getLogger("ai_panel.web")
 
@@ -250,6 +251,7 @@ class WebConsoleServer:
         self._sse_cond = threading.Condition(self._sse_lock)
         self._sse_version = 0
         self._sse_cache: Optional[Dict[str, Any]] = None
+        self._sse_changes: Dict[int, List[str]] = {}
         self.hub = NodeHub(
             store=router.store,
             on_change=self.notify_state_change,
@@ -267,19 +269,53 @@ class WebConsoleServer:
             self.local_ip = "127.0.0.1"
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
-        # Precomputed compressed HTML + ETag for fast desktop/mobile loads.
-        self._app_raw = APP_HTML.encode("utf-8")
+        # Precomputed compressed split assets + ETags for fast desktop/mobile loads.
+        self._app_raw = APP_HTML_SPLIT.encode("utf-8")
         self._app_gz = gzip.compress(self._app_raw, compresslevel=6)
         self._app_etag = '"{}"'.format(hashlib.sha1(self._app_raw).hexdigest()[:16])
+        self._css_raw = APP_CSS.encode("utf-8")
+        self._css_gz = gzip.compress(self._css_raw, compresslevel=6)
+        self._css_etag = '"{}"'.format(CSS_HASH)
+        self._js_raw = APP_JS.encode("utf-8")
+        self._js_gz = gzip.compress(self._js_raw, compresslevel=6)
+        self._js_etag = '"{}"'.format(JS_HASH)
         self._login_raw = LOGIN_HTML.encode("utf-8")
         self._login_gz = gzip.compress(self._login_raw, compresslevel=6)
         self._login_etag = '"{}"'.format(hashlib.sha1(self._login_raw).hexdigest()[:16])
 
-    def notify_state_change(self) -> None:
+    def notify_state_change(self, changed_keys: Optional[List[str]] = None) -> None:
         with self._sse_cond:
             self._sse_cache = None
             self._sse_version += 1
+            if changed_keys:
+                self._sse_changes[self._sse_version] = [str(k) for k in changed_keys[:24]]
+            else:
+                self._sse_changes[self._sse_version] = ["*"]
+            if len(self._sse_changes) > 64:
+                cutoff = self._sse_version - 64
+                for vk in [k for k in self._sse_changes.keys() if k < cutoff]:
+                    self._sse_changes.pop(vk, None)
             self._sse_cond.notify_all()
+
+    def _collect_sse_changed_keys(self, since_ver: int) -> List[str]:
+        with self._sse_lock:
+            if since_ver < 0 or (self._sse_version - since_ver) > 48:
+                return ["*"]
+            out: List[str] = []
+            seen: set = set()
+            for v in range(since_ver + 1, self._sse_version + 1):
+                ks = self._sse_changes.get(v)
+                if not ks:
+                    continue
+                if "*" in ks:
+                    return ["*"]
+                for k in ks:
+                    if k not in seen:
+                        seen.add(k)
+                        out.append(k)
+                        if len(out) >= 24:
+                            return ["*"]
+            return out
 
     def _invalidate_state_snapshot(self) -> None:
         self.notify_state_change()
@@ -321,8 +357,17 @@ class WebConsoleServer:
         app = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            timeout = 15
+
             def log_message(self, fmt: str, *a: Any) -> None:
                 logger.debug("web %s: " + fmt, self.client_address[0], *a)
+
+            def handle_one_request(self) -> None:
+                try:
+                    super().handle_one_request()
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+                    self.close_connection = True
 
             def _send_bytes(
                 self,
@@ -368,8 +413,11 @@ class WebConsoleServer:
                 self.send_header("Cache-Control", cache_control)
                 for k, v in (extra_headers or []):
                     self.send_header(k, v)
-                self.end_headers()
-                self.wfile.write(payload)
+                try:
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    self.close_connection = True
 
             def _send_json(
                 self,
@@ -474,7 +522,8 @@ class WebConsoleServer:
                     except ValueError:
                         timeout = 20.0
                     cmd_obj = app.hub.poll_command(node_id, timeout_sec=timeout)
-                    self._send_json(200, {"ok": True, "command": cmd_obj})
+                    self.close_connection = True
+                    self._send_json(200, {"ok": True, "command": cmd_obj}, extra_headers=[("Connection", "close")])
                     return
 
                 # Agent-to-Agent (A2A) cross-node endpoints (Bearer agent_token).
@@ -658,6 +707,28 @@ class WebConsoleServer:
                     self._send_json(404, {"ok": False, "error": "unknown memory endpoint"})
                     return
 
+                if path == "/static/styles.css":
+                    self._send_bytes(
+                        200,
+                        app._css_raw,
+                        "text/css; charset=utf-8",
+                        etag=app._css_etag,
+                        gz_body=app._css_gz,
+                        cache_control="public, max-age=31536000, immutable",
+                    )
+                    return
+
+                if path == "/static/app.js":
+                    self._send_bytes(
+                        200,
+                        app._js_raw,
+                        "application/javascript; charset=utf-8",
+                        etag=app._js_etag,
+                        gz_body=app._js_gz,
+                        cache_control="public, max-age=31536000, immutable",
+                    )
+                    return
+
                 if path == "/manifest.json":
                     manifest = {
                         "name": "MuxDesk",
@@ -771,6 +842,7 @@ class WebConsoleServer:
                 if path == "/api/tail":
                     node_id = (qs.get("node", ["local"])[0] or "local").strip()
                     target = qs.get("target", [""])[0]
+                    if_sig = (qs.get("if_sig", [""])[0] or "").strip()
                     try:
                         lines = int(qs.get("lines", ["120"])[0])
                     except ValueError:
@@ -781,6 +853,21 @@ class WebConsoleServer:
                         res = app.router.execute(
                             "tail", {"target": target, "lines": lines}, source="web:{}".format(user)
                         )
+                    if res.get("ok"):
+                        tail_sig_src = "{}|{}|{}|{}|{}|{}".format(
+                            lines,
+                            res.get("pane_width", 0),
+                            res.get("pane_height", 0),
+                            1 if res.get("alternate_on") else 0,
+                            1 if res.get("scrolled_hint") else 0,
+                            res.get("text", ""),
+                        )
+                        tail_sig = hashlib.sha1(tail_sig_src.encode("utf-8", errors="replace")).hexdigest()[:16]
+                        res = dict(res)
+                        res["sig"] = tail_sig
+                        if if_sig and if_sig == tail_sig:
+                            self._send_json(200, {"ok": True, "unchanged": True, "sig": tail_sig})
+                            return
                     self._send_json(200 if res.get("ok") else 400, res, use_etag=bool(res.get("ok")), cache_control="private, no-cache")
                     return
 
@@ -1080,9 +1167,10 @@ class WebConsoleServer:
                             counts = snap["counts"]
                             now = time.time()
                             if sig != last_sig:
+                                chg_keys = app._collect_sse_changed_keys(last_ver) if last_ver >= 0 else ["*"]
                                 last_sig = sig
                                 payload = json.dumps(
-                                    {"sig": sig, "counts": counts, "app_etag": snap.get("app_etag", ""), "ts": now},
+                                    {"sig": sig, "counts": counts, "changed_keys": chg_keys, "app_etag": snap.get("app_etag", ""), "ts": now},
                                     ensure_ascii=False,
                                 )
                                 self.wfile.write("event: state\ndata: {}\n\n".format(payload).encode("utf-8"))
@@ -1098,6 +1186,7 @@ class WebConsoleServer:
                                 last_ver = app._sse_version
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         pass
+                    self.close_connection = True
                     return
 
                 if path == "/api/update":
@@ -1609,6 +1698,14 @@ class WebConsoleServer:
 
         class ReusableServer(ThreadingHTTPServer):
             allow_reuse_address = True
+            daemon_threads = True
+
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                exc = sys.exc_info()[1]
+                if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout)):
+                    logger.debug("web client %s disconnected (%s)", client_address, exc)
+                    return
+                super().handle_error(request, client_address)
 
         self._server = ReusableServer((self.host, self.port), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)

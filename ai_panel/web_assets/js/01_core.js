@@ -573,6 +573,98 @@ function buildWorkspaceImgUrl(rawPath, paneObj, download) {
   return `/api/image?node=${encodeURIComponent(p.node_id || 'local')}&target=${encodeURIComponent(p.pane_id || '')}&cwd=${encodeURIComponent(p.cwd || '')}&path=${encodeURIComponent(stripped)}${download ? '&download=1' : ''}`;
 }
 
+function _replaceMdBalanced(str, isImg, handler) {
+  const s = String(str || '');
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const start = isImg ? s.indexOf('![', i) : s.indexOf('[', i);
+    if (start < 0) { out += s.slice(i); break; }
+    // Skip `![` when scanning plain links so images remain untouched for their pass.
+    if (!isImg && start > 0 && s[start - 1] === '!') {
+      out += s.slice(i, start + 1);
+      i = start + 1;
+      continue;
+    }
+    const labelStart = start + (isImg ? 2 : 1);
+    const labelEnd = s.indexOf(']', labelStart);
+    if (labelEnd < 0 || s[labelEnd + 1] !== '(') {
+      out += s.slice(i, labelStart);
+      i = labelStart;
+      continue;
+    }
+    const label = s.slice(labelStart, labelEnd);
+    let pos = labelEnd + 2;
+    while (pos < s.length && (s[pos] === ' ' || s[pos] === '\t')) pos++;
+    let url = '';
+    let title = '';
+    let endIdx = -1;
+    if (s[pos] === '<') {
+      const gt = s.indexOf('>', pos + 1);
+      if (gt > pos) {
+        url = s.slice(pos + 1, gt).trim();
+        pos = gt + 1;
+      }
+    } else {
+      let depth = 0;
+      const uStart = pos;
+      while (pos < s.length) {
+        const ch = s[pos];
+        if (ch === '\n' || ch === ' ' || ch === '\t') break;
+        if (ch === '(') { depth++; pos++; continue; }
+        if (ch === ')') {
+          if (depth > 0) { depth--; pos++; continue; }
+          break;
+        }
+        pos++;
+      }
+      url = s.slice(uStart, pos);
+    }
+    while (pos < s.length && (s[pos] === ' ' || s[pos] === '\t')) pos++;
+    if (url && (s[pos] === '"' || s[pos] === "'")) {
+      const q = s[pos];
+      const qEnd = s.indexOf(q, pos + 1);
+      const nl = s.indexOf('\n', pos + 1);
+      if (qEnd > pos && (nl === -1 || qEnd < nl)) {
+        title = s.slice(pos + 1, qEnd);
+        pos = qEnd + 1;
+        while (pos < s.length && (s[pos] === ' ' || s[pos] === '\t')) pos++;
+      }
+    }
+    if (url && s[pos] === ')') {
+      endIdx = pos;
+    }
+    if (endIdx < 0) {
+      out += s.slice(i, labelEnd + 1);
+      i = labelEnd + 1;
+      continue;
+    }
+    const rep = handler(label, url, title);
+    if (rep === null || rep === undefined) {
+      out += s.slice(i, endIdx + 1);
+    } else {
+      out += s.slice(i, start) + rep;
+    }
+    i = endIdx + 1;
+  }
+  return out;
+}
+
+function _trimBalancedUrl(rawUrl) {
+  let u = String(rawUrl || '');
+  // Trim unmatched trailing `)` (e.g. `(see https://example.com/a(1))`).
+  while (u.endsWith(')')) {
+    let opens = 0, closes = 0;
+    for (let k = 0; k < u.length; k++) {
+      if (u[k] === '(') opens++;
+      else if (u[k] === ')') closes++;
+    }
+    if (closes > opens) u = u.slice(0, -1);
+    else break;
+  }
+  return u;
+}
+
 /* Rich offline Markdown engine: headings, fenced code+copy, LaTeX math, tables, quotes, ordered/unordered lists, hr, inline styles */
 function renderMarkdownRich(src, collectCopy, paneCtx) {
   const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
@@ -597,12 +689,12 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
       }
       return stash('<code>' + esc(c) + '</code>');
     });
-    // 1b. Markdown images ![alt](src "optional title") or ![alt](<src>) -> live inline preview + click lightbox
-    t = t.replace(/!\[([^\]]*)\]\((?:<([^>\n]+)>|([^\s)"']+))(?:\s+(?:"([^"\n]*)"|'([^'\n]*)'))?\s*\)/g, (_, alt, angleSrc, plainSrc, dqTitle, sqTitle) => {
-      const cleanSrc = String(angleSrc || plainSrc || '').trim();
-      const imgTitle = String(dqTitle || sqTitle || '').trim();
+    // 1b. Markdown images ![alt](src "optional title") / ![alt](<src>) / balanced (...) in query URLs
+    t = _replaceMdBalanced(t, true, (alt, rawSrc, imgTitle) => {
+      const cleanSrc = String(rawSrc || '').trim();
+      const ttl = String(imgTitle || '').trim();
       const url = buildWorkspaceImgUrl(cleanSrc, paneCtx, false);
-      const disp = String(alt || imgTitle || '').trim() || cleanSrc.split('/').pop() || 'image';
+      const disp = String(alt || ttl || '').trim() || cleanSrc.split('/').pop() || 'image';
       if (!url) {
         const safeArg = cleanSrc.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
         return stash(`<button type="button" class="file-ref" onclick="openWorkspaceFile('${esc(safeArg)}')">🖼 ${esc(disp)}</button>`);
@@ -610,35 +702,37 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
       const uSafe = esc(url.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
       const dSafe = esc(disp.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
       const pSafe = esc(cleanSrc.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
-      const titleAttr = imgTitle ? ` title="${esc(imgTitle)}"` : '';
+      const titleAttr = ttl ? ` title="${esc(ttl)}"` : '';
       return stash(`<span class="md-inline-img-wrap"><img class="md-inline-img" src="${esc(url)}" alt="${esc(disp)}"${titleAttr} loading="lazy" referrerpolicy="no-referrer" onclick="openImgLightbox('${uSafe}','${dSafe}','${pSafe}','')" onerror="onMdImgError(this,'${pSafe}','${dSafe}')"></span>`);
     });
     // 2. Protect inline LaTeX \( ... \)
     t = t.replace(/\\\((.+?)\\\)/g, (_, tex) => stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
     // 3. Protect inline single $...$ (strict: no leading/trailing space, not purely digits/currency)
     t = t.replace(/(^|[^\w\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (_, pre, tex) => pre + stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
-    // 3b. Protect markdown file:// links as clickable file-ref buttons (open in right reading canvas)
-    t = t.replace(/\[([^\]]+)\]\((file:\/\/(?:localhost)?[^\s)]+)\)/gi, (_, label, furl) => {
-      const cleanPath = furl.replace(/^file:\/\/(?:localhost)?/i, '');
+    // 3b-3d. Protect markdown links (file://, http(s)://, workspace relative) with balanced parentheses & optional titles
+    t = _replaceMdBalanced(t, false, (label, rawUrl, linkTitle) => {
+      const url = String(rawUrl || '').trim();
+      if (/^file:\/\//i.test(url)) {
+        const cleanPath = url.replace(/^file:\/\/(?:localhost)?/i, '');
+        const disp = label.replace(/#L\d+(?:-L?\d+)?$/i, '');
+        const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        return stash(`<button type="button" class="file-ref" title="${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
+      }
+      if (/^https?:\/\//i.test(url)) {
+        const titleAttr = linkTitle ? ` title="${esc(linkTitle)}"` : '';
+        return stash(`<a href="${esc(url)}"${titleAttr} target="_blank" rel="noopener noreferrer">${esc(label)}</a>`);
+      }
+      if (/^(?:mailto:|#|data:|javascript:)/i.test(url)) return null;
       const disp = label.replace(/#L\d+(?:-L?\d+)?$/i, '');
-      const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-      return stash(`<button type="button" class="file-ref" title="${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
+      const safeArg = url.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      return stash(`<button type="button" class="file-ref" title="点击在右侧查看: ${esc(url)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
     });
-    // 3c. Protect markdown http(s) links (including optional "title" / 'title') before escaping / bare-URL linking
-    t = t.replace(/\[([^\]]+)\]\((?:<(https?:\/\/[^>\n]+)>|(https?:\/\/[^\s)"']+))(?:\s+(?:"([^"\n]*)"|'([^'\n]*)'))?\s*\)/g, (_, label, aUrl, pUrl, dqT, sqT) => {
-      const url = aUrl || pUrl || '';
-      const titleAttr = (dqT || sqT) ? ` title="${esc(dqT || sqT)}"` : '';
-      return stash(`<a href="${esc(url)}"${titleAttr} target="_blank" rel="noopener noreferrer">${esc(label)}</a>`);
+    // 3e. Protect bare http(s) URLs (preserving balanced parens in query params) before bare workspace file-path matching
+    t = t.replace(/(^|[\s(>：,;])(https?:\/\/[^\s<]+)/g, (_, pre, rawUrl) => {
+      const url = _trimBalancedUrl(rawUrl);
+      const trail = rawUrl.slice(url.length);
+      return pre + stash(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`) + trail;
     });
-    // 3d. Protect relative/workspace markdown links like [P0 报告](./P0.md), [统计](./data.json)
-    t = t.replace(/\[([^\]]+)\]\((?!https?:\/\/|mailto:|#|data:|javascript:)([^\s)]+)\)/gi, (_, label, relPath) => {
-      const cleanPath = relPath.trim();
-      const disp = label.replace(/#L\d+(?:-L?\d+)?$/i, '');
-      const safeArg = cleanPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-      return stash(`<button type="button" class="file-ref" title="点击在右侧查看: ${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
-    });
-    // 3e. Protect bare http(s) URLs before bare workspace file-path matching
-    t = t.replace(/(^|[\s(>：,;])(https?:\/\/[^\s<)]+)/g, (_, pre, url) => pre + stash(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`));
     // 3f. Make bare workspace doc/data/image paths clickable (e.g. docs/report.md, ./chart.png)
     t = t.replace(/(^|[\s(:：,;'"=（【])((?:\.\.?\/|\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-\u4e00-\u9fa5%]+)+\.(?:md|markdown|html|htm|svg|png|jpe?g|webp|gif|bmp|ico|avif|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?)(?![A-Za-z0-9_])/gi, (_, pre, fp) => {
       const cleanPath = fp.trim();

@@ -1050,6 +1050,10 @@ class WebConsoleServer:
                         did = (qs.get("doc_id", [""])[0] or "").strip()
                         res = ku_doc.read_doc(url=u, doc_id=did, cfg=app.router.cfg)
                         self._send_json(200 if res.get("ok") else 400, res)
+                    elif action == "perm":
+                        did = (qs.get("doc_id", [""])[0] or "").strip()
+                        res = ku_doc.check_permission(did, cfg=app.router.cfg)
+                        self._send_json(200 if res.get("ok") else 400, res)
                     else:
                         self._send_json(400, {"ok": False, "error": "unsupported ku_doc action"})
                     return
@@ -1581,6 +1585,28 @@ class WebConsoleServer:
 
                 if self.headers.get("X-Requested-With") != "ai-panel":
                     self._send_json(403, {"ok": False, "error": "missing X-Requested-With header"})
+                    return
+
+                if path == "/api/ku_doc":
+                    data = self._read_json()
+                    if not isinstance(data, dict):
+                        self._send_json(400, {"ok": False, "error": "invalid json"})
+                        return
+                    action = str(data.get("action") or "edit").strip().lower()
+                    if action != "edit":
+                        self._send_json(400, {"ok": False, "error": "unsupported ku_doc POST action"})
+                        return
+                    res = ku_doc.edit_doc(
+                        url=str(data.get("url") or ""),
+                        doc_id=str(data.get("doc_id") or ""),
+                        mode=str(data.get("mode") or "append"),
+                        markdown=str(data.get("markdown") or ""),
+                        publish=bool(data.get("publish", True)),
+                        expected_version=data.get("expected_version"),
+                        cfg=app.router.cfg,
+                    )
+                    code = 200 if res.get("ok") else (409 if res.get("conflict") else 400)
+                    self._send_json(code, res)
                     return
 
                 if path == "/api/prefs":

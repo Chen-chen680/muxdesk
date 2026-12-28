@@ -4689,6 +4689,130 @@ class TestAnsiSkillsHub(unittest.TestCase):
         pos_main_close = h.index("</main>")
         self.assertTrue(pos_main_open < pos_btw < pos_rp < pos_main_close)
 
+    def test_v0332_ku_doc_editor_and_publish(self):
+        import tempfile
+        import urllib.error
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from unittest import mock
+        from ai_panel import ku_doc, web_static
+        from ai_panel.config import DEFAULT_CONFIG
+        from ai_panel.notifier import Notifier
+        from ai_panel.router import CommandRouter
+        from ai_panel.store import StateStore
+        from ai_panel.web import WebConsoleServer, hash_password
+
+        # 1. Draft save calls edit-mdsl-content with -no-publish and does NOT call publish-doc
+        calls = []
+
+        def _fake_draft(kb, args, cfg=None):
+            calls.append(args)
+            return 0, {"success": True}, "", False
+
+        with mock.patch.object(ku_doc, "find_ku_bin", return_value="/bin/true"), mock.patch.object(ku_doc, "_run_ku", side_effect=_fake_draft):
+            r = ku_doc.edit_doc(url="https://example.com/knowledge/a/b/c/DOC1", mode="append", markdown="## Note", publish=False, cfg={"ku_doc": {"username": "tester"}})
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["saved_draft"])
+            self.assertFalse(r["published"])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "edit-mdsl-content")
+            self.assertIn("-no-publish", calls[0])
+
+        # 2. Save & publish executes edit-mdsl-content -> publish-doc -> read-back
+        calls.clear()
+
+        def _fake_pub(kb, args, cfg=None):
+            calls.append(args[0])
+            if args[0] == "query-content":
+                return 0, {"result": {"docGuid": "DOC1", "content": None, "text": "# Body\n\n## Note", "docInfo": {"name": "Doc 1", "version": 4}}}, "", False
+            return 0, {"success": True}, "", False
+
+        with mock.patch.object(ku_doc, "find_ku_bin", return_value="/bin/true"), mock.patch.object(ku_doc, "_run_ku", side_effect=_fake_pub):
+            r = ku_doc.edit_doc(doc_id="DOC1", mode="cover", markdown="# Body", publish=True, expected_version=4, cfg={"ku_doc": {"username": "tester"}})
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["published"])
+            self.assertEqual(calls, ["query-content", "edit-mdsl-content", "publish-doc", "query-content"])
+
+        # 3. Publish failure surfaces saved_draft=True, published=False
+        def _fake_pub_fail(kb, args, cfg=None):
+            if args[0] == "publish-doc":
+                return 1, None, "publish rejected", False
+            return 0, {"success": True}, "", False
+
+        with mock.patch.object(ku_doc, "find_ku_bin", return_value="/bin/true"), mock.patch.object(ku_doc, "_run_ku", side_effect=_fake_pub_fail):
+            r = ku_doc.edit_doc(doc_id="DOC1", mode="append", markdown="add", publish=True, cfg={"ku_doc": {"username": "tester"}})
+            self.assertFalse(r["ok"])
+            self.assertTrue(r["saved_draft"])
+            self.assertFalse(r["published"])
+
+        # 4. Version conflict & rich block doc block `cover`
+        with mock.patch.object(ku_doc, "find_ku_bin", return_value="/bin/true"), mock.patch.object(
+            ku_doc, "_run_ku", return_value=(0, {"result": {"content": None, "text": "x", "docInfo": {"version": 7}}}, "", False)
+        ):
+            r = ku_doc.edit_doc(doc_id="DOC1", mode="cover", markdown="new", expected_version=6, cfg={"ku_doc": {"username": "tester"}})
+            self.assertFalse(r["ok"])
+            self.assertTrue(r["conflict"])
+
+        with mock.patch.object(ku_doc, "find_ku_bin", return_value="/bin/true"), mock.patch.object(
+            ku_doc, "_run_ku", return_value=(0, {"result": {"content": [{"type": "title", "slide": True}], "text": "", "docInfo": {"version": 1}}}, "", False)
+        ):
+            r = ku_doc.edit_doc(doc_id="DOC1", mode="cover", markdown="new", cfg={"ku_doc": {"username": "tester"}})
+            self.assertFalse(r["ok"])
+            self.assertTrue(r["rich_blocked"])
+
+        # 5. HTTP POST /api/ku_doc enforces CSRF & returns 409 on conflict
+        td = tempfile.TemporaryDirectory()
+        try:
+            store = StateStore(os.path.join(td.name, "state.db"))
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            cfg["ku_doc"] = {"username": "tester"}
+            router = CommandRouter(cfg, store, Notifier(cfg, store))
+            srv = WebConsoleServer(
+                {"host": "127.0.0.1", "port": 0, "username": "alice", "password_hash": hash_password("pw123"), "agent_token": "tok_ku"},
+                router,
+            )
+            srv.start()
+            port = srv._server.server_address[1]
+            try:
+                cj = CookieJar()
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(cj))
+                req_login = urllib.request.Request(
+                    "http://127.0.0.1:%d/api/auth/login" % port,
+                    data=json.dumps({"username": "alice", "password": "pw123"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                    method="POST",
+                )
+                opener.open(req_login, timeout=5).read()
+                with mock.patch.object(ku_doc, "edit_doc", return_value={"ok": False, "conflict": True, "error": "conflict"}):
+                    req_edit = urllib.request.Request(
+                        "http://127.0.0.1:%d/api/ku_doc" % port,
+                        data=json.dumps({"action": "edit", "doc_id": "DOC1", "mode": "cover", "markdown": "x"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        opener.open(req_edit, timeout=5)
+                    self.assertEqual(ctx.exception.code, 409)
+            finally:
+                srv.stop()
+        finally:
+            td.cleanup()
+
+        # 6. Frontend editor markers
+        for marker in (
+            'id="rpKuEditBtn"',
+            'id="rpKuEditor"',
+            'id="rpKuTextarea"',
+            "openKuEditor",
+            "saveKuDoc",
+            "setKuEditMode",
+            "reloadKuEditorDoc",
+            "kuEditorState",
+        ):
+            self.assertIn(marker, web_static.APP_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

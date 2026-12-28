@@ -584,6 +584,7 @@
       <div class="rp-reader-hdr">
         <div class="rp-reader-title" id="rpReaderTitle">未选择文件</div>
         <div class="row" style="gap:4px;flex:0 0 auto">
+          <button type="button" class="btn btn-sm" id="rpKuEditBtn" onclick="openKuEditor()" style="display:none" title="编辑并保存/发布此 ku-doc Markdown 文档">编辑</button>
           <button type="button" class="btn btn-sm" id="rpRawBtn" onclick="toggleRightReaderRaw()" style="display:none">源码</button>
           <button type="button" class="btn btn-sm" onclick="copyRightReader()">复制</button>
         </div>
@@ -591,9 +592,33 @@
       <div class="rp-reader-path" id="rpReaderPath" style="display:none"></div>
       <div class="art-meta-bar" id="rpMetaBar" style="display:none;margin:0 12px 8px"></div>
       <div class="dv-mode-bar" id="rpModeBar" style="display:none"></div>
-      <div class="rp-reader-content">
+      <div class="rp-reader-content" id="rpReaderContent">
         <div id="rpRendered" class="md-view"></div>
         <pre id="rpRaw" class="term wrap" style="display:none"></pre>
+      </div>
+      <div class="rp-ku-editor" id="rpKuEditor" style="display:none">
+        <div class="rp-ku-etop">
+          <div class="row" style="gap:4px;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm btn-active" id="rpKuModeAppend" onclick="setKuEditMode('append')" title="安全追加 Markdown 到文档末尾">末尾追加</button>
+            <button type="button" class="btn btn-sm" id="rpKuModeCover" onclick="setKuEditMode('cover')" title="用编辑器全文覆盖文档正文（需二次确认并校验版本）">全文覆盖</button>
+          </div>
+          <div class="row" style="gap:4px;flex:0 0 auto">
+            <span class="rp-ku-ver" id="rpKuEditVer"></span>
+            <button type="button" class="btn btn-sm btn-active" id="rpKuTabEdit" onclick="setKuEditTab('edit')">编辑</button>
+            <button type="button" class="btn btn-sm" id="rpKuTabPrev" onclick="setKuEditTab('preview')">预览</button>
+          </div>
+        </div>
+        <div class="rp-ku-notice" id="rpKuEditNotice" style="display:none"></div>
+        <textarea class="input rp-ku-ta" id="rpKuTextarea" placeholder="输入 Markdown 内容（Ctrl/Cmd+S 保存草稿）..." oninput="onKuEditorInput()" onkeydown="onKuEditorKeydown(event)"></textarea>
+        <div class="rp-ku-prev md-view" id="rpKuPreview" style="display:none"></div>
+        <div class="rp-ku-efoot">
+          <span class="rp-ku-status" id="rpKuEditStatus">就绪</span>
+          <div class="row" style="gap:6px;flex:0 0 auto">
+            <button type="button" class="btn btn-sm" onclick="closeKuEditor(false)">取消</button>
+            <button type="button" class="btn btn-sm" id="rpKuSaveDraftBtn" onclick="saveKuDoc(false)" title="仅写入编辑态草稿，读者暂不可见 (Ctrl/Cmd+S)">保存草稿</button>
+            <button type="button" class="btn btn-sm btn-primary" id="rpKuPublishBtn" onclick="saveKuDoc(true)" title="保存草稿并立即发布，回读校验">保存并发布</button>
+          </div>
+        </div>
       </div>
     </div>
   </aside>

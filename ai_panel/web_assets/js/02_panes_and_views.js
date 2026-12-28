@@ -2336,6 +2336,7 @@ function openRightPanel(tab) {
   else if (rightPanelTab === 'memory' && typeof renderMemoryPanel === 'function') renderMemoryPanel();
 }
 function closeRightPanel() {
+  if (kuEditorState.open && kuEditorState.dirty && !window.confirm('当前 ku-doc 有未保存的改动，确定收起面板吗？')) return;
   const wasOpen = rightPanelOpen;
   rightPanelOpen = false;
   try { localStorage.setItem('aip_rp_open', '0'); } catch (_) {}
@@ -2418,6 +2419,10 @@ function _renderRightReaderBody(opts) {
   rpCurrentLang = opts.lang || 'text';
   rpRawMode = false;
   codeCopyStore = [];
+  rpCurrentKuMeta = (opts.ku_meta && opts.ku_meta.doc_id) ? opts.ku_meta : null;
+  const editBtn = document.getElementById('rpKuEditBtn');
+  if (editBtn) editBtn.style.display = (rpCurrentKuMeta && rpCurrentKuMeta.editable !== false && rpCurrentType === 'markdown') ? 'inline-flex' : 'none';
+  if (kuEditorState.open) _hideKuEditorUI();
   const tEl = document.getElementById('rpReaderTitle');
   const pEl = document.getElementById('rpReaderPath');
   const mEl = document.getElementById('rpMetaBar');
@@ -2479,6 +2484,7 @@ function _showInRightReader(opts) {
     savedView: opts.savedView || '',
     ownerKey: (currentPane() && currentPane().remote_key) || '',
     ownerSession: (currentPane() && currentPane().session) || '',
+    ku_meta: opts.ku_meta || null,
   };
   const exIdx = rpOpenTabs.findIndex(x => x.tabKey === tabKey);
   if (exIdx >= 0) {
@@ -2492,6 +2498,7 @@ function _showInRightReader(opts) {
   _renderRightReaderBody(entry);
 }
 function activateRightFileTab(idx) {
+  if (kuEditorState.open && kuEditorState.dirty && !window.confirm('当前 ku-doc 有未保存改动，确定切换文档标签吗？')) return;
   const tab = rpOpenTabs[idx];
   if (!tab) return;
   rpActiveTabKey = tab.tabKey;
@@ -2717,16 +2724,253 @@ function removePinnedKuDoc(url) {
   _saveKuPinned();
   renderRightOverview();
 }
-async function openKuDoc(url, title) {
+let rpCurrentKuMeta = null;
+let kuEditorState = {
+  open: false, mode: 'append', tab: 'edit', dirty: false, busy: false,
+  url: '', docId: '', version: null, title: '', baseText: '', coverAllowed: true,
+  richWarning: '', noticeMsg: '', noticeCls: '', conflict: false,
+  appendDraft: '', coverDraft: '', canEdit: true,
+};
+function _hideKuEditorUI() {
+  kuEditorState.open = false;
+  kuEditorState.dirty = false;
+  const ed = document.getElementById('rpKuEditor');
+  const rc = document.getElementById('rpReaderContent');
+  if (ed) ed.style.display = 'none';
+  if (rc) rc.style.display = '';
+}
+function _syncKuEditorUI() {
+  const ed = document.getElementById('rpKuEditor');
+  const rc = document.getElementById('rpReaderContent');
+  if (!ed) return;
+  ed.style.display = kuEditorState.open ? 'flex' : 'none';
+  if (rc) rc.style.display = kuEditorState.open ? 'none' : '';
+  if (!kuEditorState.open) return;
+  const bApp = document.getElementById('rpKuModeAppend');
+  const bCov = document.getElementById('rpKuModeCover');
+  const bEdit = document.getElementById('rpKuTabEdit');
+  const bPrev = document.getElementById('rpKuTabPrev');
+  const verEl = document.getElementById('rpKuEditVer');
+  const nEl = document.getElementById('rpKuEditNotice');
+  const ta = document.getElementById('rpKuTextarea');
+  const pv = document.getElementById('rpKuPreview');
+  const stEl = document.getElementById('rpKuEditStatus');
+  const bDraft = document.getElementById('rpKuSaveDraftBtn');
+  const bPub = document.getElementById('rpKuPublishBtn');
+  if (bApp) bApp.classList.toggle('btn-active', kuEditorState.mode === 'append');
+  if (bCov) {
+    bCov.classList.toggle('btn-active', kuEditorState.mode === 'cover');
+    bCov.disabled = !kuEditorState.coverAllowed;
+    bCov.title = kuEditorState.coverAllowed ? '用编辑器全文覆盖文档正文（需二次确认并校验版本）' : (kuEditorState.richWarning || '此文档已禁用全文覆盖');
+  }
+  if (bEdit) bEdit.classList.toggle('btn-active', kuEditorState.tab === 'edit');
+  if (bPrev) bPrev.classList.toggle('btn-active', kuEditorState.tab === 'preview');
+  if (verEl) verEl.textContent = (kuEditorState.version !== null && kuEditorState.version !== undefined && kuEditorState.version !== '') ? `v${kuEditorState.version}` : '';
+  if (nEl) {
+    const msg = kuEditorState.noticeMsg || (kuEditorState.mode === 'cover' ? '全文覆盖将替换整篇正文，保存并发布前会二次确认并校验版本。' : (kuEditorState.richWarning || ''));
+    if (msg) {
+      nEl.style.display = 'flex';
+      nEl.className = 'rp-ku-notice' + (kuEditorState.noticeCls ? ' ' + kuEditorState.noticeCls : '');
+      const reloadBtn = kuEditorState.conflict ? `<button type="button" class="btn btn-sm" onclick="reloadKuEditorDoc()">刷新线上版本</button>` : '';
+      nEl.innerHTML = `<span>${esc(msg)}</span>${reloadBtn}`;
+    } else nEl.style.display = 'none';
+  }
+  if (ta) ta.style.display = kuEditorState.tab === 'edit' ? 'block' : 'none';
+  if (pv) {
+    pv.style.display = kuEditorState.tab === 'preview' ? 'block' : 'none';
+    if (kuEditorState.tab === 'preview' && ta) {
+      pv.innerHTML = ta.value.trim() ? renderMarkdownRich(ta.value, true) : '<div style="color:var(--muted)">暂无预览内容</div>';
+    }
+  }
+  if (stEl) {
+    stEl.className = 'rp-ku-status' + (kuEditorState.dirty ? ' dirty' : '');
+    stEl.textContent = kuEditorState.busy ? '保存中…' : (!kuEditorState.canEdit ? '只读（无编辑权限）' : (kuEditorState.dirty ? '有未保存改动' : '无未保存改动'));
+  }
+  if (bDraft) bDraft.disabled = kuEditorState.busy || !kuEditorState.canEdit;
+  if (bPub) bPub.disabled = kuEditorState.busy || !kuEditorState.canEdit;
+}
+async function openKuEditor() {
+  if (!rpCurrentKuMeta || !rpCurrentKuMeta.doc_id) { toast('当前文档不支持编辑', true); return; }
+  kuEditorState = {
+    open: true,
+    mode: 'append',
+    tab: 'edit',
+    dirty: false,
+    busy: false,
+    url: rpCurrentKuMeta.url || '',
+    docId: rpCurrentKuMeta.doc_id || '',
+    version: rpCurrentKuMeta.version,
+    title: rpCurrentTitle || '',
+    baseText: rpCurrentContent || '',
+    coverAllowed: rpCurrentKuMeta.cover_allowed !== false,
+    richWarning: rpCurrentKuMeta.rich_warning || '',
+    noticeMsg: '',
+    noticeCls: '',
+    conflict: false,
+    appendDraft: '',
+    coverDraft: rpCurrentContent || '',
+    canEdit: true,
+  };
+  const ta = document.getElementById('rpKuTextarea');
+  if (ta) ta.value = '';
+  _syncKuEditorUI();
+  setTimeout(() => { if (ta && kuEditorState.open) ta.focus(); }, 25);
+  // Best-effort edit permission probe (never blocks editing on unknown responses).
+  const d = await apiGet(`/api/ku_doc?action=perm&doc_id=${encodeURIComponent(kuEditorState.docId)}`);
+  if (kuEditorState.open && d && d.ok && d.can_edit === false) {
+    kuEditorState.canEdit = false;
+    kuEditorState.noticeMsg = d.error || '当前账号暂无此文档编辑权限';
+    kuEditorState.noticeCls = 'err';
+    _syncKuEditorUI();
+  }
+}
+function closeKuEditor(force) {
+  if (!force && kuEditorState.dirty && !window.confirm('有未保存的 ku-doc 改动，确定放弃编辑吗？')) return;
+  _hideKuEditorUI();
+}
+function setKuEditMode(mode) {
+  if (mode === 'cover' && !kuEditorState.coverAllowed) { toast(kuEditorState.richWarning || '已禁用全文覆盖', true); return; }
+  const ta = document.getElementById('rpKuTextarea');
+  if (ta) {
+    if (kuEditorState.mode === 'append') kuEditorState.appendDraft = ta.value;
+    else kuEditorState.coverDraft = ta.value;
+  }
+  kuEditorState.mode = mode === 'cover' ? 'cover' : 'append';
+  kuEditorState.noticeMsg = '';
+  kuEditorState.noticeCls = '';
+  if (ta) ta.value = kuEditorState.mode === 'cover' ? kuEditorState.coverDraft : kuEditorState.appendDraft;
+  onKuEditorInput();
+}
+function setKuEditTab(tab) {
+  kuEditorState.tab = tab === 'preview' ? 'preview' : 'edit';
+  _syncKuEditorUI();
+}
+function onKuEditorInput() {
+  const ta = document.getElementById('rpKuTextarea');
+  const val = ta ? ta.value : '';
+  if (kuEditorState.mode === 'append') {
+    kuEditorState.appendDraft = val;
+    kuEditorState.dirty = val.trim().length > 0;
+  } else {
+    kuEditorState.coverDraft = val;
+    kuEditorState.dirty = val !== kuEditorState.baseText;
+  }
+  _syncKuEditorUI();
+}
+function onKuEditorKeydown(ev) {
+  if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 's') {
+    ev.preventDefault();
+    saveKuDoc(false);
+  }
+}
+async function reloadKuEditorDoc() {
+  if (!kuEditorState.url && !kuEditorState.docId) return;
+  const qs = kuEditorState.url ? `url=${encodeURIComponent(kuEditorState.url)}` : `doc_id=${encodeURIComponent(kuEditorState.docId)}`;
+  const d = await apiGet('/api/ku_doc?action=read&' + qs);
+  if (!d || !d.ok) { toast((d && d.error) || '刷新线上版本失败', true); return; }
+  kuEditorState.version = d.version;
+  kuEditorState.baseText = d.content || '';
+  kuEditorState.coverDraft = d.content || '';
+  kuEditorState.coverAllowed = d.cover_allowed !== false;
+  kuEditorState.richWarning = d.rich_warning || '';
+  kuEditorState.conflict = false;
+  kuEditorState.noticeMsg = '已刷新为线上最新版本，请检查后再保存';
+  kuEditorState.noticeCls = 'ok';
+  if (kuEditorState.mode === 'cover') {
+    const ta = document.getElementById('rpKuTextarea');
+    if (ta) ta.value = kuEditorState.coverDraft;
+    kuEditorState.dirty = false;
+  }
+  rpCurrentKuMeta = {
+    url: kuEditorState.url, doc_id: d.doc_id || kuEditorState.docId,
+    version: d.version, editable: d.editable !== false,
+    cover_allowed: d.cover_allowed !== false, rich_warning: d.rich_warning || '',
+  };
+  _syncKuEditorUI();
+}
+async function saveKuDoc(publish) {
+  if (kuEditorState.busy || !kuEditorState.canEdit) return;
+  const ta = document.getElementById('rpKuTextarea');
+  const md = ta ? ta.value : '';
+  if (!md.trim()) { toast('请输入要保存的 Markdown 内容', true); if (ta) ta.focus(); return; }
+  if (kuEditorState.mode === 'cover') {
+    const msg = publish
+      ? '确定用当前编辑器全文覆盖线上文档并立即发布吗？（建议先确认未误删原有组件/图片）'
+      : '确定用当前编辑器全文覆盖编辑态草稿吗？';
+    if (!window.confirm(msg)) return;
+  }
+  kuEditorState.busy = true;
+  kuEditorState.noticeMsg = '';
+  kuEditorState.noticeCls = '';
+  kuEditorState.conflict = false;
+  _syncKuEditorUI();
+  const d = await apiPostJson('/api/ku_doc', {
+    action: 'edit',
+    url: kuEditorState.url,
+    doc_id: kuEditorState.docId,
+    mode: kuEditorState.mode,
+    markdown: md,
+    publish: !!publish,
+    expected_version: kuEditorState.version,
+  });
+  kuEditorState.busy = false;
+  if (!d || !d.ok) {
+    kuEditorState.conflict = !!(d && d.conflict);
+    kuEditorState.noticeMsg = (d && d.error) || '保存失败';
+    kuEditorState.noticeCls = 'err';
+    _syncKuEditorUI();
+    toast((d && d.error) || '保存失败', true);
+    return;
+  }
+  kuEditorState.dirty = false;
+  if (!publish) {
+    kuEditorState.noticeMsg = d.message || '已保存为编辑态草稿（读者暂不可见）';
+    kuEditorState.noticeCls = 'ok';
+    _syncKuEditorUI();
+    toast('已保存 ku-doc 草稿');
+    return;
+  }
+  toast(d.message || '已保存并发布生效');
+  const fresh = d.doc;
+  _hideKuEditorUI();
+  if (fresh && fresh.ok) {
+    _showInRightReader({
+      title: fresh.name || kuEditorState.title || '知识库文档',
+      path: kuEditorState.url || fresh.path || '',
+      content: fresh.content || '',
+      file_type: fresh.file_type || 'markdown',
+      lang: fresh.lang || 'markdown',
+      truncated: !!fresh.truncated,
+      table: fresh.table || null,
+      ku_meta: {
+        url: kuEditorState.url,
+        doc_id: fresh.doc_id || kuEditorState.docId,
+        version: fresh.version,
+        editable: fresh.editable !== false,
+        cover_allowed: fresh.cover_allowed !== false,
+        rich_warning: fresh.rich_warning || '',
+      },
+    });
+  } else if (kuEditorState.url) {
+    openKuDoc(kuEditorState.url, kuEditorState.title, true);
+  }
+}
+
+async function openKuDoc(url, title, skipConfirm) {
   const cleanU = String(url || '').trim();
   if (!cleanU) return;
+  if (!skipConfirm && kuEditorState.open && kuEditorState.dirty && !window.confirm('当前 ku-doc 有未保存改动，确定打开另一篇文档吗？')) return;
+  if (kuEditorState.open) _hideKuEditorUI();
   openRightPanel('reader');
   const tEl = document.getElementById('rpReaderTitle');
   const pEl = document.getElementById('rpReaderPath');
   const mEl = document.getElementById('rpMetaBar');
   const renEl = document.getElementById('rpRendered');
   const modeBar = document.getElementById('rpModeBar');
+  const editBtn = document.getElementById('rpKuEditBtn');
   if (modeBar) modeBar.style.display = 'none';
+  if (editBtn) editBtn.style.display = 'none';
+  rpCurrentKuMeta = null;
   if (tEl) tEl.textContent = title || '知识库文档';
   if (pEl) { pEl.style.display = 'block'; pEl.textContent = cleanU; }
   if (mEl) { mEl.style.display = 'none'; }
@@ -2747,6 +2991,14 @@ async function openKuDoc(url, title) {
     lang: d.lang || 'markdown',
     truncated: !!d.truncated,
     table: d.table || null,
+    ku_meta: d.doc_id ? {
+      url: cleanU,
+      doc_id: d.doc_id,
+      version: d.version,
+      editable: d.editable !== false,
+      cover_allowed: d.cover_allowed !== false,
+      rich_warning: d.rich_warning || '',
+    } : null,
   });
 }
 

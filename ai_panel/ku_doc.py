@@ -361,6 +361,165 @@ def _extract_doc_content(data: Dict[str, Any]) -> str:
     return ""
 
 
+def _detect_rich_warning(data: Dict[str, Any], content: str) -> Tuple[bool, str]:
+    """Return (editable_for_cover, warning_msg) to protect non-Markdown rich docs."""
+    raw_c = data.get("content")
+    if isinstance(raw_c, list) and raw_c:
+        return False, "检测到富格式块/幻灯片演示文档，已禁用全文覆盖以防误删组件（可点击 ↗ 在浏览器编辑）"
+    if isinstance(raw_c, dict) and raw_c:
+        return False, "检测到结构化富文档，已禁用全文覆盖（可点击 ↗ 在浏览器编辑）"
+    raw_blob = (content or "") + "\n" + json.dumps(data.get("docInfo") or {}, ensure_ascii=False)
+    if re.search(r"flex[-_]?builder|mind[-_]?map", raw_blob, re.IGNORECASE):
+        return False, "检测到交互组件或思维导图标记，已禁用全文覆盖（可改用末尾追加，或点 ↗ 在浏览器编辑）"
+    return True, ""
+
+
+def _resolve_doc_id(url: str = "", doc_id: str = "") -> str:
+    d = str(doc_id or "").strip()
+    if d:
+        return d
+    if url:
+        info = parse_ku_url(url)
+        return str(info.get("doc_id") or "").strip()
+    return ""
+
+
+def _parse_query_doc(payload: Any, fallback_title: str = "") -> Tuple[str, str, Dict[str, Any], str, Any, str]:
+    """Extract (title, content, data, doc_id, version, doc_type) from query-content payload."""
+    title = fallback_title or "知识库文档"
+    if not isinstance(payload, dict):
+        return title, (json.dumps(payload, ensure_ascii=False, indent=2) if payload is not None else ""), {}, "", None, ""
+    if isinstance(payload.get("result"), dict):
+        data = payload["result"]
+    elif isinstance(payload.get("data"), dict):
+        data = payload["data"]
+    else:
+        data = payload
+    doc_info = data.get("docInfo") if isinstance(data.get("docInfo"), dict) else {}
+    title = str(doc_info.get("title") or doc_info.get("name") or data.get("title") or data.get("name") or title)
+    did = str(data.get("docGuid") or doc_info.get("docGuid") or "").strip()
+    ver = doc_info.get("version")
+    dtype = str(doc_info.get("typeDesc") or doc_info.get("type") or "").strip()
+    content = _extract_doc_content(data)
+    return title, content, data, did, ver, dtype
+
+
+def check_permission(doc_id: str, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Best-effort edit permission check for the managed user via `query-permission`."""
+    did = str(doc_id or "").strip()
+    user = _resolve_username(cfg)
+    if not did or not user:
+        return {"ok": True, "can_edit": True, "unknown": True, "username": user}
+    ku_bin = find_ku_bin(cfg)
+    rc, payload, err, auth_err = _run_ku(ku_bin, ["query-permission", "-doc-id", did, "-usernames", user], cfg=cfg)
+    if rc != 0 and payload is None:
+        return {"ok": False, "can_edit": True, "unknown": True, "auth_required": auth_err, "error": err}
+    txt = json.dumps(payload, ensure_ascii=False).lower() if payload is not None else ""
+    if re.search(r'"(?:permission|role|auth)"\s*:\s*"(?:none|no_permission)"|"canedit"\s*:\s*false|"editable"\s*:\s*false', txt):
+        return {"ok": True, "can_edit": False, "unknown": False, "username": user, "error": "当前账号暂无此文档编辑权限"}
+    return {"ok": True, "can_edit": True, "unknown": False, "username": user}
+
+
+def edit_doc(
+    url: str = "",
+    doc_id: str = "",
+    mode: str = "append",
+    markdown: str = "",
+    publish: bool = True,
+    expected_version: Any = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Edit a regular ku-doc Markdown body safely (draft or atomic edit+publish)."""
+    m = str(mode or "append").strip().lower()
+    if m not in ("append", "cover"):
+        return {"ok": False, "error": "仅支持 append（末尾追加）或 cover（全文覆盖）模式"}
+    md = str(markdown or "")
+    if not md.strip():
+        return {"ok": False, "error": "请输入要保存的 Markdown 内容"}
+    if len(md) > _MAX_CONTENT_CHARS:
+        return {"ok": False, "error": "内容过长（超过 256KB 上限）"}
+    info = parse_ku_url(url) if url else {}
+    if info.get("kind") == "datasheet":
+        return {"ok": False, "error": "在线数据表暂不支持 Markdown 编辑，请点 ↗ 在浏览器修改"}
+    did = _resolve_doc_id(url=url, doc_id=doc_id)
+    if not did:
+        return {"ok": False, "error": "未能解析文档 doc_id"}
+    user = _resolve_username(cfg)
+    if not user:
+        return {"ok": False, "error": "未能确定编辑用户名（请配置 ku_doc.username 或 SANDBOX_USERNAME）"}
+
+    ku_bin = find_ku_bin(cfg)
+    # Guard `cover` against overwriting rich components or another user's newer version.
+    if m == "cover":
+        chk_args = ["query-content", "-protocol", "markdown", "-show-doc-info", "-doc-id", did]
+        rc_c, pl_c, err_c, auth_c = _run_ku(ku_bin, chk_args, cfg=cfg)
+        if rc_c != 0 and pl_c is None:
+            return {"ok": False, "auth_required": auth_c, "error": "校验文档版本失败：" + err_c}
+        _, cur_content, cur_data, cur_did, cur_ver, _ = _parse_query_doc(pl_c, did)
+        if cur_did:
+            did = cur_did
+        cover_ok, warn_msg = _detect_rich_warning(cur_data, cur_content)
+        if not cover_ok:
+            return {"ok": False, "rich_blocked": True, "error": warn_msg}
+        if expected_version is not None and str(expected_version).strip() != "" and cur_ver is not None:
+            if str(cur_ver) != str(expected_version):
+                return {
+                    "ok": False,
+                    "conflict": True,
+                    "current_version": cur_ver,
+                    "expected_version": expected_version,
+                    "error": "文档已被他人更新（当前版本 v{}，打开基线 v{}），请先刷新后再保存".format(cur_ver, expected_version),
+                }
+
+    op_json = json.dumps({"mode": m, "markdown": md}, ensure_ascii=False)
+    edit_args = ["edit-mdsl-content", "-doc-id", did, "-username", user, "-operation", op_json, "-no-publish"]
+    rc_e, pl_e, err_e, auth_e = _run_ku(ku_bin, edit_args, cfg=cfg)
+    if rc_e != 0 or (isinstance(pl_e, dict) and pl_e.get("success") is False):
+        if isinstance(pl_e, dict) and pl_e.get("success") is False and not err_e:
+            err_e = redact_secrets(str(pl_e.get("msg") or pl_e.get("returnMessage") or "写入编辑态失败")[:240])
+        return {"ok": False, "saved_draft": False, "published": False, "auth_required": auth_e, "error": err_e or "保存草稿失败"}
+
+    with _CACHE_LOCK:
+        _RECENT_CACHE["ts"] = 0.0
+        _RECENT_CACHE["val"] = None
+
+    if not publish:
+        return {
+            "ok": True,
+            "saved_draft": True,
+            "published": False,
+            "doc_id": did,
+            "mode": m,
+            "message": "已保存为编辑态草稿（读者暂不可见，点「保存并发布」后生效）",
+        }
+
+    pub_args = ["publish-doc", "-doc-id", did, "-username", user]
+    rc_p, pl_p, err_p, auth_p = _run_ku(ku_bin, pub_args, cfg=cfg)
+    if rc_p != 0 or (isinstance(pl_p, dict) and pl_p.get("success") is False):
+        if isinstance(pl_p, dict) and pl_p.get("success") is False and not err_p:
+            err_p = redact_secrets(str(pl_p.get("msg") or pl_p.get("returnMessage") or "发布失败")[:240])
+        return {
+            "ok": False,
+            "saved_draft": True,
+            "published": False,
+            "doc_id": did,
+            "mode": m,
+            "auth_required": auth_p,
+            "error": "内容已保存为草稿，但发布失败：" + (err_p or "请稍后重试或去浏览器发布"),
+        }
+
+    fresh = read_doc(url=url, doc_id=did, cfg=cfg)
+    return {
+        "ok": True,
+        "saved_draft": True,
+        "published": True,
+        "doc_id": did,
+        "mode": m,
+        "message": "已保存并发布生效",
+        "doc": fresh if fresh.get("ok") else None,
+    }
+
+
 def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     ku_bin = find_ku_bin(cfg)
     info = parse_ku_url(url) if url else {}
@@ -430,21 +589,10 @@ def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = No
     if rc != 0 and payload is None:
         return {"ok": False, "auth_required": auth_err, "error": err, "url": url}
 
-    title = doc_id or url or "知识库文档"
-    content = ""
-    if isinstance(payload, dict):
-        if isinstance(payload.get("result"), dict):
-            data = payload["result"]
-        elif isinstance(payload.get("data"), dict):
-            data = payload["data"]
-        else:
-            data = payload
-        doc_info = data.get("docInfo") if isinstance(data.get("docInfo"), dict) else {}
-        title = str(doc_info.get("title") or doc_info.get("name") or data.get("title") or data.get("name") or title)
-        content = _extract_doc_content(data)
-    else:
-        content = json.dumps(payload, ensure_ascii=False, indent=2) if payload is not None else ""
-
+    title, content, data, resolved_did, version, doc_type = _parse_query_doc(payload, doc_id or url or "知识库文档")
+    if not resolved_did:
+        resolved_did = _resolve_doc_id(url=url, doc_id=doc_id)
+    cover_ok, rich_warning = _detect_rich_warning(data, content)
     if not content.strip():
         content = "> 该文档暂无可提取的 Markdown/文本正文（可能为空文档、画板或纯图片演示页），可点击右上角「↗」在浏览器中查看原文。"
     content = redact_secrets(content)
@@ -452,7 +600,13 @@ def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = No
     return {
         "ok": True,
         "name": title,
-        "path": url or doc_id,
+        "path": url or resolved_did or doc_id,
+        "doc_id": resolved_did,
+        "version": version,
+        "doc_type": doc_type,
+        "editable": True,
+        "cover_allowed": bool(cover_ok and not truncated),
+        "rich_warning": rich_warning or ("文档已截断，已禁用全文覆盖（请改用末尾追加）" if truncated else ""),
         "file_type": "markdown",
         "lang": "markdown",
         "truncated": truncated,

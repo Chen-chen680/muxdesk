@@ -2612,6 +2612,38 @@
   }
   .ku-managed-pill.ok { color: var(--done); border-color: rgba(74, 222, 128, .35); background: rgba(74, 222, 128, .09); }
   .ku-managed-pill.warn { color: var(--wait); border-color: rgba(251, 191, 36, .4); background: rgba(251, 191, 36, .1); cursor: pointer; }
+  .rp-ku-editor {
+    display: flex; flex-direction: column; flex: 1 1 0%; min-height: 0; gap: 8px;
+    padding: 8px 12px 10px; background: var(--viewer-bg);
+  }
+  .rp-ku-etop {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    flex-wrap: wrap; flex: 0 0 auto;
+  }
+  .rp-ku-ver { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; margin-right: 2px; }
+  .rp-ku-notice {
+    font-size: 11.5px; line-height: 1.5; padding: 6px 9px; border-radius: 7px;
+    border: 1px solid rgba(251, 191, 36, .4); background: rgba(251, 191, 36, .09);
+    color: var(--text-soft); flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .rp-ku-notice.err { border-color: rgba(248, 113, 113, .45); background: rgba(248, 113, 113, .1); color: var(--err); }
+  .rp-ku-notice.ok { border-color: rgba(74, 222, 128, .35); background: rgba(74, 222, 128, .08); color: var(--done); }
+  .rp-ku-ta {
+    flex: 1 1 0%; min-height: 180px; width: 100%; resize: none;
+    font-family: "JetBrains Mono", ui-monospace, Menlo, monospace; font-size: 12.5px; line-height: 1.6;
+    background: var(--panel); border: 1px solid var(--border-strong); color: var(--text);
+    border-radius: 8px; padding: 10px 12px;
+  }
+  .rp-ku-prev {
+    flex: 1 1 0%; min-height: 180px; overflow-y: auto; padding: 10px 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  }
+  .rp-ku-efoot {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap; flex: 0 0 auto; padding-top: 6px; border-top: 1px solid var(--border);
+  }
+  .rp-ku-status { font-size: 11.5px; color: var(--muted); }
+  .rp-ku-status.dirty { color: var(--wait); font-weight: 500; }
   .btw-drw-body .md-view { font-size: clamp(12.5px, calc(var(--chat-font-size) * 0.92), 15px); line-height: 1.62; }
   .btw-drw-wait { color: var(--muted); font-size: 12.5px; padding: 18px 2px; text-align: center; line-height: 1.6; }
   .btw-drw-hist { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px 14px; border-top: 1px dashed var(--border); }

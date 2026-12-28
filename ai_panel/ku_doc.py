@@ -368,9 +368,9 @@ def _detect_rich_warning(data: Dict[str, Any], content: str) -> Tuple[bool, str]
         return False, "检测到富格式块/幻灯片演示文档，已禁用全文覆盖以防误删组件（可点击 ↗ 在浏览器编辑）"
     if isinstance(raw_c, dict) and raw_c:
         return False, "检测到结构化富文档，已禁用全文覆盖（可点击 ↗ 在浏览器编辑）"
-    raw_blob = (content or "") + "\n" + json.dumps(data.get("docInfo") or {}, ensure_ascii=False)
-    if re.search(r"flex[-_]?builder|mind[-_]?map", raw_blob, re.IGNORECASE):
-        return False, "检测到交互组件或思维导图标记，已禁用全文覆盖（可改用末尾追加，或点 ↗ 在浏览器编辑）"
+    # Check structured component markers (not arbitrary prose mentions like "mind-map").
+    if re.search(r"<flex[-_]?builder\b|\"resourceType\"\s*:\s*\"flex[-_]?builder\"", (content or "") + "\n" + json.dumps(data.get("docInfo") or {}, ensure_ascii=False), re.IGNORECASE):
+        return False, "检测到交互组件标记，已禁用全文覆盖（可改用末尾追加，或点 ↗ 在浏览器编辑）"
     return True, ""
 
 

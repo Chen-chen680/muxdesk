@@ -599,8 +599,8 @@
       <div class="rp-ku-editor" id="rpKuEditor" style="display:none">
         <div class="rp-ku-etop">
           <div class="row" style="gap:4px;flex-wrap:wrap">
-            <button type="button" class="btn btn-sm btn-active" id="rpKuModeAppend" onclick="setKuEditMode('append')" title="安全追加 Markdown 到文档末尾">末尾追加</button>
-            <button type="button" class="btn btn-sm" id="rpKuModeCover" onclick="setKuEditMode('cover')" title="用编辑器全文覆盖文档正文（需二次确认并校验版本）">全文覆盖</button>
+            <button type="button" class="btn btn-sm btn-active" id="rpKuModeCover" onclick="setKuEditMode('cover')" title="直接基于源文档全文编辑并保存（校验版本防覆盖）">全文编辑</button>
+            <button type="button" class="btn btn-sm" id="rpKuModeAppend" onclick="setKuEditMode('append')" title="快速在文档末尾追加 Markdown">末尾追加</button>
           </div>
           <div class="row" style="gap:4px;flex:0 0 auto">
             <span class="rp-ku-ver" id="rpKuEditVer"></span>

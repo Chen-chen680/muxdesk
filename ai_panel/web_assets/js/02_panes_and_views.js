@@ -2767,7 +2767,7 @@ function _syncKuEditorUI() {
   if (bPrev) bPrev.classList.toggle('btn-active', kuEditorState.tab === 'preview');
   if (verEl) verEl.textContent = (kuEditorState.version !== null && kuEditorState.version !== undefined && kuEditorState.version !== '') ? `v${kuEditorState.version}` : '';
   if (nEl) {
-    const msg = kuEditorState.noticeMsg || (kuEditorState.mode === 'cover' ? '全文覆盖将替换整篇正文，保存并发布前会二次确认并校验版本。' : (kuEditorState.richWarning || ''));
+    const msg = kuEditorState.noticeMsg || (kuEditorState.richWarning || '');
     if (msg) {
       nEl.style.display = 'flex';
       nEl.className = 'rp-ku-notice' + (kuEditorState.noticeCls ? ' ' + kuEditorState.noticeCls : '');
@@ -2791,9 +2791,11 @@ function _syncKuEditorUI() {
 }
 async function openKuEditor() {
   if (!rpCurrentKuMeta || !rpCurrentKuMeta.doc_id) { toast('当前文档不支持编辑', true); return; }
+  const coverOk = rpCurrentKuMeta.cover_allowed !== false;
+  const initMode = coverOk ? 'cover' : 'append';
   kuEditorState = {
     open: true,
-    mode: 'append',
+    mode: initMode,
     tab: 'edit',
     dirty: false,
     busy: false,
@@ -2802,7 +2804,7 @@ async function openKuEditor() {
     version: rpCurrentKuMeta.version,
     title: rpCurrentTitle || '',
     baseText: rpCurrentContent || '',
-    coverAllowed: rpCurrentKuMeta.cover_allowed !== false,
+    coverAllowed: coverOk,
     richWarning: rpCurrentKuMeta.rich_warning || '',
     noticeMsg: '',
     noticeCls: '',
@@ -2812,7 +2814,7 @@ async function openKuEditor() {
     canEdit: true,
   };
   const ta = document.getElementById('rpKuTextarea');
-  if (ta) ta.value = '';
+  if (ta) ta.value = initMode === 'cover' ? (rpCurrentContent || '') : '';
   _syncKuEditorUI();
   setTimeout(() => { if (ta && kuEditorState.open) ta.focus(); }, 25);
   // Best-effort edit permission probe (never blocks editing on unknown responses).

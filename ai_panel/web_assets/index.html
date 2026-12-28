@@ -934,10 +934,22 @@
     <span id="btwDrwStateTxt">当前终端侧栏已开启</span>
     <button type="button" class="btn btn-sm btw-exit-btn" id="btwDrwExitTopBtn" onclick="closeBtwDrawer(true)">退出旁路</button>
   </div>
+  <div class="btw-tabs-bar" id="btwTabsBar" role="tablist" aria-label="侧边会话标签"></div>
   <div class="btw-drw-q" id="btwDrwQ" style="display:none"></div>
-  <div class="btw-drw-scroll">
+  <div class="btw-drw-scroll" id="btwDrwScroll">
     <div class="btw-drw-body" id="btwDrwBody"><div class="btw-drw-wait">输入问题开始旁路提问，不污染主对话记录</div></div>
     <div class="btw-drw-hist" id="btwDrwHist" style="display:none"></div>
+  </div>
+  <div class="btw-drw-tools" id="btwDrwTools">
+    <span class="btw-tool-meta" id="btwDrwModelTag">-</span>
+    <div class="row" style="gap:3px;flex-wrap:wrap;justify-content:flex-end">
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="refreshBtwDrawer()" title="刷新侧边会话内容">↻</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" id="btwDrwUpBtn" style="display:none" onclick="sendBtwOverlayKey('up')" title="向上滚动终端覆盖层">↑</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" id="btwDrwDnBtn" style="display:none" onclick="sendBtwOverlayKey('down')" title="向下滚动终端覆盖层">↓</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="insertBtwCurrentToMain()" title="将当前旁路回答插入主输入框">转主输入</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="bookmarkBtwAnswer()" title="收藏当前旁路回答">☆ 收藏</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="saveBtwToMemory()" title="沉淀为长期记忆">记记忆</button>
+    </div>
   </div>
   <div class="btw-drw-comp">
     <textarea class="input btw-drw-inp" id="btwDrwInput" rows="2" placeholder="输入旁路追问（Enter 发送，Shift+Enter 换行）..." onkeydown="onBtwDrawerInputKeydown(event)"></textarea>

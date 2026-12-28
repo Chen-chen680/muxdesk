@@ -2488,11 +2488,12 @@
   .btw-banner-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .btw-cmd-switch { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
   .btw-drawer {
-    position: fixed; top: 44px; right: 0; bottom: 0; z-index: 44;
-    width: min(440px, 92vw); max-height: none;
+    position: fixed; top: 44px; right: 0; bottom: 0; height: calc(100vh - 44px); z-index: 44;
+    width: min(460px, 92vw); max-height: none;
     display: none; flex-direction: column; overflow: hidden;
     background: var(--panel); border-left: 2px solid rgba(192, 132, 252, .55);
     border-radius: 0; box-shadow: -12px 0 32px rgba(0, 0, 0, .28);
+    overscroll-behavior: contain;
   }
   .btw-drawer.open { display: flex; animation: btwSlideIn .16s ease-out; }
   @keyframes btwSlideIn {
@@ -2538,8 +2539,70 @@
     background: rgba(192, 132, 252, .05); border-bottom: 1px solid var(--border);
     max-height: 80px; overflow-y: auto; flex: 0 0 auto; word-break: break-word;
   }
-  .btw-drw-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; background: var(--viewer-bg); display: flex; flex-direction: column; }
-  .btw-drw-body { padding: 12px 14px; flex: 0 0 auto; }
+  .btw-tabs-bar {
+    display: flex; align-items: center; gap: 4px; padding: 5px 10px;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+    background: var(--panel2); border-bottom: 1px solid var(--border); flex: 0 0 auto;
+  }
+  .btw-tabs-bar::-webkit-scrollbar { display: none; }
+  .btw-tab {
+    display: inline-flex; align-items: center; gap: 4px; max-width: 170px;
+    height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11px;
+    border: 1px solid var(--border); background: var(--btn-bg); color: var(--muted);
+    cursor: pointer; white-space: nowrap; flex: 0 0 auto;
+  }
+  .btw-tab:hover { color: var(--heading); border-color: var(--border-strong); }
+  .btw-tab.active {
+    border-color: rgba(192, 132, 252, .65); color: #c084fc;
+    background: rgba(192, 132, 252, .13); font-weight: 600;
+  }
+  .btw-tab-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .btw-tab-x {
+    border: none; background: transparent; color: inherit; opacity: .65;
+    cursor: pointer; padding: 0 2px; font-size: 12px; line-height: 1;
+  }
+  .btw-tab-x:hover { opacity: 1; color: var(--err); }
+  .btw-tab-add {
+    border: 1px dashed rgba(192, 132, 252, .5); background: transparent; color: #c084fc;
+    height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11px; cursor: pointer;
+    flex: 0 0 auto; white-space: nowrap;
+  }
+  .btw-tab-add:hover { background: rgba(192, 132, 252, .12); }
+  .btw-tab-hint { font-size: 10px; color: var(--muted); padding: 0 4px; flex: 0 0 auto; white-space: nowrap; }
+  .btw-drw-scroll {
+    flex: 1 1 0%; min-height: 0; overflow-y: auto; overflow-x: hidden;
+    overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+    background: var(--viewer-bg); display: block;
+  }
+  .btw-drw-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .btw-msg-card {
+    border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
+    background: var(--panel); display: flex; flex-direction: column; gap: 6px;
+  }
+  .btw-msg-card.user { background: rgba(192, 132, 252, .08); border-color: rgba(192, 132, 252, .28); }
+  .btw-msg-role {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 10.5px; color: var(--muted); font-weight: 600;
+  }
+  .btw-msg-card.user .btw-msg-role { color: #c084fc; }
+  .btw-msg-tools { font-size: 10.5px; color: var(--muted); }
+  .btw-msg-tools summary { cursor: pointer; user-select: none; }
+  .btw-drw-tools {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 10px; border-top: 1px solid var(--border); background: var(--panel);
+    flex: 0 0 auto; flex-wrap: wrap;
+  }
+  .btw-tool-meta {
+    font-size: 10.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; max-width: 150px;
+  }
+  .ku-managed-pill {
+    display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-weight: 500;
+    padding: 1px 6px; border-radius: 99px; border: 1px solid var(--border);
+    color: var(--muted); background: var(--panel2); margin-left: 5px;
+  }
+  .ku-managed-pill.ok { color: var(--done); border-color: rgba(74, 222, 128, .35); background: rgba(74, 222, 128, .09); }
+  .ku-managed-pill.warn { color: var(--wait); border-color: rgba(251, 191, 36, .4); background: rgba(251, 191, 36, .1); cursor: pointer; }
   .btw-drw-body .md-view { font-size: clamp(12.5px, calc(var(--chat-font-size) * 0.92), 15px); line-height: 1.62; }
   .btw-drw-wait { color: var(--muted); font-size: 12.5px; padding: 18px 2px; text-align: center; line-height: 1.6; }
   .btw-drw-hist { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px 14px; border-top: 1px dashed var(--border); }

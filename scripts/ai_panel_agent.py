@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.26"
+AGENT_VERSION = "0.3.27"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -612,6 +612,26 @@ def _tr_sig_token(sig, source_file):
     return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def _classify_codex_rollout(fp):
+    try:
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            first = f.readline(65536)
+        if not first:
+            return "main", {}
+        meta = json.loads(first)
+        pl = meta.get("payload") if isinstance(meta.get("payload"), dict) else meta
+        if not isinstance(pl, dict):
+            return "main", {}
+        src = pl.get("source")
+        if isinstance(src, dict) and "subagent" in src:
+            return "subagent", pl
+        if pl.get("forked_from_id") or pl.get("attached_thread"):
+            return "side", pl
+        return "main", pl
+    except (OSError, ValueError):
+        return "main", {}
+
+
 def _find_open_jsonl_for_pid(pane_pid, path_marker):
     if pane_pid <= 0:
         return None
@@ -651,6 +671,14 @@ def _find_open_jsonl_for_pid(pane_pid, path_marker):
         except OSError:
             continue
     if candidates:
+        if ".codex" in path_marker:
+            ranked = []
+            for mt, sz, target in candidates:
+                kind, _ = _classify_codex_rollout(target)
+                prio = 2 if kind == "main" else (1 if kind == "side" else 0)
+                ranked.append((prio, mt, sz, target))
+            ranked.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+            return ranked[0][3]
         candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
         return candidates[0][2]
     for pid in pids:
@@ -679,19 +707,18 @@ def _find_codex_rollout(cwd, pane_pid=0):
         return None
     files = glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/*.jsonl"))
     files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    side_fallback = None
     for fp in files[:80]:
-        try:
-            with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                first = f.readline()
-            if not first:
-                continue
-            meta = json.loads(first)
-            payload = meta.get("payload") if isinstance(meta.get("payload"), dict) else meta
-            if os.path.normpath(str(payload.get("cwd", ""))) == norm_cwd:
-                return fp
-        except (OSError, ValueError):
+        kind, payload = _classify_codex_rollout(fp)
+        if not payload:
             continue
-    return None
+        if os.path.normpath(str(payload.get("cwd", ""))) != norm_cwd:
+            continue
+        if kind == "main":
+            return fp
+        if kind == "side" and side_fallback is None:
+            side_fallback = fp
+    return side_fallback
 
 
 def _parse_codex_transcript(cwd, limit=80, pane_pid=0, if_sig=""):
@@ -2133,7 +2160,7 @@ class RemoteAgent:
                 "enter": "Enter", "tab": "Tab", "btab": "BTab", "shift-tab": "BTab",
                 "esc": "Escape", "escape": "Escape", "space": "Space", "bspace": "BSpace",
                 "c-c": "C-c", "c-d": "C-d", "c-l": "C-l", "c-o": "C-o", "c-b": "C-b",
-                "c-/": "C-/", "c-slash": "C-/", "c-_": "C-_",
+                "c-/": "C-/", "c-slash": "C-/", "c-slash-u": "__HEX__:1b,5b,34,37,3b,35,75", "c-_": "C-_",
                 "y": "y", "n": "n", "a": "a", "p": "p", "1": "1", "2": "2", "3": "3", "4": "4", "5": "5", "6": "6", "7": "7", "8": "8", "9": "9", "q": "q",
             }
             if k == "esc2":
@@ -2144,7 +2171,11 @@ class RemoteAgent:
             tk = keymap.get(k)
             if not tk:
                 return {"ok": False, "error": "unsupported key: " + k}
-            rc, _, err = run_cmd(["tmux", "send-keys", "-t", target, tk])
+            if tk.startswith("__HEX__:"):
+                hex_bytes = [b for b in tk[8:].split(",") if b]
+                rc, _, err = run_cmd(["tmux", "send-keys", "-t", target, "-H"] + hex_bytes)
+            else:
+                rc, _, err = run_cmd(["tmux", "send-keys", "-t", target, tk])
             return {"ok": rc == 0, "message": "sent key " + k, "error": err.strip()}
 
         if cmd == "tool_info":
@@ -2160,7 +2191,7 @@ class RemoteAgent:
                         break
             shortcuts = {
                 "claude": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Ctrl+O 详情", "key": "c-o"}, {"label": "Ctrl+B 后台", "key": "c-b"}, {"label": "Esc 中断", "key": "esc"}, {"label": "Esc×2 回退", "key": "esc2"}],
-                "codex": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Ctrl+/ 侧栏", "key": "c-/"}, {"label": "Tab 补全", "key": "tab"}, {"label": "Esc 取消", "key": "esc"}, {"label": "批准 y", "key": "y"}, {"label": "总是 a", "key": "a"}],
+                "codex": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Ctrl+/ 侧栏", "key": "c-slash-u"}, {"label": "Tab 补全", "key": "tab"}, {"label": "Esc 取消", "key": "esc"}, {"label": "批准 y", "key": "y"}, {"label": "总是 a", "key": "a"}],
                 "agy": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Tab 补全", "key": "tab"}, {"label": "Esc 取消", "key": "esc"}, {"label": "Ctrl+C 中断", "key": "c-c"}, {"label": "Ctrl+L 清屏", "key": "c-l"}],
             }
             data = {"tool": t, "shortcuts": shortcuts.get(t, [{"label": "Shift+Tab", "key": "btab"}, {"label": "Esc", "key": "esc"}])}

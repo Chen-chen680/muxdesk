@@ -176,20 +176,38 @@ def _extract_codex_user_text(payload: Dict[str, Any]) -> str:
     return ""
 
 
-def _find_open_jsonl_for_pid(pane_pid: int, path_marker: str) -> Optional[str]:
-    """Bind a pane strictly to an open or argv-referenced JSONL transcript (Linux /proc)."""
+def _classify_codex_rollout(fp: str) -> Tuple[str, Dict[str, Any]]:
+    """Classify a Codex rollout JSONL as 'main', 'side' (forked), or 'subagent'."""
+    try:
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            first = f.readline(65536)
+        if not first:
+            return "main", {}
+        meta = json.loads(first)
+        pl = meta.get("payload") if isinstance(meta.get("payload"), dict) else meta
+        if not isinstance(pl, dict):
+            return "main", {}
+        src = pl.get("source")
+        if isinstance(src, dict) and "subagent" in src:
+            return "subagent", pl
+        if pl.get("forked_from_id") or pl.get("attached_thread"):
+            return "side", pl
+        return "main", pl
+    except (OSError, ValueError):
+        return "main", {}
+
+
+def _list_open_jsonl_for_pid(pane_pid: int, path_marker: str) -> Tuple[List[Tuple[float, int, str]], List[Tuple[str, str]]]:
+    """Return (candidates[(mtime, size, path)], cmd_args[(comm, args)]) for pane descendants."""
     if pane_pid <= 0:
-        return None
+        return [], []
     from . import tmux_ctl
     try:
         procs, children = tmux_ctl.list_process_tree()
         desc = tmux_ctl.get_descendants(pane_pid, procs, children)
     except Exception:
-        return None
+        return [], []
     pids = [pane_pid] + [int(pid) for pid, _, _ in desc if int(pid) > 0]
-    # 1) Inspect open file descriptors (exact binding even when multiple sessions share cwd).
-    # A single Codex/Claude process can keep multiple rollout JSONLs open (main + old/side panes),
-    # so pick the most recently modified open file (tie-break by size) instead of the first fd.
     candidates: List[Tuple[float, int, str]] = []
     seen_targets = set()
     for pid in pids:
@@ -213,11 +231,28 @@ def _find_open_jsonl_for_pid(pane_pid: int, path_marker: str) -> Optional[str]:
                         continue
         except OSError:
             continue
+    cmd_list = [procs.get(pane_pid, ("", ""))] + [(c, a) for _, c, a in desc]
+    return candidates, cmd_list
+
+
+def _find_open_jsonl_for_pid(pane_pid: int, path_marker: str) -> Optional[str]:
+    """Bind a pane strictly to its main open or argv-referenced JSONL transcript (Linux /proc)."""
+    candidates, cmd_list = _list_open_jsonl_for_pid(pane_pid, path_marker)
     if candidates:
+        is_codex = ".codex" in path_marker
+        if is_codex:
+            # Never hijack the main pane with a forked /side rollout or spawned subagent rollout.
+            ranked: List[Tuple[int, float, int, str]] = []
+            for mt, sz, target in candidates:
+                kind, _ = _classify_codex_rollout(target)
+                prio = 2 if kind == "main" else (1 if kind == "side" else 0)
+                ranked.append((prio, mt, sz, target))
+            ranked.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+            return ranked[0][3]
         candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
         return candidates[0][2]
     # 2) Fallback: check explicit --resume / --session-id UUID in argv.
-    for _, args in [procs.get(pane_pid, ("", ""))] + [(c, a) for _, c, a in desc]:
+    for _, args in cmd_list:
         m = re.search(r"(?:--resume|--session-id|-r)[=\s]+([0-9a-fA-F\-]{36})", args or "")
         if not m:
             continue
@@ -243,20 +278,19 @@ def _find_codex_rollout(cwd: str, pane_pid: int = 0) -> Optional[str]:
     pattern = os.path.expanduser("~/.codex/sessions/*/*/*/*.jsonl")
     files = glob.glob(pattern)
     files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    side_fallback: Optional[str] = None
     for fp in files[:60]:
-        try:
-            with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                first = f.readline()
-            if not first:
-                continue
-            meta = json.loads(first)
-            payload = meta.get("payload") if isinstance(meta.get("payload"), dict) else meta
-            fcwd = os.path.normpath(str(payload.get("cwd", "")))
-            if fcwd == norm_cwd:
-                return fp
-        except (OSError, ValueError):
+        kind, payload = _classify_codex_rollout(fp)
+        if not payload:
             continue
-    return None
+        fcwd = os.path.normpath(str(payload.get("cwd", "")))
+        if fcwd != norm_cwd:
+            continue
+        if kind == "main":
+            return fp
+        if kind == "side" and side_fallback is None:
+            side_fallback = fp
+    return side_fallback
 
 
 _TAIL_LINES_LOCK = threading.Lock()
@@ -504,6 +538,147 @@ def _parse_codex_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig
     }
     _cache_put("codex", fp, cap, sig, res)
     return res
+
+
+def _parse_codex_side_file(fp: str, cap: int = 80) -> Tuple[List[Dict[str, Any]], str, str, Dict[str, int]]:
+    messages: List[Dict[str, Any]] = []
+    pending_tools: List[str] = []
+    last_model = ""
+    last_ts = ""
+    last_tokens: Dict[str, int] = {}
+    for ln in _read_jsonl_tail_lines(fp, max_bytes=2 * 1024 * 1024):
+        if not ln.strip():
+            continue
+        try:
+            o = json.loads(ln)
+        except ValueError:
+            continue
+        otype = o.get("type")
+        p = o.get("payload") or {}
+        if not isinstance(p, dict):
+            continue
+        if otype == "turn_context":
+            m = str(p.get("model") or "").strip()
+            eff = str(p.get("effort") or "").strip()
+            if m:
+                last_model = "{} · {}".format(m, eff) if eff else m
+            continue
+        if otype == "event_msg" and str(p.get("type") or "") == "token_count":
+            info = p.get("info") if isinstance(p.get("info"), dict) else {}
+            lu = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
+            if lu:
+                last_tokens = {
+                    "input": int(lu.get("input_tokens") or 0),
+                    "output": int(lu.get("output_tokens") or 0),
+                    "cache": int(lu.get("cached_input_tokens") or 0),
+                }
+            continue
+        if otype != "response_item":
+            continue
+        if o.get("timestamp"):
+            last_ts = str(o.get("timestamp"))
+        ptype = p.get("type")
+        if ptype in ("custom_tool_call", "function_call"):
+            tname = str(p.get("name") or "tool")
+            raw_in = str(p.get("input") or p.get("arguments") or "").strip()
+            raw_compact = raw_in.replace("\n", " ").strip()
+            hint = (": " + raw_compact[:64] + ("..." if len(raw_compact) > 64 else "")) if raw_compact else ""
+            pending_tools.append(redact_secrets(tname + hint))
+            continue
+        if ptype != "message":
+            continue
+        role = str(p.get("role", ""))
+        if role not in ("user", "assistant"):
+            continue
+        content = p.get("content")
+        parts: List[str] = []
+        if isinstance(content, list):
+            for c in content:
+                if isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text"):
+                    t = str(c.get("text", ""))
+                    if t:
+                        parts.append(t)
+        elif isinstance(content, str):
+            parts.append(content)
+        text = "\n".join(parts).strip()
+        if not text:
+            continue
+        if role == "user":
+            shell_sum = _extract_shell_cmd_summary(text)
+            if shell_sum:
+                pending_tools.append(redact_secrets(shell_sum))
+                continue
+            text = _extract_codex_user_text(p)
+            if not text or _is_injected_user_prompt(text):
+                continue
+            pending_tools = []
+        redacted = redact_secrets(text)
+        truncated = len(redacted) > _MAX_MSG_CHARS
+        if truncated:
+            redacted = redacted[:_MAX_MSG_CHARS] + "\n...(内容过长已截断)"
+        msg_tools = pending_tools[-8:] if (role == "assistant" and pending_tools) else []
+        if role == "assistant":
+            pending_tools = []
+        messages.append({
+            "role": role,
+            "text": redacted,
+            "tools": msg_tools,
+            "ts": o.get("timestamp") or "",
+            "truncated": truncated,
+        })
+    return messages[-max(10, min(cap, 200)):], last_model, last_ts, last_tokens
+
+
+def list_codex_side_threads(pane_pid: int = 0, cwd: str = "", thread_id: str = "", limit: int = 80) -> Dict[str, Any]:
+    """List all open forked Codex /side rollout JSONLs for a pane and return active messages."""
+    candidates, _ = _list_open_jsonl_for_pid(pane_pid, "/.codex/sessions/")
+    side_rows: List[Tuple[float, int, str, Dict[str, Any]]] = []
+    main_id = ""
+    for mt, sz, fp in candidates:
+        kind, pl = _classify_codex_rollout(fp)
+        if kind == "main" and not main_id:
+            main_id = str(pl.get("id") or "")
+        elif kind == "side":
+            side_rows.append((mt, sz, fp, pl))
+    side_rows.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    threads: List[Dict[str, Any]] = []
+    fp_by_id: Dict[str, str] = {}
+    for mt, sz, fp, pl in side_rows:
+        tid = str(pl.get("id") or os.path.basename(fp))
+        fp_by_id[tid] = fp
+        title = str(pl.get("thread_name") or "").strip()
+        if not title:
+            msgs_preview, _, _, _ = _parse_codex_side_file(fp, cap=12)
+            first_u = next((m.get("text", "") for m in msgs_preview if m.get("role") == "user" and m.get("text")), "")
+            first_u = re.sub(r"\s+", " ", first_u).strip()
+            title = (first_u[:28] + "…") if len(first_u) > 28 else (first_u or tid[:8])
+        threads.append({
+            "id": tid,
+            "title": title,
+            "parent_id": str(pl.get("forked_from_id") or ""),
+            "updated_at": mt,
+            "size": sz,
+            "source_file": os.path.basename(fp),
+        })
+    active_id = str(thread_id or "").strip()
+    if active_id not in fp_by_id and threads:
+        active_id = threads[0]["id"]
+    messages: List[Dict[str, Any]] = []
+    model = ""
+    last_ts = ""
+    last_tokens: Dict[str, int] = {}
+    if active_id and active_id in fp_by_id:
+        messages, model, last_ts, last_tokens = _parse_codex_side_file(fp_by_id[active_id], cap=limit)
+    return {
+        "ok": True,
+        "native": True,
+        "tool": "codex",
+        "main_id": main_id,
+        "threads": threads,
+        "active_id": active_id,
+        "messages": messages,
+        "meta": {"model": model, "last_update_at": last_ts, "tokens": last_tokens},
+    }
 
 
 def _find_claude_jsonl(cwd: str, pane_pid: int = 0) -> Optional[str]:

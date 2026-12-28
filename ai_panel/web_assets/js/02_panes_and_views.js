@@ -1033,6 +1033,7 @@ function selectPane(key) {
     lastLiveActivity = null; sessionFileRefs = []; activeDiffCount = 0;
     sessionKuDocs = []; kuPanelResults = []; kuPanelMsg = ''; kuPanelMode = ''; kuPanelBusy = false;
     expandedUserFolds.clear(); expandedToolFolds.clear();
+    if (typeof syncBtwDrawerForSelectedPane === 'function') syncBtwDrawerForSelectedPane(key);
     const _prevRead = readPosMap[key];
     pendingReadState = _prevRead ? Object.assign({}, _prevRead) : null;
     pendingReadAnchor = (_prevRead && _prevRead.msgCount > 0) ? Number(_prevRead.msgCount) : 0;
@@ -2630,19 +2631,41 @@ function _classifyFileRef(pathStr) {
   return { cat: 'code', tag: codeTag, cls: 'ft-code' };
 }
 
+let kuGlobalStatus = { loaded: false, busy: false, available: false, managed: true, connected: false, auth_required: false, user: '', error: '' };
+async function ensureKuStatusLoaded(force) {
+  if (kuGlobalStatus.busy) return;
+  if (kuGlobalStatus.loaded && !force) return;
+  kuGlobalStatus.busy = true;
+  const d = await apiGet('/api/ku_doc?action=status&probe=1' + (force ? '&refresh=1' : ''));
+  kuGlobalStatus.busy = false;
+  kuGlobalStatus.loaded = true;
+  if (d && d.ok) {
+    kuGlobalStatus = Object.assign({ loaded: true, busy: false }, d);
+  }
+  if (rightPanelOpen && rightPanelTab === 'overview') renderRightOverview();
+}
 function toggleKuPanelMode(mode) {
   kuPanelMode = kuPanelMode === mode ? '' : mode;
   kuPanelMsg = '';
   if (kuPanelMode === 'recent') { loadKuRecent(); return; }
   renderRightOverview();
 }
-async function loadKuRecent() {
+async function loadKuRecent(refresh) {
   kuPanelMode = 'recent'; kuPanelBusy = true; kuPanelMsg = ''; kuPanelResults = [];
   renderRightOverview();
-  const d = await apiGet('/api/ku_doc?action=recent');
+  const d = await apiGet('/api/ku_doc?action=recent' + (refresh ? '&refresh=1' : ''));
   kuPanelBusy = false;
-  if (!d || !d.ok) { kuPanelMsg = (d && d.error) || '加载最近知识库文档失败'; }
-  else { kuPanelResults = d.items || []; if (!kuPanelResults.length) kuPanelMsg = '暂无最近浏览记录'; }
+  if (!d || !d.ok) {
+    kuPanelMsg = (d && d.error) || '加载最近知识库文档失败';
+    kuGlobalStatus.connected = false;
+    kuGlobalStatus.auth_required = !!(d && d.auth_required);
+  } else {
+    kuPanelResults = d.items || [];
+    kuGlobalStatus.loaded = true;
+    kuGlobalStatus.connected = true;
+    kuGlobalStatus.auth_required = false;
+    if (!kuPanelResults.length) kuPanelMsg = '暂无最近浏览记录';
+  }
   renderRightOverview();
 }
 async function searchKuDocs() {
@@ -2813,9 +2836,15 @@ function renderRightOverview() {
       </div>
     </div>`;
   };
+  if (!kuGlobalStatus.loaded && !kuGlobalStatus.busy) ensureKuStatusLoaded(false);
+  const kuBadgeHtml = !kuGlobalStatus.loaded
+    ? `<span class="ku-managed-pill" id="kuManagedBadge">检测中</span>`
+    : (kuGlobalStatus.connected
+      ? `<span class="ku-managed-pill ok" id="kuManagedBadge" title="Hub 全局托管连接（所有会话免终端登录）">全局已托管</span>`
+      : `<button type="button" class="ku-managed-pill warn" id="kuManagedBadge" onclick="ensureKuStatusLoaded(true)" title="${esc(kuGlobalStatus.error || '点击重新检测全局连接')}">未连接 · 重连</button>`);
   let kuHtml = `<div class="rp-sec">
     <div class="rp-sec-title">
-      <span>ku-doc 知识库${mergedKu.length ? ` (${mergedKu.length})` : ''}</span>
+      <span class="row" style="gap:2px;min-width:0"><span>ku-doc 知识库${mergedKu.length ? ` (${mergedKu.length})` : ''}</span>${kuBadgeHtml}</span>
       <span class="row" style="gap:2px">
         <button type="button" class="btn btn-sm btn-ghost${kuPanelMode==='recent'?' btn-active':''}" style="height:20px;padding:0 5px;font-size:10.5px" onclick="toggleKuPanelMode('recent')">最近</button>
         <button type="button" class="btn btn-sm btn-ghost${kuPanelMode==='search'?' btn-active':''}" style="height:20px;padding:0 5px;font-size:10.5px" onclick="toggleKuPanelMode('search')">搜索</button>

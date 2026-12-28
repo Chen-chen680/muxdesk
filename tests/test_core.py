@@ -4469,6 +4469,7 @@ class TestAnsiSkillsHub(unittest.TestCase):
     def test_v0326_menus_and_btw_lifecycle(self):
         import urllib.request
         from http.cookiejar import CookieJar
+        from unittest import mock
         from ai_panel import btw_state, tool_inspector, web_static
         from ai_panel.web import WebConsoleServer, hash_password
 
@@ -4485,8 +4486,8 @@ class TestAnsiSkillsHub(unittest.TestCase):
         bs = btw_state.detect_btw_state("codex", codex_sample)
         self.assertTrue(bs["side_open"])
         self.assertEqual(bs["kind"], "codex_side")
-        self.assertEqual(bs["exit_key"], "c-/")
-        self.assertEqual(bs["fallback_exit_key"], "c-_")
+        self.assertEqual(bs["exit_key"], "c-slash-u")
+        self.assertEqual(bs["fallback_exit_key"], "c-/")
         self.assertIn("这里是旁路回答第一行", bs["content"])
         self.assertNotIn("Ask a follow-up", bs["content"])
         self.assertNotIn("New activity", bs["content"])
@@ -4509,9 +4510,14 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertEqual(cs["fallback_exit_key"], "space")
         self.assertIn("Answer body line", cs["content"])
 
-        # 4. ALLOWED_KEYS includes Ctrl+/ and fallback Ctrl+_
-        for k in ("c-/", "c-slash", "c-_"):
+        # 4. ALLOWED_KEYS includes Ctrl+/, CSI-u Ctrl+/, and fallback Ctrl+_
+        for k in ("c-/", "c-slash", "c-slash-u", "c-_"):
             self.assertIn(k, tool_inspector.ALLOWED_KEYS)
+        from ai_panel import tmux_ctl
+        with mock.patch.object(tmux_ctl, "_run", return_value=(0, "", "")) as mr:
+            ok, _ = tmux_ctl.send_key("%1", tool_inspector.ALLOWED_KEYS["c-slash-u"])
+            self.assertTrue(ok)
+            mr.assert_called_once_with(["tmux", "send-keys", "-t", "%1", "-H", "1b", "5b", "34", "37", "3b", "35", "75"])
 
         # 5. Frontend markers for unified dropdowns & docked /btw sidebar
         for marker in (
@@ -4574,12 +4580,79 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 d = json.loads(opener.open("http://127.0.0.1:%d/api/btw_state?node=local&target=%%1&tool=codex" % port, timeout=5).read().decode("utf-8"))
                 self.assertTrue(d["ok"])
                 self.assertTrue(d["side_open"])
-                self.assertEqual(d["exit_key"], "c-/")
+                self.assertEqual(d["exit_key"], "c-slash-u")
                 self.assertNotIn("Ask a follow-up", d["content"])
             finally:
                 srv.stop()
         finally:
             td.cleanup()
+
+    def test_v0327_side_threads_and_global_kudoc(self):
+        import tempfile
+        from unittest import mock
+        from ai_panel import ku_doc, transcript, web_static
+
+        # 1. Codex rollout classifier distinguishes main, side (forked), and subagent
+        td = tempfile.TemporaryDirectory()
+        try:
+            main_fp = os.path.join(td.name, "main.jsonl")
+            side_fp = os.path.join(td.name, "side.jsonl")
+            sub_fp = os.path.join(td.name, "sub.jsonl")
+            with open(main_fp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "session_meta", "payload": {"id": "main-1", "cwd": td.name, "source": "cli"}}) + "\n")
+                f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Main question"}]}}) + "\n")
+            with open(side_fp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "session_meta", "payload": {"id": "side-1", "cwd": td.name, "source": "cli", "forked_from_id": "main-1", "attached_thread": True}}) + "\n")
+                f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Side conversation boundary.\nignore"}]}}) + "\n")
+                f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Side question title"}]}}) + "\n")
+                f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Side reply markdown"}]}}) + "\n")
+            with open(sub_fp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "session_meta", "payload": {"id": "sub-1", "cwd": td.name, "source": {"subagent": {"thread_spawn": {"parent_thread_id": "main-1"}}}}}) + "\n")
+
+            self.assertEqual(transcript._classify_codex_rollout(main_fp)[0], "main")
+            self.assertEqual(transcript._classify_codex_rollout(side_fp)[0], "side")
+            self.assertEqual(transcript._classify_codex_rollout(sub_fp)[0], "subagent")
+
+            # Newer side rollout must NOT hijack main selection
+            fake_cands = [(200.0, 500, side_fp), (100.0, 900, main_fp), (300.0, 100, sub_fp)]
+            with mock.patch.object(transcript, "_list_open_jsonl_for_pid", return_value=(fake_cands, [])):
+                self.assertEqual(transcript._find_open_jsonl_for_pid(999, "/.codex/sessions/"), main_fp)
+                st = transcript.list_codex_side_threads(pane_pid=999, cwd=td.name, limit=20)
+                self.assertTrue(st["ok"])
+                self.assertTrue(st["native"])
+                self.assertEqual(len(st["threads"]), 1)
+                self.assertEqual(st["threads"][0]["title"], "Side question title")
+                self.assertEqual(len(st["messages"]), 2)
+                self.assertEqual(st["messages"][1]["text"], "Side reply markdown")
+        finally:
+            td.cleanup()
+
+        # 2. Global managed ku-doc injects SANDBOX_USERNAME and strips proxy vars
+        with mock.patch.dict(os.environ, {"USER": "tester", "http_proxy": "http://127.0.0.1:9999", "https_proxy": "http://127.0.0.1:9999"}, clear=False):
+            os.environ.pop("SANDBOX_USERNAME", None)
+            env = ku_doc._build_env({}, bypass_proxy=True)
+            self.assertEqual(env.get("SANDBOX_USERNAME"), "tester")
+            self.assertNotIn("http_proxy", env)
+            self.assertNotIn("https_proxy", env)
+        item = ku_doc._norm_doc_item({"name": "Doc A", "url": "https://example.com/k", "modified": 1700000000000})
+        self.assertEqual(item["title"], "Doc A")
+        self.assertTrue(item["updated"].startswith("2023-"))
+
+        # 3. Frontend markers for per-pane binding, multi-tab side sessions, scroll & tools, managed ku-doc
+        for marker in (
+            'id="btwTabsBar"',
+            'id="btwDrwScroll"',
+            'id="btwDrwTools"',
+            "syncBtwDrawerForSelectedPane",
+            "fetchSideThreadsForPane",
+            "startNewBtwThread",
+            "bookmarkBtwAnswer",
+            "saveBtwToMemory",
+            "aip_btw_vthreads_v1",
+            "kuManagedBadge",
+            "ensureKuStatusLoaded",
+        ):
+            self.assertIn(marker, web_static.APP_HTML)
 
 
 if __name__ == "__main__":

@@ -85,8 +85,8 @@ def _extract_codex_side(lines: List[str]) -> Dict[str, Any]:
         "side_open": True,
         "kind": "codex_side",
         "tool": "codex",
-        "exit_key": "c-/",
-        "fallback_exit_key": "c-_",
+        "exit_key": "c-slash-u",
+        "fallback_exit_key": "c-/",
         "exit_label": "Ctrl+/",
         "label": "Side 分栏已开启",
         "content": content,
@@ -146,14 +146,14 @@ def detect_btw_state(tool: str, raw_text: str) -> Dict[str, Any]:
         if res:
             res["tool"] = t or "agent"
             return res
-    exit_key = "c-/" if t == "codex" else "esc"
+    exit_key = "c-slash-u" if t == "codex" else "esc"
     exit_lbl = "Ctrl+/" if t == "codex" else "Esc"
     return {
         "side_open": False,
         "kind": "",
         "tool": t,
         "exit_key": exit_key,
-        "fallback_exit_key": "c-_" if t == "codex" else ("space" if t == "claude" else "esc"),
+        "fallback_exit_key": "c-/" if t == "codex" else ("space" if t == "claude" else "esc"),
         "exit_label": exit_lbl,
         "label": "",
         "content": "",

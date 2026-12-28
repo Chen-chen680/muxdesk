@@ -1007,13 +1007,39 @@ class WebConsoleServer:
                     )
                     return
 
+                if path == "/api/side_threads":
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    tool_q = (qs.get("tool", [""])[0] or "").strip().lower()
+                    cwd = (qs.get("cwd", [""])[0] or "").strip()
+                    thread_id = (qs.get("thread_id", [""])[0] or "").strip()
+                    if node_id and node_id != "local":
+                        self._send_json(200, {"ok": True, "native": False, "tool": tool_q, "threads": [], "messages": [], "message": "远端节点暂用终端侧栏检测"})
+                        return
+                    if tool_q != "codex":
+                        self._send_json(200, {"ok": True, "native": False, "tool": tool_q, "threads": [], "messages": []})
+                        return
+                    pane_row = app.router.store.get_pane(target) if target else None
+                    pane_pid = int(pane_row.get("pane_pid") or 0) if pane_row else 0
+                    if pane_pid <= 0 and target:
+                        from . import tmux_ctl
+                        for item in tmux_ctl.list_panes():
+                            if str(item.get("pane_id")) == target:
+                                pane_pid = int(item.get("pane_pid") or 0)
+                                break
+                    res = transcript.list_codex_side_threads(pane_pid=pane_pid, cwd=cwd, thread_id=thread_id, limit=80)
+                    self._send_json(200, res)
+                    return
+
                 if path == "/api/ku_doc":
                     action = (qs.get("action", ["status"])[0] or "status").strip().lower()
+                    refresh = (qs.get("refresh", ["0"])[0] or "0").strip() in ("1", "true", "yes")
+                    probe = (qs.get("probe", ["0"])[0] or "0").strip() in ("1", "true", "yes")
                     if action == "status":
-                        res = ku_doc.get_status(app.router.cfg)
+                        res = ku_doc.get_status(app.router.cfg, probe=probe, refresh=refresh)
                         self._send_json(200, res)
                     elif action == "recent":
-                        res = ku_doc.list_recent(app.router.cfg, limit=12)
+                        res = ku_doc.list_recent(app.router.cfg, limit=12, refresh=refresh)
                         self._send_json(200 if res.get("ok") else 400, res)
                     elif action == "search":
                         q = (qs.get("q", [""])[0] or "").strip()

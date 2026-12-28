@@ -7,12 +7,16 @@ absent or authentication is not active.
 """
 
 import csv
+import datetime
+import getpass
 import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
@@ -21,6 +25,62 @@ from .sanitizer import redact_secrets
 _MAX_CONTENT_CHARS = 262144
 _MAX_DST_ROWS = 200
 _CLI_TIMEOUT = 12.0
+_CACHE_TTL_SEC = 60.0
+_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: Dict[str, Any] = {"ts": 0.0, "val": None}
+_RECENT_CACHE: Dict[str, Any] = {"ts": 0.0, "val": None}
+_PROXY_ENV_KEYS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+
+
+def _resolve_username(cfg: Optional[Dict[str, Any]] = None) -> str:
+    ku_cfg = (cfg or {}).get("ku_doc") or {}
+    u = str(ku_cfg.get("username") or "").strip()
+    if u:
+        return u
+    for k in ("SANDBOX_USERNAME", "USER", "LOGNAME"):
+        v = str(os.environ.get(k) or "").strip()
+        if v:
+            return v
+    try:
+        return str(getpass.getuser() or "").strip()
+    except Exception:
+        return ""
+
+
+def _build_env(cfg: Optional[Dict[str, Any]] = None, bypass_proxy: Optional[bool] = None) -> Dict[str, str]:
+    """Build managed global CLI env (injects SANDBOX_USERNAME; optionally strips proxy vars)."""
+    ku_cfg = (cfg or {}).get("ku_doc") or {}
+    env = dict(os.environ)
+    user = _resolve_username(cfg)
+    if user and not env.get("SANDBOX_USERNAME"):
+        env["SANDBOX_USERNAME"] = user
+    extra = ku_cfg.get("env")
+    if isinstance(extra, dict):
+        for ek, ev in extra.items():
+            if ek and ev is not None:
+                env[str(ek)] = str(ev)
+    want_bypass = ku_cfg.get("bypass_proxy", True) if bypass_proxy is None else bool(bypass_proxy)
+    if want_bypass:
+        for pk in _PROXY_ENV_KEYS:
+            env.pop(pk, None)
+    return env
+
+
+def _fmt_ts(val: Any) -> str:
+    if val is None or val == "":
+        return ""
+    if isinstance(val, (int, float)):
+        sec = float(val) / 1000.0 if float(val) > 1e12 else float(val)
+        if sec <= 0:
+            return ""
+        try:
+            return datetime.datetime.fromtimestamp(sec).strftime("%Y-%m-%d %H:%M")
+        except (OSError, OverflowError, ValueError):
+            return ""
+    s = str(val).strip()
+    if s.isdigit() and len(s) >= 10:
+        return _fmt_ts(int(s))
+    return s
 
 
 def find_ku_bin(cfg: Optional[Dict[str, Any]] = None) -> str:
@@ -87,28 +147,42 @@ def _extract_json_payload(stdout: str) -> Any:
     return None
 
 
-def _run_ku(ku_bin: str, args: List[str]) -> Tuple[int, Any, str, bool]:
+def _run_ku(ku_bin: str, args: List[str], cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, Any, str, bool]:
     if not ku_bin:
         return 127, None, "未检测到本机 ku-doc CLI（可直接点击 ↗ 在浏览器打开）", False
-    try:
-        proc = subprocess.run(
-            [ku_bin] + args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-            timeout=_CLI_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        return 124, None, "ku-doc 查询超时（12s），请稍后重试或点击 ↗ 在浏览器打开", False
-    except OSError as exc:
-        return 1, None, "调用 ku-doc 失败: {}".format(exc), False
+    ku_cfg = (cfg or {}).get("ku_doc") or {}
+    first_bypass = bool(ku_cfg.get("bypass_proxy", True))
+    attempts = [first_bypass]
+    if any(os.environ.get(k) for k in _PROXY_ENV_KEYS):
+        attempts.append(not first_bypass)
 
+    proc = None
+    for idx, bp in enumerate(attempts):
+        try:
+            proc = subprocess.run(
+                [ku_bin] + args,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=_CLI_TIMEOUT,
+                env=_build_env(cfg, bypass_proxy=bp),
+            )
+        except subprocess.TimeoutExpired:
+            return 124, None, "ku-doc 查询超时（12s），请稍后重试或点击 ↗ 在浏览器打开", False
+        except OSError as exc:
+            return 1, None, "调用 ku-doc 失败: {}".format(exc), False
+        comb_try = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        if proc.returncode != 0 and idx + 1 < len(attempts) and re.search(r"\bEOF\b|connection reset|proxy|tls handshake|timeout", comb_try, re.IGNORECASE):
+            continue
+        break
+
+    assert proc is not None
     combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
     auth_err = bool(re.search(r"authentication|unauthorized|\b401\b|failed to get token|token获取失败|请先登录", combined, re.IGNORECASE))
     payload = _extract_json_payload(proc.stdout)
     if proc.returncode != 0 and payload is None:
         if auth_err:
-            return proc.returncode, None, "知识库认证未就绪，请先在终端完成 ku-doc 登录后再预览，或点击 ↗ 在浏览器打开。", True
+            return proc.returncode, None, "知识库全局认证已失效，请重新完成一次 ku-doc 登录后点「重连」即可对所有会话生效。", True
         msg = (proc.stderr or proc.stdout or "ku-doc 调用失败").strip().splitlines()
         return proc.returncode, None, redact_secrets(msg[-1][:240]) if msg else "ku-doc 调用失败", False
     return proc.returncode, payload, "", auth_err
@@ -134,7 +208,10 @@ def _norm_doc_item(it: Dict[str, Any]) -> Dict[str, Any]:
     url = str(it.get("url") or it.get("docUrl") or it.get("link") or "").strip()
     doc_id = str(it.get("docGuid") or it.get("doc_id") or it.get("docId") or it.get("guid") or "").strip()
     repo_id = str(it.get("repositoryGuid") or it.get("repoGuid") or it.get("repo_id") or "").strip()
-    updated = str(it.get("updateTime") or it.get("modifyTime") or it.get("viewTime") or "").strip()
+    updated = _fmt_ts(
+        it.get("updateTime") or it.get("modifyTime") or it.get("modified")
+        or it.get("visitTime") or it.get("viewTime") or it.get("publishTime") or ""
+    )
     kind = "datasheet" if ("type=dst" in url or "tb=" in url) else "doc"
     return {
         "title": title or doc_id or url or "未命名文档",
@@ -146,25 +223,70 @@ def _norm_doc_item(it: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def get_status(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def get_status(cfg: Optional[Dict[str, Any]] = None, probe: bool = False, refresh: bool = False) -> Dict[str, Any]:
     ku_bin = find_ku_bin(cfg)
     ku_cfg = (cfg or {}).get("ku_doc") or {}
     hosts = [str(h).strip() for h in (ku_cfg.get("hosts") or []) if str(h).strip()]
-    return {
+    user = _resolve_username(cfg)
+    base: Dict[str, Any] = {
         "ok": True,
         "available": bool(ku_bin),
+        "managed": True,
+        "user": user,
         "bin_name": os.path.basename(ku_bin) if ku_bin else "",
         "hosts": hosts,
+        "connected": False,
+        "auth_required": False,
+        "error": "",
     }
+    if not ku_bin or not probe:
+        with _CACHE_LOCK:
+            cached = _STATUS_CACHE.get("val")
+            if cached and (time.time() - float(_STATUS_CACHE.get("ts") or 0.0)) < _CACHE_TTL_SEC:
+                base.update(cached)
+        return base
+    now = time.time()
+    if not refresh:
+        with _CACHE_LOCK:
+            cached = _STATUS_CACHE.get("val")
+            if cached and (now - float(_STATUS_CACHE.get("ts") or 0.0)) < _CACHE_TTL_SEC:
+                base.update(cached)
+                return base
+    rc, payload, err, auth_err = _run_ku(ku_bin, ["query-recent-doc", "-page-size", "1"], cfg=cfg)
+    state = {
+        "connected": bool(rc == 0 or payload is not None),
+        "auth_required": bool(auth_err),
+        "error": "" if (rc == 0 or payload is not None) else err,
+    }
+    with _CACHE_LOCK:
+        _STATUS_CACHE["ts"] = now
+        _STATUS_CACHE["val"] = state
+    base.update(state)
+    return base
 
 
-def list_recent(cfg: Optional[Dict[str, Any]] = None, limit: int = 12) -> Dict[str, Any]:
+def list_recent(cfg: Optional[Dict[str, Any]] = None, limit: int = 12, refresh: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    if not refresh:
+        with _CACHE_LOCK:
+            cached = _RECENT_CACHE.get("val")
+            if cached and (now - float(_RECENT_CACHE.get("ts") or 0.0)) < _CACHE_TTL_SEC:
+                return dict(cached)
     ku_bin = find_ku_bin(cfg)
-    rc, payload, err, auth_err = _run_ku(ku_bin, ["query-recent-doc", "-page-size", str(max(1, min(int(limit or 12), 20)))])
+    rc, payload, err, auth_err = _run_ku(ku_bin, ["query-recent-doc", "-page-size", str(max(1, min(int(limit or 12), 20)))], cfg=cfg)
     if rc != 0 and payload is None:
-        return {"ok": False, "auth_required": auth_err, "error": err}
+        with _CACHE_LOCK:
+            _STATUS_CACHE["ts"] = now
+            _STATUS_CACHE["val"] = {"connected": False, "auth_required": bool(auth_err), "error": err}
+        return {"ok": False, "managed": True, "auth_required": auth_err, "error": err}
     items = [_norm_doc_item(x) for x in _pick_list(payload)[:limit]]
-    return {"ok": True, "items": items}
+    res = {"ok": True, "managed": True, "items": items}
+    with _CACHE_LOCK:
+        _STATUS_CACHE["ts"] = now
+        _STATUS_CACHE["val"] = {"connected": True, "auth_required": False, "error": ""}
+        _RECENT_CACHE["ts"] = now
+        _RECENT_CACHE["val"] = res
+    return res
 
 
 def search_docs(query: str, cfg: Optional[Dict[str, Any]] = None, limit: int = 12) -> Dict[str, Any]:
@@ -173,12 +295,12 @@ def search_docs(query: str, cfg: Optional[Dict[str, Any]] = None, limit: int = 1
         return {"ok": False, "error": "请输入搜索关键词"}
     ku_bin = find_ku_bin(cfg)
     rc, payload, err, auth_err = _run_ku(
-        ku_bin, ["search", "-word", q, "-page-size", str(max(1, min(int(limit or 12), 20)))]
+        ku_bin, ["search", "-word", q, "-page-size", str(max(1, min(int(limit or 12), 20)))], cfg=cfg
     )
     if rc != 0 and payload is None:
-        return {"ok": False, "auth_required": auth_err, "error": err}
+        return {"ok": False, "managed": True, "auth_required": auth_err, "error": err}
     items = [_norm_doc_item(x) for x in _pick_list(payload)[:limit]]
-    return {"ok": True, "query": q, "items": items}
+    return {"ok": True, "managed": True, "query": q, "items": items}
 
 
 def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -188,7 +310,7 @@ def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = No
         args = ["get-datasheet-records", "-dist-id", info["dist_id"], "-page-size", str(_MAX_DST_ROWS)]
         if info.get("view_id"):
             args += ["-view-id", info["view_id"]]
-        rc, payload, err, auth_err = _run_ku(ku_bin, args)
+        rc, payload, err, auth_err = _run_ku(ku_bin, args, cfg=cfg)
         if rc != 0 and payload is None:
             return {"ok": False, "auth_required": auth_err, "error": err, "url": url}
         recs = _pick_list(payload)
@@ -246,7 +368,7 @@ def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = No
     else:
         return {"ok": False, "error": "缺少文档 URL 或 doc_id"}
 
-    rc, payload, err, auth_err = _run_ku(ku_bin, cmd_args)
+    rc, payload, err, auth_err = _run_ku(ku_bin, cmd_args, cfg=cfg)
     if rc != 0 and payload is None:
         return {"ok": False, "auth_required": auth_err, "error": err, "url": url}
 

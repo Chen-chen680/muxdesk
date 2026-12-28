@@ -39,8 +39,9 @@ ALLOWED_KEYS: Dict[str, str] = {
     "c-b": "C-b",            # Claude Code background task
     "c-r": "C-r",            # reverse search / resume
     "c-z": "C-z",
-    "c-/": "C-/",            # Codex toggle /side split pane
+    "c-/": "C-/",            # Codex toggle /side split pane (legacy 0x1f under extended-keys off)
     "c-slash": "C-/",
+    "c-slash-u": "__HEX__:1b,5b,34,37,3b,35,75",  # CSI-u Ctrl+/ (works even with tmux extended-keys off)
     "c-_": "C-_",            # fallback byte (0x1f) for Ctrl+/ in terminals
     "y": "y",
     "n": "n",
@@ -69,7 +70,7 @@ TOOL_SHORTCUTS: Dict[str, List[Dict[str, str]]] = {
     ],
     "codex": [
         {"label": "Shift+Tab 模式", "key": "btab", "desc": "切换权限/协作模式"},
-        {"label": "Ctrl+/ 侧栏", "key": "c-/", "desc": "展开/收起 side 旁路分栏"},
+        {"label": "Ctrl+/ 侧栏", "key": "c-slash-u", "desc": "展开/收起 side 旁路分栏（CSI-u，兼容 tmux extended-keys off）"},
         {"label": "Tab 补全", "key": "tab", "desc": "命令行补全或切换焦点"},
         {"label": "Esc 取消", "key": "esc", "desc": "中断当前生成或退出子菜单"},
         {"label": "批准 y", "key": "y", "desc": "批准当前操作"},

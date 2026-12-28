@@ -234,7 +234,11 @@ def send_text_safe(target: str, text: str, enter: bool = True) -> Tuple[bool, st
 
 
 def send_key(target: str, key: str) -> Tuple[bool, str]:
-    rc, _, err = _run(["tmux", "send-keys", "-t", target, key])
+    if key.startswith("__HEX__:"):
+        hex_bytes = [b for b in key[8:].split(",") if b]
+        rc, _, err = _run(["tmux", "send-keys", "-t", target, "-H"] + hex_bytes)
+    else:
+        rc, _, err = _run(["tmux", "send-keys", "-t", target, key])
     if rc != 0:
         return False, err.strip() or "send-keys failed"
     return True, "ok"

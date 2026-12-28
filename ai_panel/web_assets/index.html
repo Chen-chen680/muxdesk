@@ -411,6 +411,7 @@
         <button type="button" class="mem-sub-btn" data-mem-sub="sessions" onclick="memSwitchSub('sessions')">索引</button>
         <button type="button" class="mem-sub-btn" data-mem-sub="native" onclick="memSwitchSub('native')">原生文件</button>
       </div>
+      <div class="mem-stats-bar" id="memStatsBar" style="display:none"></div>
       <div class="mem-filter-bar" id="memFilterBar">
         <input class="input" id="memSearchInput" placeholder="搜索记忆..." oninput="memOnSearchInput(this.value)">
         <select class="select" id="memScopeSel" onchange="memOnScopeChange(this.value)">
@@ -422,14 +423,23 @@
         </select>
         <button type="button" class="btn btn-sm" onclick="openMemEditModal('')">+ 记忆</button>
       </div>
+      <div class="mem-chip-filters" id="memChipFilters">
+        <button type="button" class="mem-fchip active" data-mem-flt="" onclick="memSetFilter('')">全部</button>
+        <button type="button" class="mem-fchip" data-mem-flt="stale" onclick="memSetFilter('stale')">疑似过期 <span id="memFltStaleCnt">0</span></button>
+        <button type="button" class="mem-fchip" data-mem-flt="recent_auto" onclick="memSetFilter('recent_auto')">近24h自动 <span id="memFltAutoCnt">0</span></button>
+        <button type="button" class="mem-fchip" data-mem-flt="quarantined" onclick="memSetFilter('quarantined')">已隔离 <span id="memFltQuarCnt">0</span></button>
+        <button type="button" class="mem-fchip" data-mem-flt="suppressed" onclick="memSetFilter('suppressed')">禁重记</button>
+      </div>
       <div class="mem-tools-row">
-        <button type="button" class="btn btn-sm mem-act-primary" id="memExtractBtn" onclick="memExtractCurrent()" title="用本机 CLI 按需提炼当前会话记忆候选（仅进待审队列）">提炼会话</button>
+        <button type="button" class="btn btn-sm mem-act-primary" id="memExtractBtn" onclick="memExtractCurrent()" title="用本机 CLI 按需提炼当前会话记忆候选">提炼会话</button>
         <select class="select mem-eng-sel" id="memEngineSel" title="提炼引擎">
           <option value="auto">auto</option>
           <option value="claude">claude</option>
           <option value="codex">codex</option>
           <option value="agy">agy</option>
         </select>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="memOpenAudit()" title="体检：过期、隔离、重复、冷记忆与未归一化目录">体检</button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="memOpenDoctor()" title="诊断：本机指引、数据库、快照与远端节点版本">诊断</button>
         <button type="button" class="btn btn-sm btn-ghost" onclick="copyMemoryMcpConfig()">MCP 配置</button>
         <button type="button" class="btn btn-sm btn-ghost" onclick="copyMemoryGuide()">指引</button>
         <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('md',true)">MD</button>
@@ -894,8 +904,9 @@
       </div>
     </details>
     <div class="mem-modal-foot">
-      <div class="row" style="gap:10px;flex-wrap:wrap">
+      <div class="row" style="gap:8px;flex-wrap:wrap">
         <label class="mem-check-row"><input type="checkbox" id="memInpPinned"><span>置顶此记忆</span></label>
+        <button type="button" class="btn btn-sm" id="memModalSuppressBtn" style="display:none" onclick="suppressEditingMemory()" title="归档并禁止 Agent 再次自动写入同一结论">归档禁重记</button>
         <button type="button" class="btn btn-sm btn-danger" id="memModalDelBtn" style="display:none" onclick="deleteEditingMemory()">删除</button>
       </div>
       <div class="row" style="gap:8px">

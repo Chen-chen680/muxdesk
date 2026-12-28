@@ -258,7 +258,7 @@ def main(argv=None) -> int:
     pm_sr.add_argument("--prompt", action="store_true", help="Print isolated <muxdesk_memory_context> block")
     pm_sr.add_argument("--json", action="store_true")
 
-    pm_ad = mem_sub.add_parser("add", help="Propose a candidate memory (enters pending review queue)")
+    pm_ad = mem_sub.add_parser("add", help="Save a durable memory (auto-activates by default when require_approval=false)")
     pm_ad.add_argument("--title", default="")
     pm_ad.add_argument("--content", required=True)
     pm_ad.add_argument("--scope", default="project", choices=("global", "project", "node"))
@@ -283,12 +283,18 @@ def main(argv=None) -> int:
     pm_sc.add_argument("--dry-run", action="store_true")
     pm_sc.add_argument("--json", action="store_true")
 
-    pm_xt = mem_sub.add_parser("extract", help="On-demand distill pending memory candidates from a transcript")
+    pm_xt = mem_sub.add_parser("extract", help="On-demand distill memory candidates from a transcript")
     pm_xt.add_argument("--tool", default="claude", choices=("claude", "codex", "agy"))
     pm_xt.add_argument("--cwd", default="")
     pm_xt.add_argument("--engine", default="auto", choices=("auto", "claude", "codex", "agy"))
     pm_xt.add_argument("--dry-run", action="store_true")
     pm_xt.add_argument("--json", action="store_true")
+
+    pm_doc = mem_sub.add_parser("doctor", help="Check CLI thin guides, snapshot/DB health, and project aliases")
+    pm_doc.add_argument("--json", action="store_true")
+
+    pm_aud = mem_sub.add_parser("audit", help="Audit local state.db for stale, quarantined, duplicate, or cold memories")
+    pm_aud.add_argument("--json", action="store_true")
 
     p_d = sub.add_parser("_daemon", help=argparse.SUPPRESS)
     p_d.add_argument("--config", dest="d_config", default="")
@@ -693,6 +699,44 @@ def main(argv=None) -> int:
         from .store import StateStore
 
         mc = args.mem_cmd or "list"
+        if mc == "doctor":
+            mem_cfg = cfg.get("memory") if isinstance(cfg.get("memory"), dict) else {}
+            rep = _mem_mod.doctor_report(
+                db_path=get_db_path(),
+                project_aliases=mem_cfg.get("project_aliases") if isinstance(mem_cfg.get("project_aliases"), dict) else {},
+                min_version=updater.get_local_version(),
+            )
+            if args.json:
+                print(json.dumps(rep, ensure_ascii=False, indent=2))
+            else:
+                print("MuxDesk Memory Doctor (min_version=v{})".format(rep["min_version"]))
+                for g in rep["guides"]:
+                    print("  [{}] {} ({}) - {}".format(g["status"], g["tool"], g["path"], g["note"]))
+                print("  DB: exists={} size={}B".format(rep["db"]["exists"], rep["db"]["size_bytes"]))
+                print("  Snapshot: exists={} age={}s".format(rep["snapshot"]["exists"], rep["snapshot"]["age_sec"]))
+                print("  Project aliases: {}".format(len(rep["project_aliases"])))
+            return 0
+
+        if mc == "audit":
+            db_p = get_db_path()
+            if not os.path.isfile(db_p):
+                print("Error: state.db not found at {}".format(db_p), file=sys.stderr)
+                return 1
+            st_obj = StateStore(db_p)
+            try:
+                ms = _mem_mod.MemoryService(st_obj)
+                u_name = str((cfg.get("web") or {}).get("username") or "admin").strip() or "admin"
+                rep = ms.audit(u_name)
+            finally:
+                st_obj.close()
+            if args.json:
+                print(json.dumps(rep, ensure_ascii=False, indent=2))
+            else:
+                print("Audit: stale={} quarantined={} duplicates={} cold={} unmatched_projects={}".format(
+                    len(rep["stale"]), len(rep["quarantined"]), len(rep["duplicates"]), len(rep["cold"]), len(rep["unmatched_projects"])
+                ))
+            return 0
+
         if mc == "export":
             db_p = get_db_path()
             if not os.path.isfile(db_p):
@@ -845,7 +889,9 @@ def main(argv=None) -> int:
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             elif res.get("ok"):
-                if res.get("deduped"):
+                if res.get("suppressed"):
+                    print("Skipped (marked do-not-reingest).")
+                elif res.get("deduped"):
                     print("Deduped (already exists).")
                 elif (res.get("item") or {}).get("status") == "active":
                     print("Saved and activated memory (id={}).".format((res.get("item") or {}).get("id", "")))
@@ -899,6 +945,7 @@ def main(argv=None) -> int:
                         "kind": str(a_obj.get("kind") or "gotcha"),
                         "tags": str(a_obj.get("tags") or ""),
                         "cwd": cv,
+                        "replaces_id": str(a_obj.get("replaces_id") or ""),
                         "node_id": args.node, "tool": "mcp", "run_git": False,
                     },
                     timeout=15.0,

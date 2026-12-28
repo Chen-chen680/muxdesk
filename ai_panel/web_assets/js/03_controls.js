@@ -995,7 +995,7 @@ function toggleMdToolbar() {
   if (!mdBarOpen && mdPreviewOn) setMdPreview(false);
   applyMdBarState();
 }
-function setMdPreview(on) {
+function setMdPreview(on, skipFocus) {
   mdPreviewOn = !!on;
   const pv = document.getElementById('sendPreview');
   const pb = document.getElementById('mdPreviewBtn');
@@ -1011,7 +1011,7 @@ function setMdPreview(on) {
     sendTa.style.display = 'block';
     if (pb) { pb.classList.remove('active'); pb.textContent = '预览'; }
     autoSizeComposer();
-    try { sendTa.focus(); } catch (_) {}
+    if (!skipFocus) { try { sendTa.focus(); } catch (_) {} }
   }
   applyMdBarState();
 }

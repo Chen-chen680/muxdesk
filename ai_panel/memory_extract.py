@@ -256,6 +256,7 @@ def distill_messages(
 
     created: List[Dict[str, Any]] = []
     deduped = 0
+    suppressed = 0
     blocked = 0
     cap_hit = False
     for c in cands:
@@ -266,6 +267,10 @@ def distill_messages(
             blocked += 1
             continue
         ch = mem_mod.compute_content_hash(sc, sk, content)
+        arch_hit = memory_svc.store.find_memory_by_hash(username, ch, statuses=["archived"])
+        if arch_hit and bool((arch_hit.get("source_ref") or {}).get("suppress_reingest")):
+            suppressed += 1
+            continue
         if memory_svc.store.find_memory_by_hash(username, ch, statuses=["active", "pending"]):
             deduped += 1
             continue
@@ -319,6 +324,7 @@ def distill_messages(
         "extracted": len(cands),
         "created": created,
         "deduped": deduped,
+        "suppressed": suppressed,
         "blocked": blocked,
         "cap_hit": cap_hit,
     }

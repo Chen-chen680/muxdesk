@@ -2,10 +2,17 @@
 let memState = {
   sub: 'active',
   scope: 'current',
+  filter: '',
   query: '',
   items: [],
   activeOptions: [],
   pendingCount: 0,
+  staleCount: 0,
+  recentAutoCount: 0,
+  quarantinedCount: 0,
+  activeCount: 0,
+  archivedCount: 0,
+  specialView: '',
   nativeItems: [],
   sessionItems: [],
   engines: [],
@@ -38,13 +45,56 @@ function _memScopeLabel(sc) {
   const m = { global: '全局', project: '项目', node: '节点' };
   return m[sc] || sc || '项目';
 }
-function _memSyncBadge(cnt) {
+function _memSyncBadge(cnt, staleCnt) {
   const n = Math.max(0, Number(cnt) || 0);
+  const s = Math.max(0, Number(staleCnt !== undefined ? staleCnt : memState.staleCount) || 0);
   memState.pendingCount = n;
+  memState.staleCount = s;
   const b1 = document.getElementById('memPendingBadge');
   const b2 = document.getElementById('memSubPendingCnt');
-  if (b1) { b1.textContent = String(n); b1.style.display = n > 0 ? 'inline-block' : 'none'; }
+  if (b1) {
+    if (s > 0) {
+      b1.textContent = `!${s}`;
+      b1.style.display = 'inline-block';
+      b1.style.background = 'var(--err)';
+      b1.style.color = '#fff';
+      b1.title = `${s} 条疑似过期记忆需复核`;
+    } else if (n > 0) {
+      b1.textContent = String(n);
+      b1.style.display = 'inline-block';
+      b1.style.background = 'var(--wait)';
+      b1.style.color = '#111113';
+      b1.title = `${n} 条待审记忆`;
+    } else {
+      b1.style.display = 'none';
+    }
+  }
   if (b2) b2.textContent = String(n);
+}
+function _memSyncStatsBar() {
+  const bar = document.getElementById('memStatsBar');
+  if (bar) {
+    bar.style.display = (memState.sub === 'native' || memState.sub === 'sessions') ? 'none' : 'flex';
+    bar.innerHTML = `<span>生效 ${memState.activeCount}</span><span>·</span><span${memState.staleCount ? ' style="color:var(--err);font-weight:600"' : ''}>疑似过期 ${memState.staleCount}</span><span>·</span><span>已隔离 ${memState.quarantinedCount}</span><span>·</span><span>近24h自动 ${memState.recentAutoCount}</span>`;
+  }
+  const fS = document.getElementById('memFltStaleCnt'); if (fS) fS.textContent = String(memState.staleCount);
+  const fA = document.getElementById('memFltAutoCnt'); if (fA) fA.textContent = String(memState.recentAutoCount);
+  const fQ = document.getElementById('memFltQuarCnt'); if (fQ) fQ.textContent = String(memState.quarantinedCount);
+  document.querySelectorAll('#memChipFilters .mem-fchip').forEach(btn => {
+    const flt = btn.dataset.memFlt || '';
+    btn.classList.toggle('active', !memState.specialView && flt === memState.filter);
+    btn.classList.toggle('alert', flt === 'stale' && memState.staleCount > 0);
+  });
+}
+function memSetFilter(flt) {
+  memState.specialView = '';
+  memState.filter = flt || '';
+  if (flt === 'quarantined' || flt === 'suppressed') memState.sub = 'archived';
+  else if (flt === 'stale') memState.sub = 'active';
+  document.querySelectorAll('#rpMemoryBody .mem-sub-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.memSub === memState.sub);
+  });
+  loadMemoryPanel(true);
 }
 function _memCurrentPaneCtx() {
   const p = (typeof currentPane === 'function') ? currentPane() : null;
@@ -70,12 +120,18 @@ function _memBuildCtxBlock(it) {
 }
 
 function memSwitchSub(sub) {
+  memState.specialView = '';
+  memState.filter = '';
   memState.sub = (sub === 'pending' || sub === 'archived' || sub === 'native' || sub === 'sessions') ? sub : 'active';
   document.querySelectorAll('#rpMemoryBody .mem-sub-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.memSub === memState.sub);
   });
   const filterRow = document.getElementById('memFilterBar');
-  if (filterRow) filterRow.style.display = (memState.sub === 'native' || memState.sub === 'sessions') ? 'none' : 'flex';
+  const chipRow = document.getElementById('memChipFilters');
+  const showF = (memState.sub !== 'native' && memState.sub !== 'sessions');
+  if (filterRow) filterRow.style.display = showF ? 'flex' : 'none';
+  if (chipRow) chipRow.style.display = showF ? 'flex' : 'none';
+  _memSyncStatsBar();
   loadMemoryPanel(true);
 }
 function memOnScopeChange(val) {
@@ -131,6 +187,7 @@ async function loadMemoryPanel(force) {
   const params = new URLSearchParams({
     status: memState.sub,
     scope: memState.scope === 'all' ? '' : memState.scope,
+    filter: memState.filter || '',
     q: memState.query.trim(),
     node: ctx.node_id || 'local',
     cwd: ctx.cwd || '',
@@ -143,13 +200,20 @@ async function loadMemoryPanel(force) {
     return;
   }
   memState.loaded = true;
+  memState.specialView = '';
   memState.items = Array.isArray(d.items) ? d.items : [];
   memState.projectKey = d.project_key || '';
   memState.projectMatched = !!d.project_matched;
-  if (memState.sub === 'active' && !memState.query.trim()) {
+  memState.staleCount = Number(d.stale_count) || 0;
+  memState.recentAutoCount = Number(d.recent_auto_count) || 0;
+  memState.quarantinedCount = Number(d.quarantined_count) || 0;
+  memState.activeCount = Number(d.active_count) || 0;
+  memState.archivedCount = Number(d.archived_count) || 0;
+  if (memState.sub === 'active' && !memState.query.trim() && !memState.filter) {
     memState.activeOptions = memState.items.slice(0, 60);
   }
-  _memSyncBadge(d.pending_count || 0);
+  _memSyncBadge(d.pending_count || 0, memState.staleCount);
+  _memSyncStatsBar();
   _memRenderItems(listEl);
 }
 
@@ -175,6 +239,10 @@ function _memRenderItems(listEl) {
       acts.push(`<button type="button" class="btn btn-sm" onclick="openMemEditModal('${idSafe}')">编辑</button>`);
       acts.push(`<button type="button" class="btn btn-sm" onclick="memQuickAction('${idSafe}','${it.pinned ? 'unpin' : 'pin'}',${Number(it.version)||1})">${it.pinned ? '取消置顶' : '置顶'}</button>`);
       acts.push(`<button type="button" class="btn btn-sm" onclick="memQuickAction('${idSafe}','archive',${Number(it.version)||1})">归档</button>`);
+      acts.push(`<button type="button" class="btn btn-sm" onclick="memSuppress('${idSafe}')" title="归档并禁止 Agent 再次自动写入同一结论">禁重记</button>`);
+      if (it.source_ref && it.source_ref.replaces_id) {
+        acts.push(`<button type="button" class="btn btn-sm mem-act-primary" onclick="memSupersedeOld('${idSafe}','${esc(it.source_ref.replaces_id)}',${Number(it.version)||1})" title="归档被替代的旧记忆并保留溯源链">替代旧条</button>`);
+      }
     } else if (memState.sub === 'pending') {
       acts.push(`<button type="button" class="btn btn-sm mem-act-primary" onclick="memQuickAction('${idSafe}','approve',${Number(it.version)||1})">批准</button>`);
       acts.push(`<button type="button" class="btn btn-sm" onclick="openMemEditModal('${idSafe}')">编辑</button>`);
@@ -183,19 +251,28 @@ function _memRenderItems(listEl) {
       acts.push(`<button type="button" class="btn btn-sm mem-act-primary" onclick="memQuickAction('${idSafe}','restore',${Number(it.version)||1})">恢复</button>`);
       acts.push(`<button type="button" class="btn btn-sm btn-danger" onclick="memDelete('${idSafe}',true)">删除</button>`);
     }
+    const sr = it.source_ref || {};
     const supNote = it.superseded_by ? `<span class="mem-chip warn">已被替代</span>` : '';
-    const staleNote = (it.source_ref && Number(it.source_ref.stale_flags) > 0)
-      ? `<span class="mem-chip warn" title="${esc(it.source_ref.stale_reason || 'Agent 反馈可能已过期')}">疑似过期</span>`
+    const newerNote = it._has_newer_candidate ? `<span class="mem-chip warn">已有更新候选</span>` : '';
+    const repNote = sr.replaces_id ? `<span class="mem-chip ok">建议替代旧条</span>` : '';
+    const quarNote = sr.quarantined ? `<span class="mem-chip err">已自动隔离</span>` : '';
+    const suppNote = sr.suppress_reingest ? `<span class="mem-chip err">禁止重入库</span>` : '';
+    const staleCnt = Number(sr.stale_flags) || 0;
+    const staleNote = staleCnt > 0
+      ? `<span class="mem-chip err" title="${esc(sr.stale_reason || 'Agent 反馈可能已过期')}">疑似过期${staleCnt > 1 ? ' (' + staleCnt + ')' : ''}</span>`
       : '';
-    const conflictNote = (it.source_ref && it.source_ref.conflict_with) ? `<span class="mem-chip warn" title="与现有记忆相似">疑似重复</span>` : '';
+    const conflictNote = sr.conflict_with ? `<span class="mem-chip warn" title="与现有记忆相似">疑似重复</span>` : '';
     const srcChip = it.source_kind === 'transcript' ? `<span class="mem-chip">提炼</span>`
       : (it.source_kind === 'agent' ? `<span class="mem-chip">自动入库</span>` : '');
-    const cwdLbl = (it.source_ref && it.source_ref.cwd_label) ? `<span title="${esc(it.scope_key || '')}">目录: ${esc(it.source_ref.cwd_label)}</span>` : '';
-    const evQuote = (it.source_ref && it.source_ref.evidence_quote)
-      ? `<div class="mem-evidence">证据：${esc(it.source_ref.evidence_quote)}</div>`
+    const cwdLbl = sr.cwd_label ? `<span title="${esc(it.scope_key || '')}">目录: ${esc(sr.cwd_label)}</span>` : '';
+    const evQuote = sr.evidence_quote
+      ? `<div class="mem-evidence">证据：${esc(sr.evidence_quote)}</div>`
       : '';
-    const staleQuote = (it.source_ref && it.source_ref.stale_reason)
-      ? `<div class="mem-evidence">过期提示：${esc(it.source_ref.stale_reason)}</div>`
+    const staleQuote = sr.stale_reason
+      ? `<div class="mem-evidence">过期提示：${esc(sr.stale_reason)}</div>`
+      : '';
+    const staleHist = Array.isArray(sr.stale_history) && sr.stale_history.length > 1
+      ? `<details class="mem-native-det"><summary>标错历史 (${sr.stale_history.length} 次)</summary>${sr.stale_history.map(h => `<div style="font-size:10.5px;color:var(--muted);padding:2px 0">${esc(_memFormatDate(h.at))} · ${esc(h.actor || '')}: ${esc(h.reason || '(无说明)')}</div>`).join('')}</details>`
       : '';
     const scoreChip = (memState.query.trim() && it.score != null) ? `<span class="mem-chip">${Number(it.score).toFixed(2)}</span>` : '';
     return `<div class="mem-card${it.pinned ? ' pinned' : ''}">
@@ -204,11 +281,11 @@ function _memRenderItems(listEl) {
         <div class="mem-chips">
           <span class="mem-chip kind-${esc(it.kind || 'gotcha')}">${esc(_memKindLabel(it.kind))}</span>
           <span class="mem-chip">${esc(_memScopeLabel(it.scope))}</span>
-          ${srcChip}${staleNote}${conflictNote}${supNote}${scoreChip}
+          ${srcChip}${quarNote}${suppNote}${staleNote}${newerNote}${repNote}${conflictNote}${supNote}${scoreChip}
         </div>
       </div>
       <div class="mem-card-body">${esc(it.content || '')}</div>
-      ${evQuote}${staleQuote}
+      ${evQuote}${staleQuote}${staleHist}
       <div class="mem-card-meta">
         <span>验证: ${esc(dt)}</span>
         <span>命中: ${Number(it.hit_count) || 0}</span>
@@ -306,6 +383,28 @@ async function memDelete(id, hard) {
   if (!res || !res.ok) { toast((res && res.error) || '删除失败', true); return; }
   toast(hard ? '已删除记忆' : '已归档记忆');
   loadMemoryPanel(true);
+}
+async function memSuppress(id) {
+  const res = await apiPostJson('/api/memories/delete', { id, suppress: true });
+  if (!res || !res.ok) { toast((res && res.error) || '操作失败', true); return; }
+  toast('已归档并禁止再次自动写入同一结论');
+  loadMemoryPanel(true);
+}
+async function memSupersedeOld(newId, oldId, newVer) {
+  const res = await apiPostJson('/api/memories/update', { id: newId, version: newVer, supersedes_id: oldId, status: 'active' });
+  if (!res || !res.ok) { toast((res && res.error) || '替代失败', true); return; }
+  toast('已用新记忆替代并归档旧记忆');
+  loadMemoryPanel(true);
+}
+async function suppressEditingMemory() {
+  const e = memState.editing;
+  if (!e || !e.id) return;
+  const res = await apiPostJson('/api/memories/delete', { id: e.id, suppress: true });
+  if (!res || !res.ok) { toast((res && res.error) || '操作失败', true); return; }
+  closeModals();
+  toast('已归档并禁止再次自动写入');
+  if (rightPanelOpen && rightPanelTab === 'memory') loadMemoryPanel(true);
+  else refreshMemBadgeQuiet();
 }
 
 function updateMemCharCounts() {
@@ -406,6 +505,8 @@ function openMemEditModal(memId, prefill) {
   if (btnSave) btnSave.textContent = (e.id && e.status === 'pending') ? '保存并批准' : '保存';
   const delBtn = document.getElementById('memModalDelBtn');
   if (delBtn) delBtn.style.display = e.id ? 'inline-flex' : 'none';
+  const supBtn = document.getElementById('memModalSuppressBtn');
+  if (supBtn) supBtn.style.display = (e.id && e.status === 'active') ? 'inline-flex' : 'none';
   const adv = document.getElementById('memAdvancedDet');
   if (adv) adv.open = !!(e.scope_key);
   updateMemCharCounts();
@@ -556,16 +657,19 @@ async function _memRunExtract(payload) {
   const engEl = document.getElementById('memEngineSel');
   const engine = (engEl && engEl.value) || 'auto';
   try {
-    toast(`正在调用 ${engine} 按需提炼（仅写入待审队列）...`);
+    toast(`正在调用 ${engine} 按需提炼...`);
     const res = await apiPostJson('/api/memories/extract', Object.assign({ engine }, payload));
     if (!res || !res.ok) {
       toast((res && res.error) || '提炼失败', true);
       return;
     }
-    const createdN = (res.created || []).length;
+    const createdList = res.created || [];
+    const createdN = createdList.length;
     const dedN = Number(res.deduped) || 0;
-    toast(`提炼完成(${res.engine}): 新增 ${createdN} 条待审${dedN ? '，去重跳过 ' + dedN + ' 条' : ''}`);
-    memSwitchSub('pending');
+    const supN = Number(res.suppressed) || 0;
+    const activeAdded = createdList.some(x => x && x.status === 'active');
+    toast(`提炼完成(${res.engine}): 新增 ${createdN} 条${activeAdded ? '（已自动生效）' : '待审'}${dedN ? '，去重 ' + dedN : ''}${supN ? '，抑制 ' + supN : ''}`);
+    memSwitchSub(activeAdded || !createdN ? 'active' : 'pending');
   } finally {
     memState.extracting = false;
     if (btn) { btn.disabled = false; btn.textContent = '提炼会话'; }
@@ -612,10 +716,98 @@ function exportMemoriesFile(fmt, includeNode) {
   window.open(url, '_blank');
 }
 
+async function memOpenAudit() {
+  const listEl = document.getElementById('memListBody');
+  if (!listEl) return;
+  memState.specialView = 'audit';
+  _memSyncStatsBar();
+  listEl.innerHTML = '<div class="empty" style="padding:20px">正在执行记忆库体检...</div>';
+  const d = await apiGet('/api/memories/audit');
+  if (!d || !d.ok) {
+    listEl.innerHTML = `<div class="empty" style="padding:20px">${esc((d && d.error) || '体检失败')}</div>`;
+    return;
+  }
+  const staleL = d.stale || [], quarL = d.quarantined || [], dupL = d.duplicates || [], coldL = d.cold || [], unmL = d.unmatched_projects || [];
+  let h = `<div class="mem-ctx-row"><span>记忆库体检结果</span><button type="button" class="btn btn-sm" onclick="loadMemoryPanel(true)">返回列表</button></div>`;
+  h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>疑似过期 (${staleL.length})</span><button type="button" class="btn btn-sm" onclick="memSetFilter('stale')">去筛查</button></div>`
+    + (staleL.length ? staleL.slice(0, 8).map(x => `<div class="mem-doc-row"><span>${esc(x.title)}</span><span class="mem-chip err">标错 ${(x.source_ref && x.source_ref.stale_flags) || 1}</span></div>`).join('') : '<div style="font-size:11px;color:var(--muted)">无疑似过期条目</div>') + '</div>';
+  h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>多次标错已自动隔离 (${quarL.length})</span><button type="button" class="btn btn-sm" onclick="memSetFilter('quarantined')">去查看</button></div>`
+    + (quarL.length ? quarL.slice(0, 8).map(x => `<div class="mem-doc-row"><span>${esc(x.title)}</span><button type="button" class="btn btn-sm" onclick="memQuickAction('${esc(x.id)}','restore',${Number(x.version)||1})">恢复</button></div>`).join('') : '<div style="font-size:11px;color:var(--muted)">无自动隔离条目</div>') + '</div>';
+  h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>高相似/可能重复 (${dupL.length} 对)</span></div>`
+    + (dupL.length ? dupL.slice(0, 10).map(p => `<div class="mem-doc-row"><span>${esc(p.a.title)} ⇄ ${esc(p.b.title)}</span><span class="mem-chip warn">${Number(p.score).toFixed(2)}</span></div>`).join('') : '<div style="font-size:11px;color:var(--muted)">未发现明显重复条目</div>') + '</div>';
+  h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>冷记忆（0 命中且超 60 天未验证: ${coldL.length}）</span></div>`
+    + (coldL.length ? coldL.slice(0, 8).map(x => `<div class="mem-doc-row"><span>${esc(x.title)}</span><button type="button" class="btn btn-sm" onclick="memQuickAction('${esc(x.id)}','archive',${Number(x.version)||1})">归档</button></div>`).join('') : '<div style="font-size:11px;color:var(--muted)">暂无长期未命中冷记忆</div>') + '</div>';
+  if (unmL.length) {
+    h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>未归一化节点私有目录 (${unmL.length})</span></div><div style="font-size:10.5px;color:var(--muted)">这些非 Git 目录仅在单节点可见；如需跨机共享，可在「诊断」中配置项目别名。</div></div>`;
+  }
+  listEl.innerHTML = h;
+}
+
+async function memOpenDoctor() {
+  const listEl = document.getElementById('memListBody');
+  if (!listEl) return;
+  memState.specialView = 'doctor';
+  _memSyncStatsBar();
+  listEl.innerHTML = '<div class="empty" style="padding:20px">正在诊断指引、快照与远端节点...</div>';
+  const d = await apiGet('/api/memories/doctor');
+  if (!d || !d.ok) {
+    listEl.innerHTML = `<div class="empty" style="padding:20px">${esc((d && d.error) || '诊断失败')}</div>`;
+    return;
+  }
+  let h = `<div class="mem-ctx-row"><span>记忆系统诊断（目标 v${esc(d.min_version || '')}）</span><button type="button" class="btn btn-sm" onclick="loadMemoryPanel(true)">返回列表</button></div>`;
+  h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>本机 CLI 薄指引状态</span><button type="button" class="btn btn-sm" onclick="copyMemoryGuide()">复制新版指引</button></div>`;
+  (d.guides || []).forEach(g => {
+    const cls = g.status === 'ok' ? 'ok' : (g.status === 'outdated' ? 'warn' : 'err');
+    h += `<div class="mem-doc-row"><div><b>${esc(g.tool)}</b> <span style="color:var(--muted)">${esc(g.path)}</span><div style="color:var(--muted)">${esc(g.note || '')}${g.perm_private === false ? ' · 权限过宽，建议 chmod 600' : ''}</div></div><span class="mem-chip ${cls}">${esc(g.status)}</span></div>`;
+  });
+  h += '</div>';
+
+  h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>远端节点版本与 MCP 兼容</span></div>`;
+  if (!(d.nodes || []).length) {
+    h += '<div style="font-size:11px;color:var(--muted)">暂无已接入远端节点</div>';
+  } else {
+    (d.nodes || []).forEach(n => {
+      h += `<div class="mem-doc-row"><div><b>${esc(n.node_id)}</b> <span class="mem-chip ${n.outdated ? 'warn' : 'ok'}">${esc(n.version)}</span><div style="color:var(--muted)">${esc(n.note || '')}</div></div>${n.outdated ? '<button type="button" class="btn btn-sm" onclick="copyMemoryMcpConfig()">复制MCP</button>' : ''}</div>`;
+    });
+  }
+  h += '</div>';
+
+  const aliases = d.project_aliases || {};
+  const ctxCwd = _memCurrentPaneCtx().cwd || '';
+  h += `<div class="mem-audit-sec"><div class="mem-audit-hdr"><span>非 Git 跨机项目别名</span></div>`;
+  const aKeys = Object.keys(aliases);
+  if (aKeys.length) {
+    h += aKeys.map(k => `<div class="mem-doc-row"><span style="word-break:break-all">${esc(k)} → <b>${esc(aliases[k])}</b></span><button type="button" class="btn btn-sm" onclick="memSaveAlias('${esc(k)}','')">移除</button></div>`).join('');
+  } else {
+    h += '<div style="font-size:11px;color:var(--muted)">暂未配置项目别名</div>';
+  }
+  h += `<div class="mem-alias-row"><input class="input" id="memAliasPath" value="${esc(ctxCwd)}" placeholder="本地目录路径"><input class="input" id="memAliasName" placeholder="统一别名 (如 my-proj)"><button type="button" class="btn btn-sm mem-act-primary" onclick="memSaveAliasFromInput()">保存</button></div></div>`;
+  listEl.innerHTML = h;
+}
+async function memSaveAliasFromInput() {
+  const p = ((document.getElementById('memAliasPath') || {}).value || '').trim();
+  const a = ((document.getElementById('memAliasName') || {}).value || '').trim();
+  if (!p || !a) { toast('请填写目录路径与别名', true); return; }
+  await memSaveAlias(p, a);
+}
+async function memSaveAlias(pathVal, aliasVal) {
+  const res = await apiPostJson('/api/memories/project_alias', { path: pathVal, alias: aliasVal });
+  if (!res || !res.ok) { toast((res && res.error) || '保存别名失败', true); return; }
+  toast(aliasVal ? '已保存项目别名' : '已移除项目别名');
+  memOpenDoctor();
+}
+
 async function refreshMemBadgeQuiet() {
   try {
     const d = await apiGet('/api/memories?status=pending&limit=1');
-    if (d && d.ok) _memSyncBadge(d.pending_count || 0);
+    if (d && d.ok) {
+      memState.staleCount = Number(d.stale_count) || 0;
+      memState.recentAutoCount = Number(d.recent_auto_count) || 0;
+      memState.quarantinedCount = Number(d.quarantined_count) || 0;
+      memState.activeCount = Number(d.active_count) || 0;
+      memState.archivedCount = Number(d.archived_count) || 0;
+      _memSyncBadge(d.pending_count || 0, memState.staleCount);
+    }
   } catch (_) {}
 }
 

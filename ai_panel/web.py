@@ -229,7 +229,20 @@ class WebConsoleServer:
         mem_cfg = (full_cfg or {}).get("memory") if isinstance((full_cfg or {}).get("memory"), dict) else {}
         mem_aliases = mem_cfg.get("project_aliases") if isinstance(mem_cfg.get("project_aliases"), dict) else {}
         mem_req_app = bool(mem_cfg.get("require_approval", False))
-        self.memory = memory.MemoryService(router.store, aliases=mem_aliases, require_approval=mem_req_app) if router.store is not None else None
+        mem_q_thr = int(mem_cfg.get("stale_quarantine_threshold", 2) or 2)
+        mem_q_cd = float(mem_cfg.get("stale_cooldown_sec", 60.0) if mem_cfg.get("stale_cooldown_sec") is not None else 60.0)
+        self.full_cfg = full_cfg
+        self.memory = (
+            memory.MemoryService(
+                router.store,
+                aliases=mem_aliases,
+                require_approval=mem_req_app,
+                stale_quarantine_threshold=mem_q_thr,
+                stale_cooldown_sec=mem_q_cd,
+            )
+            if router.store is not None
+            else None
+        )
         # Shared SSE snapshot cache + condition variable so state changes push immediately.
         self._sse_lock = threading.Lock()
         self._sse_cond = threading.Condition(self._sse_lock)
@@ -527,6 +540,7 @@ class WebConsoleServer:
                         scope_val = (qs.get("scope", [""])[0] or "").strip().lower()
                         status_val = (qs.get("status", ["active"])[0] or "active").strip().lower()
                         mode_val = (qs.get("mode", ["auto"])[0] or "auto").strip().lower()
+                        filter_val = (qs.get("filter", [""])[0] or "").strip().lower()
                         rec_hit = qs.get("record_hit", ["0"])[0] in ("1", "true", "yes")
                         try:
                             lim_val = int(qs.get("limit", ["20" if not q_val else "5"])[0])
@@ -544,6 +558,7 @@ class WebConsoleServer:
                             limit=lim_val,
                             record_hit=rec_hit,
                             mode=mode_val,
+                            filter_tag=filter_val,
                         )
                         self._send_json(200, res)
                         return
@@ -595,6 +610,29 @@ class WebConsoleServer:
                             body_txt.encode("utf-8"),
                             ctype,
                             extra_headers=[("Content-Disposition", 'attachment; filename="{}"'.format(fn))],
+                        )
+                        return
+
+                    if path == "/api/memories/audit":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+                            return
+                        self._send_json(200, app.memory.audit(mem_user))
+                        return
+
+                    if path == "/api/memories/doctor":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+                            return
+                        from .config import get_db_path as _get_db_p
+                        hub_nodes = app.hub.list_nodes() if getattr(app, "hub", None) is not None else []
+                        self._send_json(
+                            200,
+                            memory.doctor_report(
+                                db_path=_get_db_p(),
+                                hub_nodes=hub_nodes,
+                                project_aliases=app.memory.aliases,
+                            ),
                         )
                         return
 
@@ -1214,9 +1252,45 @@ class WebConsoleServer:
                             self._send_json(403, {"ok": False, "error": "agent token cannot delete memories"})
                             return
                         code, res = app.memory.delete(
-                            mem_user, str(data.get("id") or ""), hard=bool(data.get("hard", False))
+                            mem_user,
+                            str(data.get("id") or ""),
+                            hard=bool(data.get("hard", False)),
+                            suppress=bool(data.get("suppress", False)),
                         )
                         self._send_json(code, res)
+                        return
+
+                    if path == "/api/memories/project_alias":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+                            return
+                        raw_path = str(data.get("path") or "").strip()
+                        raw_alias = str(data.get("alias") or "").strip()[:64]
+                        if not raw_path:
+                            self._send_json(400, {"ok": False, "error": "路径不能为空"})
+                            return
+                        if raw_alias:
+                            app.memory.aliases[raw_path] = raw_alias
+                        else:
+                            app.memory.aliases.pop(raw_path, None)
+                        try:
+                            from .config import get_config_path as _get_cfg_p, save_config as _sv_cfg
+                            cfg_p = _get_cfg_p()
+                            raw_cfg: Dict[str, Any] = {}
+                            if os.path.isfile(cfg_p):
+                                with open(cfg_p, "r", encoding="utf-8") as f_c:
+                                    loaded_c = json.load(f_c)
+                                    if isinstance(loaded_c, dict):
+                                        raw_cfg = loaded_c
+                            mem_sec = raw_cfg.setdefault("memory", {})
+                            if not isinstance(mem_sec, dict):
+                                mem_sec = {}
+                                raw_cfg["memory"] = mem_sec
+                            mem_sec["project_aliases"] = dict(app.memory.aliases)
+                            _sv_cfg(raw_cfg, cfg_p)
+                        except Exception:
+                            pass
+                        self._send_json(200, {"ok": True, "project_aliases": dict(app.memory.aliases)})
                         return
 
                     if path == "/api/memories/hit":

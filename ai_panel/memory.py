@@ -269,7 +269,7 @@ def make_cwd_label(cwd: str) -> str:
 
 
 _VOLATILE_RE = re.compile(
-    r"(?:\bpid\s*[:=]?\s*\d{2,7}\b|刚才重启|刚刚重启|当前分支|未提交到?\s*git|\b\d+\s*项?测试通过)",
+    r"(?:\bpid\s*[:=]?\s*\d{2,7}\b|刚才重启|刚刚重启|当前分支|未提交到?\s*git|暂未合并|待提交到?\s*git|\b\d+\s*项?测试通过|临时端口\s*\d{2,5}|^exit\s*code\s*\d+$)",
     re.IGNORECASE,
 )
 
@@ -282,6 +282,11 @@ def is_volatile_noise(title: str, content: str) -> bool:
     if _VOLATILE_RE.search(txt) and len(txt) < 180:
         return True
     return False
+
+
+def _clear_stale_meta(sref: Dict[str, Any]) -> None:
+    for k in ("stale_flags", "stale_reason", "stale_flagged_at", "stale_history", "quarantined", "quarantined_at"):
+        sref.pop(k, None)
 
 
 def format_context_block(
@@ -318,6 +323,8 @@ def format_context_block(
         title = escape_context_text(it.get("title") or "").replace("\n", " ").strip()
         content = escape_context_text(it.get("content") or "").replace("\n", " ").strip()
         stale_mark = " | 疑似过期" if int(sref.get("stale_flags") or 0) > 0 else ""
+        if it.get("_has_newer_candidate"):
+            stale_mark += " | 已有更新候选"
         idx_line = "- [{} | {} | {} | {}{}] {}".format(mid, kind, scope_disp, dt_str, stale_mark, title)
         if m_norm == "index":
             if used + len(idx_line) + 1 <= budget or not lines:
@@ -522,10 +529,19 @@ def _verify_decay(item: Dict[str, Any], now: float) -> float:
 class MemoryService:
     """Thread-safe service coordinating memory persistence, caching, search, and sync rev."""
 
-    def __init__(self, store: Any, aliases: Optional[Dict[str, str]] = None, require_approval: bool = False):
+    def __init__(
+        self,
+        store: Any,
+        aliases: Optional[Dict[str, str]] = None,
+        require_approval: bool = False,
+        stale_quarantine_threshold: int = 2,
+        stale_cooldown_sec: float = 60.0,
+    ):
         self.store = store
         self.aliases = dict(aliases or {})
         self.require_approval = bool(require_approval)
+        self.stale_quarantine_threshold = max(1, int(stale_quarantine_threshold or 2))
+        self.stale_cooldown_sec = max(0.0, float(stale_cooldown_sec if stale_cooldown_sec is not None else 60.0))
         self.boot_id = secrets.token_hex(4)
         self._lock = threading.RLock()
         self._seq = 0
@@ -700,6 +716,17 @@ class MemoryService:
             kind = "gotcha"
         content_hash = compute_content_hash(scope, scope_key, content)
 
+        # Tombstone suppression check: avoid re-ingesting conclusions explicitly rejected by user.
+        arch_hit = self.store.find_memory_by_hash(username, content_hash, statuses=["archived"])
+        if arch_hit and bool((arch_hit.get("source_ref") or {}).get("suppress_reingest")):
+            if is_bearer or not payload.get("allow_duplicate"):
+                return 200, {
+                    "ok": True,
+                    "deduped": True,
+                    "suppressed": True,
+                    "message": "该结论已被标记为禁止自动重入库",
+                }
+
         # Idempotent dedup against active + pending for Bearer (and exact dupe check for Web).
         existing = self.store.find_memory_by_hash(username, content_hash, statuses=["active", "pending"])
         if existing:
@@ -741,10 +768,17 @@ class MemoryService:
         source_kind = str(payload.get("source_kind") or ("agent" if is_bearer else "manual")).strip()[:24]
         source_ref = payload.get("source_ref") if isinstance(payload.get("source_ref"), dict) else {}
         clean_sref: Dict[str, Any] = {}
-        for k in ("node_id", "tool", "session", "source_file", "msg_ts", "bookmark_id", "evidence_quote", "conflict_with", "engine", "cwd_label", "stale_reason"):
+        for k in ("node_id", "tool", "session", "source_file", "msg_ts", "bookmark_id", "evidence_quote", "conflict_with", "engine", "cwd_label", "stale_reason", "replaces_id"):
             if k in source_ref and source_ref[k] is not None:
-                max_len = 280 if k == "evidence_quote" else 160
+                max_len = 280 if k == "evidence_quote" else (64 if k == "replaces_id" else 160)
                 clean_sref[k] = sanitizer.redact_secrets(str(source_ref[k]))[:max_len]
+        raw_rep = str(payload.get("replaces_id") or "").strip()
+        if raw_rep and re.match(r"^mem_[0-9]+_[0-9a-f]{4,16}$", raw_rep):
+            clean_sref["replaces_id"] = raw_rep
+        if clean_sref.get("replaces_id") and is_bearer:
+            # Verify target belongs to the same user before linking (never leak across users).
+            if not self.store.get_memory(clean_sref["replaces_id"], username):
+                clean_sref.pop("replaces_id", None)
         if not clean_sref.get("cwd_label"):
             lbl = make_cwd_label(cwd or str(payload.get("cwd_label") or ""))
             if lbl:
@@ -821,16 +855,36 @@ class MemoryService:
 
         if action == "verify":
             fields["last_verified_at"] = now
+            sref_v = dict(cur.get("source_ref") or {})
+            if sref_v.get("stale_flags") or sref_v.get("stale_reason") or sref_v.get("quarantined"):
+                _clear_stale_meta(sref_v)
+                fields["source_ref_json"] = json.dumps(sref_v, ensure_ascii=False)
+                touched_active = True
         elif action == "approve":
             fields["status"] = "active"
             fields["last_verified_at"] = now
             touched_active = True
         elif action == "archive":
             fields["status"] = "archived"
+            if payload.get("suppress"):
+                sref_a = dict(cur.get("source_ref") or {})
+                sref_a["suppress_reingest"] = True
+                sref_a["suppressed_at"] = now
+                fields["source_ref_json"] = json.dumps(sref_a, ensure_ascii=False)
             touched_active = True
         elif action == "restore":
             fields["status"] = "active"
             fields["last_verified_at"] = now
+            sref_r = dict(cur.get("source_ref") or {})
+            changed_sr = False
+            if sref_r.get("stale_flags") or sref_r.get("stale_reason") or sref_r.get("quarantined"):
+                _clear_stale_meta(sref_r)
+                changed_sr = True
+            if sref_r.pop("suppress_reingest", None) is not None:
+                sref_r.pop("suppressed_at", None)
+                changed_sr = True
+            if changed_sr:
+                fields["source_ref_json"] = json.dumps(sref_r, ensure_ascii=False)
             touched_active = True
         elif action == "pin":
             fields["pinned"] = 1
@@ -859,6 +913,14 @@ class MemoryService:
             fields["scope"] = new_scope
             fields["scope_key"] = new_sk
             fields["content_hash"] = compute_content_hash(new_scope, new_sk, cc)
+            # Substantive text correction clears stale penalties and refreshes verification timestamp.
+            if ct != cur.get("title") or cc != cur.get("content"):
+                fields["last_verified_at"] = now
+                sref_e = dict(cur.get("source_ref") or {})
+                if sref_e.get("stale_flags") or sref_e.get("stale_reason") or sref_e.get("quarantined"):
+                    _clear_stale_meta(sref_e)
+                    fields["source_ref_json"] = json.dumps(sref_e, ensure_ascii=False)
+                touched_active = True
             if "kind" in payload:
                 k = str(payload["kind"]).strip().lower()
                 if k in VALID_KINDS:
@@ -893,21 +955,33 @@ class MemoryService:
             self._bump_rev()
         return 200, {"ok": True, "item": updated, "rev": self.memories_rev}
 
-    def delete(self, username: str, mem_id: str, hard: bool = False) -> Tuple[int, Dict[str, Any]]:
+    def delete(
+        self, username: str, mem_id: str, hard: bool = False, suppress: bool = False
+    ) -> Tuple[int, Dict[str, Any]]:
         cur = self.store.get_memory(mem_id, username)
         if not cur:
             return 404, {"ok": False, "error": "记忆不存在"}
         was_active = (cur["status"] == "active")
-        if hard or cur["status"] == "pending":
+        now = time.time()
+        if suppress:
+            # Keep an archived tombstone row with content_hash so auto-ingest won't re-add it.
+            sref = dict(cur.get("source_ref") or {})
+            sref["suppress_reingest"] = True
+            sref["suppressed_at"] = now
+            self.store.update_memory_cas(
+                mem_id, username, int(cur["version"]),
+                {"status": "archived", "source_ref_json": json.dumps(sref, ensure_ascii=False), "updated_at": now},
+            )
+        elif hard or cur["status"] == "pending":
             self.store.delete_memory(mem_id, username)
         else:
             self.store.update_memory_cas(
                 mem_id, username, int(cur["version"]),
-                {"status": "archived", "updated_at": time.time()},
+                {"status": "archived", "updated_at": now},
             )
         if was_active:
             self._bump_rev()
-        return 200, {"ok": True, "rev": self.memories_rev}
+        return 200, {"ok": True, "suppressed": bool(suppress), "rev": self.memories_rev}
 
     def search(
         self,
@@ -922,12 +996,14 @@ class MemoryService:
         limit: int = 8,
         record_hit: bool = False,
         mode: str = "auto",
+        filter_tag: str = "",
     ) -> Dict[str, Any]:
         """Pure read-only search against in-memory BM25 index (zero SQLite writes)."""
         now = time.time()
         lim = max(1, min(int(limit or 8), 50))
         q = (query or "").strip()
         q_lower = q.lower()
+        ftag = (filter_tag or "").strip().lower()
         nid = (node_id or "").strip()
         pk = (project_key or "").strip()
         matched_project = bool(pk)
@@ -939,8 +1015,13 @@ class MemoryService:
         # Bearer is strictly limited to active memories; Web may inspect pending/archived.
         if is_bearer:
             st = "active"
+            ftag = ""
         else:
             st = (status_filter or "active").strip().lower()
+            if ftag in ("quarantined", "suppressed"):
+                st = "archived"
+            elif ftag == "stale":
+                st = "active"
             if st not in VALID_STATUSES and st != "all":
                 st = "active"
 
@@ -952,10 +1033,20 @@ class MemoryService:
             docs = self.store.list_memories_raw(username, statuses=sts, limit=1000)
             idx = None
 
+        # Map old_id -> newer non-stale candidate id for soft replaces_id hints.
+        replaced_by_map: Dict[str, str] = {}
+        if st == "active" or is_bearer:
+            for d_rep in docs:
+                sr_rep = d_rep.get("source_ref") if isinstance(d_rep.get("source_ref"), dict) else {}
+                rid = str(sr_rep.get("replaces_id") or "").strip()
+                if rid and int(sr_rep.get("stale_flags") or 0) <= 0 and rid != d_rep.get("id"):
+                    replaced_by_map[rid] = str(d_rep.get("id") or "")
+
         q_tokens = tokenize_mixed(q) if q else []
         scored: List[Tuple[float, Dict[str, Any]]] = []
         for i, item in enumerate(docs):
             sc = str(item.get("scope") or "")
+            sref_i = item.get("source_ref") if isinstance(item.get("source_ref"), dict) else {}
             if is_bearer and not _scope_visible_for_node(item, nid):
                 continue
             if scope_filter and scope_filter in VALID_SCOPES and sc != scope_filter:
@@ -968,13 +1059,26 @@ class MemoryService:
                 )
                 if not ok_cur:
                     continue
+            if ftag == "stale" and int(sref_i.get("stale_flags") or 0) <= 0:
+                continue
+            if ftag == "quarantined" and not bool(sref_i.get("quarantined")):
+                continue
+            if ftag == "suppressed" and not bool(sref_i.get("suppress_reingest")):
+                continue
+            if ftag == "recent_auto":
+                is_auto_src = str(item.get("source_kind") or "") in ("agent", "transcript")
+                if not is_auto_src or (now - float(item.get("created_at") or 0.0)) > 86400.0:
+                    continue
 
+            newer_cand = replaced_by_map.get(str(item.get("id") or ""), "")
             if not q:
                 # Browse mode (deterministic ordering).
                 sb = _scope_boost(item, pk, nid)
                 sort_k = (1.0 if item.get("pinned") else 0.0) * 10.0 + sb * 2.0 + float(item.get("updated_at") or 0.0) * 1e-11
                 d_out = dict(item)
                 d_out["score"] = 1.0
+                if newer_cand:
+                    d_out["_has_newer_candidate"] = newer_cand
                 scored.append((sort_k, d_out))
                 continue
 
@@ -994,25 +1098,29 @@ class MemoryService:
             text_norm = raw_bm25 / (raw_bm25 + 3.0)
             # High-precision cutoff for Agent/MCP recall to prevent noisy context injection.
             if is_bearer and q:
-                if text_norm < 0.25:
-                    continue
                 uniq_q = set(q_tokens)
-                if len(uniq_q) >= 3 and idx is not None:
-                    tf_d = idx.doc_tfs[i]
-                    hit_n = sum(1 for qt in uniq_q if tf_d.get(qt, 0.0) > 0.0)
-                    phrase_hit = q_lower in "{} {} {}".format(item.get("title", ""), " ".join(item.get("tags") or []), item.get("content", "")).lower()
-                    if not phrase_hit and (float(hit_n) / float(len(uniq_q))) < 0.4:
-                        continue
+                tf_d = idx.doc_tfs[i] if idx is not None else {}
+                hit_n = sum(1 for qt in uniq_q if tf_d.get(qt, 0.0) > 0.0) if (uniq_q and idx is not None) else 0
+                hit_ratio = (float(hit_n) / float(len(uniq_q))) if uniq_q else 0.0
+                phrase_hit = q_lower in "{} {} {}".format(item.get("title", ""), " ".join(item.get("tags") or []), item.get("content", "")).lower()
+                # Small-bank guard: when all/most query tokens match, BM25 IDF can collapse if N is tiny.
+                if text_norm < 0.25 and not (phrase_hit or hit_ratio >= 0.75):
+                    continue
+                if len(uniq_q) >= 3 and idx is not None and not phrase_hit and hit_ratio < 0.4:
+                    continue
             sb = _scope_boost(item, pk, nid)
             vd = _verify_decay(item, now)
             conf = max(0.0, min(1.0, float(item.get("confidence", 1.0))))
             pin_bonus = 0.04 if item.get("pinned") else 0.0
             final = text_norm * (0.65 + 0.20 * sb) + 0.07 * vd + 0.04 * conf + pin_bonus
-            sref_i = item.get("source_ref") if isinstance(item.get("source_ref"), dict) else {}
             if int(sref_i.get("stale_flags") or 0) > 0:
                 final *= 0.55
+            if newer_cand:
+                final *= 0.72
             d_out = dict(item)
             d_out["score"] = round(min(1.0, final), 4)
+            if newer_cand:
+                d_out["_has_newer_candidate"] = newer_cand
             scored.append((final, d_out))
 
         scored.sort(key=lambda x: -x[0])
@@ -1028,17 +1136,41 @@ class MemoryService:
                     self.record_hit(it["id"])
 
         pending_cnt = 0
+        stale_cnt = 0
+        recent_auto_cnt = 0
+        quarantined_cnt = 0
+        active_cnt = 0
+        archived_cnt = 0
         if not is_bearer:
             _, pending_cnt = self.store.count_pending_memories(username)
+            all_active = self._get_active_index(username).docs
+            active_cnt = len(all_active)
+            for d_a in all_active:
+                sr_a = d_a.get("source_ref") if isinstance(d_a.get("source_ref"), dict) else {}
+                if int(sr_a.get("stale_flags") or 0) > 0:
+                    stale_cnt += 1
+                if str(d_a.get("source_kind") or "") in ("agent", "transcript") and (now - float(d_a.get("created_at") or 0.0)) <= 86400.0:
+                    recent_auto_cnt += 1
+            all_arch = self.store.list_memories_raw(username, statuses=["archived"], limit=1000)
+            archived_cnt = len(all_arch)
+            for d_ar in all_arch:
+                if bool((d_ar.get("source_ref") or {}).get("quarantined")):
+                    quarantined_cnt += 1
 
         return {
             "ok": True,
             "rev": self.memories_rev,
             "query": q,
             "mode": mode or "auto",
+            "filter": ftag,
             "project_key": pk,
             "project_matched": matched_project,
             "pending_count": pending_cnt,
+            "stale_count": stale_cnt,
+            "recent_auto_count": recent_auto_cnt,
+            "quarantined_count": quarantined_cnt,
+            "active_count": active_cnt,
+            "archived_count": archived_cnt,
             "items": items,
             "context_block": format_context_block(items, mode=mode) if (q or is_bearer) else "",
         }
@@ -1067,25 +1199,118 @@ class MemoryService:
         }
 
     def flag_stale(
-        self, username: str, mem_id: str, reason: str = "", actor: str = "agent"
+        self,
+        username: str,
+        mem_id: str,
+        reason: str = "",
+        actor: str = "agent",
+        now_ts: Optional[float] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         cur = self.store.get_memory(str(mem_id or "").strip(), username)
         if not cur:
             return 404, {"ok": False, "error": "记忆不存在"}
+        now = float(now_ts if now_ts is not None else time.time())
+        actor_s = str(actor or "agent")[:80]
+        clean_reason = sanitizer.redact_secrets(str(reason or "").strip())[:160]
         sref = dict(cur.get("source_ref") or {})
-        sref["stale_flags"] = int(sref.get("stale_flags") or 0) + 1
-        if reason:
-            sref["stale_reason"] = sanitizer.redact_secrets(str(reason).strip())[:160]
-        sref["stale_flagged_at"] = time.time()
+        hist = sref.get("stale_history") if isinstance(sref.get("stale_history"), list) else []
+        if hist and isinstance(hist[-1], dict):
+            last_at = float(hist[-1].get("at") or 0.0)
+            last_actor = str(hist[-1].get("actor") or "")
+            if last_actor == actor_s and self.stale_cooldown_sec > 0.0 and (now - last_at) < self.stale_cooldown_sec:
+                return 200, {"ok": True, "throttled": True, "quarantined": False, "item": cur}
+
+        new_flags = int(sref.get("stale_flags") or 0) + 1
+        sref["stale_flags"] = new_flags
+        if clean_reason:
+            sref["stale_reason"] = clean_reason
+        sref["stale_flagged_at"] = now
+        hist_next = list(hist) + [{"at": round(now, 3), "actor": actor_s, "reason": clean_reason}]
+        sref["stale_history"] = hist_next[-5:]
+
+        quarantined = False
+        new_status = cur.get("status") or "active"
+        if new_status == "active" and new_flags >= self.stale_quarantine_threshold:
+            new_status = "archived"
+            sref["quarantined"] = True
+            sref["quarantined_at"] = now
+            quarantined = True
+
         with self.store._lock:
             self.store._conn.execute(
-                "UPDATE memories SET source_ref_json = ?, updated_by = ? WHERE id = ? AND username = ?",
-                (json.dumps(sref, ensure_ascii=False), str(actor)[:80], cur["id"], username),
+                "UPDATE memories SET status = ?, source_ref_json = ?, updated_by = ?, updated_at = ? WHERE id = ? AND username = ?",
+                (new_status, json.dumps(sref, ensure_ascii=False), actor_s, now, cur["id"], username),
             )
             self.store._conn.commit()
         if cur.get("status") == "active":
             self._bump_rev()
-        return 200, {"ok": True, "item": self.store.get_memory(cur["id"], username)}
+        return 200, {
+            "ok": True,
+            "throttled": False,
+            "quarantined": quarantined,
+            "item": self.store.get_memory(cur["id"], username),
+        }
+
+    def audit(self, username: str) -> Dict[str, Any]:
+        """Pure read-only health audit: stale, quarantined, duplicates, cold, and unmatched node keys."""
+        now = time.time()
+        active_rows = self._get_active_index(username).docs
+        arch_rows = self.store.list_memories_raw(username, statuses=["archived"], limit=1000)
+
+        stale_items: List[Dict[str, Any]] = []
+        cold_items: List[Dict[str, Any]] = []
+        unmatched_items: List[Dict[str, Any]] = []
+        for it in active_rows:
+            sref = it.get("source_ref") if isinstance(it.get("source_ref"), dict) else {}
+            if int(sref.get("stale_flags") or 0) > 0:
+                stale_items.append(it)
+            ref_ts = float(it.get("last_verified_at") or it.get("updated_at") or 0.0)
+            if int(it.get("hit_count") or 0) == 0 and not it.get("pinned") and ref_ts > 0 and (now - ref_ts) >= 60.0 * 86400.0:
+                cold_items.append(it)
+            if it.get("scope") == "node" and str(it.get("scope_key") or "").startswith("node:"):
+                unmatched_items.append(it)
+
+        quarantined_items = [r for r in arch_rows if bool((r.get("source_ref") or {}).get("quarantined"))]
+
+        # Near-duplicate detection across active items in same scope/scope_key.
+        dup_pairs: List[Dict[str, Any]] = []
+        tok_sets = [set(tokenize_mixed("{} {}".format(x.get("title", ""), x.get("content", "")))) for x in active_rows]
+        for i in range(len(active_rows)):
+            if len(dup_pairs) >= 20:
+                break
+            a = active_rows[i]
+            ta = tok_sets[i]
+            if not ta:
+                continue
+            for j in range(i + 1, len(active_rows)):
+                b = active_rows[j]
+                if a.get("scope") != b.get("scope") or a.get("scope_key") != b.get("scope_key"):
+                    continue
+                tb = tok_sets[j]
+                if not tb:
+                    continue
+                union = len(ta | tb)
+                if union == 0:
+                    continue
+                jac = float(len(ta & tb)) / float(union)
+                t_ratio = difflib.SequenceMatcher(None, str(a.get("title") or "").lower(), str(b.get("title") or "").lower()).ratio()
+                if jac >= 0.52 or t_ratio >= 0.80:
+                    dup_pairs.append({
+                        "score": round(max(jac, t_ratio), 3),
+                        "a": {"id": a["id"], "title": a["title"], "version": a["version"], "updated_at": a["updated_at"]},
+                        "b": {"id": b["id"], "title": b["title"], "version": b["version"], "updated_at": b["updated_at"]},
+                    })
+                    if len(dup_pairs) >= 20:
+                        break
+        dup_pairs.sort(key=lambda x: -x["score"])
+        return {
+            "ok": True,
+            "stale": stale_items,
+            "quarantined": quarantined_items,
+            "duplicates": dup_pairs,
+            "cold": cold_items,
+            "unmatched_projects": unmatched_items,
+        }
 
     def approve_all_pending(self, username: str, actor: str = "web") -> Dict[str, Any]:
         rows = self.store.list_memories_raw(username, statuses=["pending"], limit=200)
@@ -1161,3 +1386,104 @@ class MemoryService:
             "application/json; charset=utf-8",
             json.dumps({"ok": True, "exported_at": time.time(), "include_node": include_node, "items": rows}, ensure_ascii=False, indent=2),
         )
+
+
+def _ver_tuple(ver_str: str) -> Tuple[int, ...]:
+    nums: List[int] = []
+    for part in str(ver_str or "").strip().lstrip("v").split("."):
+        m = re.match(r"^\d+", part)
+        if m:
+            nums.append(int(m.group(0)))
+        else:
+            break
+    return tuple(nums)
+
+
+def doctor_report(
+    home_dir: str = "",
+    db_path: str = "",
+    hub_nodes: Optional[List[Dict[str, Any]]] = None,
+    project_aliases: Optional[Dict[str, str]] = None,
+    min_version: str = "0.3.16",
+) -> Dict[str, Any]:
+    """Read-only diagnostics for CLI thin guides, local snapshot/DB health, and remote node versions."""
+    home = home_dir or os.path.expanduser("~")
+    guides: List[Dict[str, Any]] = []
+    for tool_name, rel_p in (
+        ("codex", os.path.join(".codex", "AGENTS.md")),
+        ("claude", os.path.join(".claude", "CLAUDE.md")),
+        ("agy", os.path.join(".gemini", "GEMINI.md")),
+    ):
+        fp = os.path.join(home, rel_p)
+        exists = os.path.isfile(fp)
+        status = "missing"
+        perm_ok = None
+        note = "文件不存在"
+        if exists:
+            try:
+                mode_bits = os.stat(fp).st_mode & 0o777
+                perm_ok = (mode_bits & 0o077) == 0
+                with open(fp, "r", encoding="utf-8", errors="ignore") as f_g:
+                    txt = f_g.read()
+            except OSError:
+                txt = ""
+            has_block = ("muxdesk:memory-guide:start" in txt) and ("muxdesk:memory-guide:end" in txt)
+            if not has_block:
+                status = "missing_block"
+                note = "未接入 muxdesk:memory-guide 块"
+            elif ("不会自动生效" in txt) or ("memory_flag_stale" not in txt) or ("memory_get" not in txt):
+                status = "outdated"
+                note = "指引仍为旧版（建议更新为含 memory_get/memory_flag_stale/自动入库 的新版）"
+            else:
+                status = "ok"
+                note = "已接入新版指引"
+        guides.append({
+            "tool": tool_name,
+            "path": rel_p,
+            "exists": exists,
+            "status": status,
+            "perm_private": perm_ok,
+            "note": note,
+        })
+
+    snap_path = os.path.join(home, ".cache", "ai_panel", "memories_snapshot.json")
+    snap_info: Dict[str, Any] = {"exists": os.path.isfile(snap_path), "age_sec": None}
+    if snap_info["exists"]:
+        try:
+            snap_info["age_sec"] = round(max(0.0, time.time() - os.stat(snap_path).st_mtime), 1)
+        except OSError:
+            pass
+
+    db_info: Dict[str, Any] = {"exists": bool(db_path and os.path.isfile(db_path)), "size_bytes": 0}
+    if db_info["exists"]:
+        try:
+            db_info["size_bytes"] = os.stat(db_path).st_size
+        except OSError:
+            pass
+
+    min_vt = _ver_tuple(min_version)
+    nodes_out: List[Dict[str, Any]] = []
+    for n in (hub_nodes or []):
+        nid = str(n.get("node_id") or "")
+        if not nid or nid == "local":
+            continue
+        nver = str(n.get("version") or "")
+        nvt = _ver_tuple(nver)
+        outdated = (not nvt) or (nvt < min_vt)
+        nodes_out.append({
+            "node_id": nid,
+            "version": nver or "unknown",
+            "online": bool(n.get("online", False)),
+            "outdated": outdated,
+            "note": ("版本低于 v{}，请在「节点」弹窗升级以支持自动隔离/memory_get/replaces_id".format(min_version) if outdated else "兼容新版记忆协议"),
+        })
+
+    return {
+        "ok": True,
+        "min_version": min_version,
+        "guides": guides,
+        "snapshot": snap_info,
+        "db": db_info,
+        "nodes": nodes_out,
+        "project_aliases": dict(project_aliases or {}),
+    }

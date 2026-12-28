@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.15"
+AGENT_VERSION = "0.3.16"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -3266,6 +3266,7 @@ def memory_cli_main(argv):
                         "query": {"type": "string"},
                         "cwd": {"type": "string"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                        "mode": {"type": "string", "enum": ["auto", "index"], "default": "auto"},
                     },
                     "required": ["query"],
                 },
@@ -3282,6 +3283,7 @@ def memory_cli_main(argv):
                         "kind": {"type": "string", "enum": ["gotcha", "preference", "decision", "fact", "procedure"], "default": "gotcha"},
                         "tags": {"type": "string"},
                         "cwd": {"type": "string"},
+                        "replaces_id": {"type": "string"},
                     },
                     "required": ["content"],
                 },
@@ -3328,7 +3330,7 @@ def memory_cli_main(argv):
                     qv = str(ta.get("query") or "").strip()
                     lim_v = max(1, min(int(ta.get("limit") or 5), 10))
                     pk, matched = _norm_git_remote_key(c_dir, node_n)
-                    qs = urllib.parse.urlencode({"q": qv, "project_key": pk if matched else "", "node": node_n, "limit": str(lim_v), "record_hit": "1"})
+                    qs = urllib.parse.urlencode({"q": qv, "project_key": pk if matched else "", "node": node_n, "limit": str(lim_v), "mode": str(ta.get("mode") or "auto"), "record_hit": "1"})
                     try:
                         r_obj = _mem_http(hub_u, tok, "GET", "/api/memories?" + qs, timeout=8.0)
                         if not r_obj.get("ok"):
@@ -3352,10 +3354,12 @@ def memory_cli_main(argv):
                     sc = sc_in if (sc_in != "project" or matched) else "node"
                     sk = "" if sc == "global" else (pk if pk else node_n)
                     try:
-                        r_obj = _mem_http(hub_u, tok, "POST", "/api/memories", {"title": str(ta.get("title") or ""), "content": str(ta.get("content") or ""), "scope": sc, "scope_key": sk, "kind": str(ta.get("kind") or "gotcha"), "tags": str(ta.get("tags") or ""), "cwd": c_dir, "node_id": node_n, "tool": "mcp", "run_git": False})
+                        r_obj = _mem_http(hub_u, tok, "POST", "/api/memories", {"title": str(ta.get("title") or ""), "content": str(ta.get("content") or ""), "scope": sc, "scope_key": sk, "kind": str(ta.get("kind") or "gotcha"), "tags": str(ta.get("tags") or ""), "cwd": c_dir, "replaces_id": str(ta.get("replaces_id") or ""), "node_id": node_n, "tool": "mcp", "run_git": False})
                         ok_f = bool(r_obj.get("ok"))
                         if not ok_f:
                             txt = "Error: " + str(r_obj.get("error") or "propose failed")
+                        elif r_obj.get("suppressed"):
+                            txt = "Skipped: this conclusion was marked do-not-reingest by the user."
                         elif r_obj.get("deduped"):
                             txt = "Deduped: identical memory already exists."
                         elif (r_obj.get("item") or {}).get("status") == "active":
@@ -3378,7 +3382,15 @@ def memory_cli_main(argv):
                     try:
                         r_obj = _mem_http(hub_u, tok, "POST", "/api/memories/flag_stale", {"id": str(ta.get("id") or ""), "reason": str(ta.get("reason") or ""), "node_id": node_n, "tool": "mcp"}, timeout=8.0)
                         ok_f = bool(r_obj.get("ok"))
-                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "Flagged as stale." if ok_f else ("Error: " + str(r_obj.get("error") or "failed"))}], "isError": not ok_f}}
+                        if not ok_f:
+                            f_msg = "Error: " + str(r_obj.get("error") or "failed")
+                        elif r_obj.get("throttled"):
+                            f_msg = "Already flagged recently by same actor (cooldown active)."
+                        elif r_obj.get("quarantined"):
+                            f_msg = "Flagged as stale and auto-archived (quarantine threshold reached)."
+                        else:
+                            f_msg = "Flagged as stale (demoted in recall)."
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f_msg}], "isError": not ok_f}}
                     except Exception as exc:
                         resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "Error: {}".format(exc)}], "isError": True}}
                 else:
@@ -3402,7 +3414,14 @@ def memory_cli_main(argv):
             sys.stderr.write("Error: Hub unreachable (offline write queue disabled): {}\n".format(exc))
             return 1
         if res.get("ok"):
-            print("Deduped." if res.get("deduped") else "Submitted candidate (pending review).")
+            if res.get("suppressed"):
+                print("Skipped (marked do-not-reingest).")
+            elif res.get("deduped"):
+                print("Deduped.")
+            elif (res.get("item") or {}).get("status") == "active":
+                print("Saved and activated memory (id={}).".format((res.get("item") or {}).get("id", "")))
+            else:
+                print("Submitted candidate (pending review).")
             return 0
         sys.stderr.write("Error: {}\n".format(res.get("error")))
         return 1

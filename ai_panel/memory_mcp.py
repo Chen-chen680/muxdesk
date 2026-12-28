@@ -66,6 +66,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 },
                 "tags": {"type": "string", "description": "Optional comma-separated bilingual keywords"},
                 "cwd": {"type": "string", "description": "Optional working directory for project normalization and readable label"},
+                "replaces_id": {"type": "string", "description": "Optional old memory ID this new lesson supersedes (non-destructive hint for human 1-click replacement)"},
             },
             "required": ["content"],
         },
@@ -97,7 +98,7 @@ def handle_mcp_request(
     msg: Dict[str, Any],
     search_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
-    version: str = "0.3.15",
+    version: str = "0.3.16",
     get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
@@ -176,7 +177,9 @@ def handle_mcp_request(
                     req_id,
                     {"content": [{"type": "text", "text": "Error: {}".format(res.get("error") or "propose failed")}], "isError": True},
                 )
-            if res.get("deduped"):
+            if res.get("suppressed"):
+                msg_out = "Skipped: this conclusion was marked do-not-reingest by the user."
+            elif res.get("deduped"):
                 msg_out = "Deduped: identical memory already exists."
             elif (res.get("item") or {}).get("status") == "active":
                 msg_out = "Saved and activated memory (id={}).".format((res.get("item") or {}).get("id", ""))
@@ -204,7 +207,15 @@ def handle_mcp_request(
             except Exception as exc:
                 return _jrpc_ok(req_id, {"content": [{"type": "text", "text": "Error: {}".format(exc)}], "isError": True})
             ok_f = bool(res.get("ok"))
-            return _jrpc_ok(req_id, {"content": [{"type": "text", "text": "Flagged memory {} as stale/conflicting.".format(mid) if ok_f else ("Error: " + str(res.get("error") or "failed"))}], "isError": not ok_f})
+            if not ok_f:
+                f_msg = "Error: " + str(res.get("error") or "failed")
+            elif res.get("throttled"):
+                f_msg = "Memory {} was already flagged recently by the same actor (cooldown active).".format(mid)
+            elif res.get("quarantined"):
+                f_msg = "Flagged memory {} as stale and auto-archived it (quarantine threshold reached).".format(mid)
+            else:
+                f_msg = "Flagged memory {} as stale/conflicting (demoted in recall).".format(mid)
+            return _jrpc_ok(req_id, {"content": [{"type": "text", "text": f_msg}], "isError": not ok_f})
 
         return _jrpc_err(req_id, -32602, "Unknown tool: {}".format(name))
 
@@ -216,7 +227,7 @@ def serve_mcp_stdio(
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     in_stream: Optional[TextIO] = None,
     out_stream: Optional[TextIO] = None,
-    version: str = "0.3.15",
+    version: str = "0.3.16",
     get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> int:

@@ -882,7 +882,7 @@ class StateStore:
         """Optimistic-lock conditional UPDATE. Returns None if version mismatched."""
         allowed = {
             "scope", "scope_key", "kind", "title", "content", "tags_json",
-            "status", "pinned", "confidence", "content_hash", "updated_by",
+            "status", "pinned", "confidence", "source_ref_json", "content_hash", "updated_by",
             "superseded_by", "last_verified_at", "updated_at", "expires_at",
         }
         sets: List[str] = []

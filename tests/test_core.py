@@ -3674,7 +3674,218 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertNotIn('id="sendAutoMdPreview"', APP_HTML)
         self.assertNotIn('id="mlBcAutoMdPreview"', APP_HTML)
         self.assertNotIn(".md-auto-preview", APP_HTML)
-        for marker in ("is-md-live", "text-shadow: 0 0 .45px currentColor", "memApproveAllPending", "自动入库", "疑似过期"):
+        for marker in ("is-md-live", "text-shadow: 0 0 .45px currentColor", "memApproveAllPending", "自动入库", "疑似过期", "tabScrollStateMap", "forceTranscriptBottom", "setMdPreview(false, true)"):
+            self.assertIn(marker, APP_HTML)
+
+    def test_v0316_memory_p0_p1_p2_and_ux_fixes(self):
+        import io
+        import urllib.error
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from ai_panel import memory as mem_mod, memory_extract as mx, memory_mcp as mmcp
+        from ai_panel.web_static import APP_HTML
+
+        # 1) Tightened noise filter (P1-3)
+        self.assertTrue(mem_mod.is_volatile_noise("status", "当前服务临时端口 12345 已释放"))
+        self.assertTrue(mem_mod.is_volatile_noise("git", "当前改动暂未合并到主干"))
+        self.assertFalse(mem_mod.is_volatile_noise("docker proxy port", "Configure docker proxy on port 8888 for wheel installs"))
+
+        # 2) MCP replaces_id schema + quarantine/throttled wording
+        in_lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "memory_flag_stale", "arguments": {"id": "m1", "reason": "changed"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "memory_flag_stale", "arguments": {"id": "m1", "reason": "dup"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "memory_propose", "arguments": {"content": "suppressed note long enough"}}}),
+        ]
+        flag_calls = iter([{"ok": True, "quarantined": True}, {"ok": True, "throttled": True}])
+        out_buf = io.StringIO()
+        mmcp.serve_mcp_stdio(
+            search_fn=lambda a: {"ok": True, "context_block": ""},
+            propose_fn=lambda a: {"ok": True, "deduped": True, "suppressed": True},
+            flag_stale_fn=lambda a: next(flag_calls),
+            in_stream=io.StringIO("\n".join(in_lines) + "\n"),
+            out_stream=out_buf,
+            version="0.3.16",
+        )
+        resps = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+        prop_tool = [t for t in resps[0]["result"]["tools"] if t["name"] == "memory_propose"][0]
+        self.assertIn("replaces_id", prop_tool["inputSchema"]["properties"])
+        self.assertIn("auto-archived", resps[1]["result"]["content"][0]["text"])
+        self.assertIn("cooldown", resps[2]["result"]["content"][0]["text"])
+        self.assertIn("do-not-reingest", resps[3]["result"]["content"][0]["text"])
+
+        with tempfile.TemporaryDirectory() as td:
+            db_p = os.path.join(td, "state.db")
+            st = StateStore(db_p)
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg, st, Notifier(cfg, st))
+            srv = WebConsoleServer(
+                {"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")},
+                router, full_cfg=cfg,
+            )
+            srv.start()
+            base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+            b_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            c_op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
+
+            def req_j(op, method, path, body=None, hdrs=None):
+                h = dict(hdrs or {})
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                if data is not None:
+                    h["Content-Type"] = "application/json"
+                rq = urllib.request.Request(base + path, data=data, headers=h, method=method)
+                try:
+                    with op.open(rq, timeout=5) as rp:
+                        return rp.status, json.loads(rp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read().decode("utf-8"))
+
+            try:
+                bh = {"Authorization": "Bearer " + srv.agent_token}
+                ch = {"X-Requested-With": "ai-panel"}
+                self.assertEqual(req_j(c_op, "POST", "/api/auth/login", {"username": "admin", "password": "pw123"})[0], 200)
+
+                # 3) P0-1 cooldown + auto-quarantine to ARCHIVED + P0-2 verify/edit clear
+                _, c1 = req_j(b_op, "POST", "/api/memories", {
+                    "title": "old redis rule", "content": "always flush redis keys before running replay benchmark", "scope": "global",
+                }, hdrs=bh)
+                mid1 = c1["item"]["id"]
+                t0 = time.time()
+                _, f1 = srv.memory.flag_stale("admin", mid1, reason="first conflict", actor="agent:n1:mcp", now_ts=t0)
+                self.assertFalse(f1["quarantined"])
+                self.assertEqual(f1["item"]["source_ref"]["stale_flags"], 1)
+                # Same actor within 60s -> throttled!
+                _, f_thr = srv.memory.flag_stale("admin", mid1, reason="spam", actor="agent:n1:mcp", now_ts=t0 + 10)
+                self.assertTrue(f_thr["throttled"])
+                self.assertEqual(f_thr["item"]["source_ref"]["stale_flags"], 1)
+
+                # P0-2: verify clears stale_flags / stale_reason / stale_history
+                _, v_res = req_j(c_op, "POST", "/api/memories/update", {"id": mid1, "action": "verify", "version": f1["item"]["version"]}, hdrs=ch)
+                self.assertEqual(v_res["item"]["source_ref"].get("stale_flags"), None)
+
+                # Flag twice by distinct actors -> auto-archived (quarantined) and removed from recall!
+                _, f_a = srv.memory.flag_stale("admin", mid1, reason="r1", actor="agent:n1:mcp", now_ts=t0 + 100)
+                self.assertFalse(f_a["quarantined"])
+                rev_before_q = srv.memory.memories_rev
+                _, f_b = srv.memory.flag_stale("admin", mid1, reason="r2", actor="agent:n2:mcp", now_ts=t0 + 105)
+                self.assertTrue(f_b["quarantined"])
+                self.assertEqual(f_b["item"]["status"], "archived")
+                self.assertTrue(f_b["item"]["source_ref"]["quarantined"])
+                self.assertNotEqual(srv.memory.memories_rev, rev_before_q)
+                _, sr_q = req_j(b_op, "GET", "/api/memories?q=flush+redis+replay", hdrs=bh)
+                self.assertEqual([x["id"] for x in sr_q["items"]], [])
+
+                # Restore clears quarantined & stale metadata
+                _, r_res = req_j(c_op, "POST", "/api/memories/update", {"id": mid1, "action": "restore", "version": f_b["item"]["version"]}, hdrs=ch)
+                self.assertEqual(r_res["item"]["status"], "active")
+                self.assertFalse(r_res["item"]["source_ref"].get("quarantined"))
+
+                # Substantive edit clears stale flags
+                _, f_e = srv.memory.flag_stale("admin", mid1, reason="typo", actor="agent:n1:mcp", now_ts=t0 + 200)
+                _, e_res = req_j(c_op, "POST", "/api/memories/update", {
+                    "id": mid1, "version": f_e["item"]["version"], "title": "updated redis rule",
+                    "content": "only verify redis expiry before running replay benchmark",
+                }, hdrs=ch)
+                self.assertIsNone(e_res["item"]["source_ref"].get("stale_flags"))
+
+                # 4) P0-4 soft replaces_id (Bearer non-destructive replacement hint + recall boost)
+                _, c_new = req_j(b_op, "POST", "/api/memories", {
+                    "title": "updated redis rule v2", "content": "verify redis expiry and ttl before running replay benchmark",
+                    "scope": "global", "replaces_id": mid1,
+                }, hdrs=bh)
+                mid2 = c_new["item"]["id"]
+                self.assertEqual(c_new["item"]["source_ref"]["replaces_id"], mid1)
+                # Old item stays active until human approves supersede!
+                self.assertEqual(st.get_memory(mid1, "admin")["status"], "active")
+                _, sr_rep = req_j(b_op, "GET", "/api/memories?q=verify+redis+expiry+replay", hdrs=bh)
+                self.assertEqual(sr_rep["items"][0]["id"], mid2)
+                self.assertIn("已有更新候选", sr_rep["context_block"])
+
+                # 5) P1-1 Tombstone suppression (blocks Bearer re-ingest AND extract)
+                _, c_bad = req_j(b_op, "POST", "/api/memories", {
+                    "title": "wrong advice", "content": "bad conclusion that should never be reingested again", "scope": "global",
+                }, hdrs=bh)
+                code_sup, res_sup = req_j(c_op, "POST", "/api/memories/delete", {"id": c_bad["item"]["id"], "suppress": True}, hdrs=ch)
+                self.assertEqual(code_sup, 200)
+                self.assertTrue(res_sup["suppressed"])
+                _, c_retry = req_j(b_op, "POST", "/api/memories", {
+                    "title": "wrong advice", "content": "bad conclusion that should never be reingested again", "scope": "global",
+                }, hdrs=bh)
+                self.assertTrue(c_retry["suppressed"])
+                msgs_x = [{"role": "user", "text": "x" * 30}, {"role": "assistant", "text": "y" * 30}]
+                raw_sup = json.dumps([{"title": "wrong advice", "content": "bad conclusion that should never be reingested again", "scope": "global", "kind": "gotcha"}])
+                _, rx = mx.distill_messages(srv.memory, "admin", msgs_x, engine="auto", runner_fn=lambda e, p: (True, "claude", raw_sup))
+                self.assertEqual(rx["suppressed"], 1)
+                self.assertEqual(len(rx["created"]), 0)
+
+                # 6) P0-3 Web stats & filter chips
+                _, web_all = req_j(c_op, "GET", "/api/memories?status=active&limit=20")
+                self.assertGreaterEqual(web_all["recent_auto_count"], 1)
+                _, web_sup = req_j(c_op, "GET", "/api/memories?filter=suppressed")
+                self.assertEqual(len(web_sup["items"]), 1)
+
+                # 7) P1-2 Audit (duplicates + cold + unmatched_projects) & Bearer 403
+                self.assertEqual(req_j(b_op, "GET", "/api/memories/audit", hdrs=bh)[0], 403)
+                _, cold_m = srv.memory.create("admin", {
+                    "title": "ancient node note", "content": "very old unused node scoped memory note here", "scope": "node", "scope_key": "node:local:abcd1234",
+                }, is_bearer=False, actor="web:admin")
+                with st._lock:
+                    old_ts = time.time() - 75.0 * 86400.0
+                    st._conn.execute("UPDATE memories SET last_verified_at=?, updated_at=?, hit_count=0 WHERE id=?", (old_ts, old_ts, cold_m["item"]["id"]))
+                    st._conn.commit()
+                srv.memory._bump_rev()
+                _, aud = req_j(c_op, "GET", "/api/memories/audit")
+                self.assertTrue(aud["ok"])
+                self.assertGreaterEqual(len(aud["duplicates"]), 1)
+                self.assertTrue(any(x["id"] == cold_m["item"]["id"] for x in aud["cold"]))
+                self.assertTrue(any(x["id"] == cold_m["item"]["id"] for x in aud["unmatched_projects"]))
+
+                # 8) P1-4 Synthetic 100-item precision benchmark (no irrelevant recall pollution)
+                for i in range(100):
+                    srv.memory.create("admin", {
+                        "title": "filler topic {}".format(i),
+                        "content": "generic unrelated engineering note number {} about subsystem alpha{}".format(i, i),
+                        "scope": "global",
+                    }, is_bearer=False, actor="bench")
+                _, bench_hit = req_j(b_op, "GET", "/api/memories?q=verify+redis+expiry+ttl", hdrs=bh)
+                self.assertTrue(any("redis" in x["title"].lower() for x in bench_hit["items"]))
+                self.assertFalse(any("filler topic" in x["title"].lower() for x in bench_hit["items"]))
+                _, bench_miss = req_j(b_op, "GET", "/api/memories?q=kubernetes+helm+ingress+certmanager", hdrs=bh)
+                self.assertEqual(bench_miss["items"], [])
+
+                # 9) P2-2 Doctor report & P2-3 project_alias endpoint
+                fake_home = os.path.join(td, "home")
+                os.makedirs(os.path.join(fake_home, ".codex"))
+                os.makedirs(os.path.join(fake_home, ".claude"))
+                with open(os.path.join(fake_home, ".codex", "AGENTS.md"), "w", encoding="utf-8") as f:
+                    f.write("<!-- muxdesk:memory-guide:start -->\n不会自动生效\n<!-- muxdesk:memory-guide:end -->\n")
+                with open(os.path.join(fake_home, ".claude", "CLAUDE.md"), "w", encoding="utf-8") as f:
+                    f.write("<!-- muxdesk:memory-guide:start -->\n默认自动入库 memory_get memory_flag_stale\n<!-- muxdesk:memory-guide:end -->\n")
+                dr = mem_mod.doctor_report(
+                    home_dir=fake_home, db_path=db_p,
+                    hub_nodes=[{"node_id": "n-old", "version": "0.3.4", "online": True}],
+                    min_version="0.3.16",
+                )
+                g_map = {g["tool"]: g["status"] for g in dr["guides"]}
+                self.assertEqual(g_map["codex"], "outdated")
+                self.assertEqual(g_map["claude"], "ok")
+                self.assertEqual(g_map["agy"], "missing")
+                self.assertTrue(dr["nodes"][0]["outdated"])
+
+                self.assertEqual(req_j(b_op, "GET", "/api/memories/doctor", hdrs=bh)[0], 403)
+                self.assertEqual(req_j(b_op, "POST", "/api/memories/project_alias", {"path": "/x", "alias": "a"}, hdrs=bh)[0], 403)
+                with mock.patch("ai_panel.config.save_config"):
+                    code_al, res_al = req_j(c_op, "POST", "/api/memories/project_alias", {"path": "/tmp/demo-proj", "alias": "demo"}, hdrs=ch)
+                self.assertEqual(code_al, 200)
+                self.assertEqual(res_al["project_aliases"]["/tmp/demo-proj"], "demo")
+            finally:
+                srv.stop()
+                st.close()
+
+        # 10) Frontend markers for P0/P1/P2
+        for marker in ("memStatsBar", "memChipFilters", "memOpenAudit", "memOpenDoctor", "memSuppress", "memSupersedeOld", "归档禁重记", "已自动隔离", "禁止重入库"):
             self.assertIn(marker, APP_HTML)
 
 

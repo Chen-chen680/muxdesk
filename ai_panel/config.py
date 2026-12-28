@@ -133,6 +133,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "memory": {
         "require_approval": False,
+        "stale_quarantine_threshold": 2,
+        "stale_cooldown_sec": 60,
         "project_aliases": {},
     },
     "session_aliases": {},
@@ -204,3 +206,18 @@ def load_config(path: str = "") -> Dict[str, Any]:
         cfg["http"]["auth_token"] = env_token
 
     return cfg
+
+
+def save_config(cfg: Dict[str, Any], path: str = "") -> str:
+    """Atomically persist config dict with 0600 permissions."""
+    cfg_path = path or get_config_path()
+    os.makedirs(os.path.dirname(cfg_path) or ".", exist_ok=True)
+    tmp_path = cfg_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_path, cfg_path)
+    return cfg_path

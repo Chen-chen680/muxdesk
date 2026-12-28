@@ -11,6 +11,8 @@ let displayMode = 'wrap', lastPaneCols = 0, lastPlainTail = '';
 let currentAltScreen = false, currentScrolledHint = false;
 let wheelLock = false, keypadOpen = false;
 let tailReqSeq = 0, tailBusy = false, lastRenderedTailKey = '', lastRenderedTailHtml = '', forceTailBottom = false;
+let forceTranscriptBottom = false;
+const tabScrollStateMap = {};
 let transcriptReqSeq = 0, transcriptBusy = false, lastTranscriptKey = '', lastTranscriptSig = '', lastEventsSig = '';
 let optimisticMsg = null, fastPollUntil = 0, pollTimer = null, actDetailsOpen = false;
 let queueItemsAll = [], pendingQueueItems = [], queueScope = 'all', lastQueueSig = '';

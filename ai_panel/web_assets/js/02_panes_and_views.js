@@ -904,6 +904,10 @@ function selectPane(key) {
   }
   selectedKey = key;
   if (window.innerWidth <= 860) {
+    const actEl = document.activeElement;
+    if (actEl && (actEl.tagName === 'INPUT' || actEl.tagName === 'TEXTAREA') && typeof actEl.blur === 'function') {
+      try { actEl.blur(); } catch (_) {}
+    }
     const wasDetail = document.body.classList.contains('mobile-detail');
     document.body.classList.add('mobile-detail');
     if (!wasDetail && typeof mobPushLayer === 'function') mobPushLayer('detail');
@@ -924,7 +928,7 @@ function selectPane(key) {
     tailReqSeq++; tailBusy = false;
     transcriptReqSeq++; transcriptBusy = false;
     ipProbeSeq++; ipProbeTs = 0;
-    forceTailBottom = true; lastRenderedTailKey = ''; lastRenderedTailHtml = '';
+    forceTailBottom = true; forceTranscriptBottom = false; lastRenderedTailKey = ''; lastRenderedTailHtml = '';
     lastPlainTail = ''; lastPaneCols = 0;
     lastTranscriptKey = ''; lastTranscriptSig = ''; lastEventsSig = ''; activeDiffFile = ''; lastGitDiffText = '';
     histIdx = -1; histDraft = ''; histItems = [];
@@ -945,7 +949,7 @@ function selectPane(key) {
     const ta = document.getElementById('sendText');
     if (ta) {
       ta.value = loadComposerDraft(key);
-      if (typeof setMdPreview === 'function') setMdPreview(false);
+      if (typeof setMdPreview === 'function') setMdPreview(false, true);
       if (typeof autoSizeComposer === 'function') autoSizeComposer();
       if (typeof syncPasteChips === 'function') syncPasteChips(key, ta, 'sendPasteStrip');
     }
@@ -1005,6 +1009,17 @@ function updateDetailHeader() {
 }
 
 function switchTab(tab, fromSelect) {
+  const prevTab = activeTab;
+  const viewerEl = document.getElementById('viewerArea');
+  // Preserve per-pane scroll state per tab because transcript/tail share #viewerArea
+  // (otherwise switching to a shorter terminal clamps scrollTop into ancient chat history).
+  if (!fromSelect && selectedKey && viewerEl && prevTab !== tab && (prevTab === 'transcript' || prevTab === 'tail')) {
+    if (!tabScrollStateMap[selectedKey]) tabScrollStateMap[selectedKey] = {};
+    tabScrollStateMap[selectedKey][prevTab] = {
+      top: viewerEl.scrollTop,
+      atBottom: isViewerNearBottom(),
+    };
+  }
   activeTab = tab;
   document.querySelectorAll('.tab').forEach(el => el.classList.toggle('active', el.dataset.tab === tab));
   document.getElementById('transcriptBox').style.display = tab === 'transcript' ? 'flex' : 'none';
@@ -1020,11 +1035,30 @@ function switchTab(tab, fromSelect) {
   const tsb = document.getElementById('termSearchBar');
   if (tsb && tab !== 'tail') tsb.classList.remove('open');
   else if (tsb && tab === 'tail' && termSearchOpen) tsb.classList.add('open');
-  document.getElementById('viewerArea').classList.toggle('term-mode', tab === 'tail');
+  if (viewerEl) viewerEl.classList.toggle('term-mode', tab === 'tail');
   const ipCard = document.getElementById('interactivePromptCard');
   if (ipCard) {
     const showIp = (tab === 'transcript' || tab === 'tail') && !!(currentInteractivePrompt && currentInteractiveKey === selectedKey);
     ipCard.classList.toggle('open', showIp);
+  }
+  if (!fromSelect && viewerEl && prevTab !== tab && (tab === 'transcript' || tab === 'tail') && pendingJumpIdx === null) {
+    const saved = (selectedKey && tabScrollStateMap[selectedKey]) ? tabScrollStateMap[selectedKey][tab] : null;
+    if (!saved || saved.atBottom) {
+      if (tab === 'transcript') forceTranscriptBottom = true;
+      else forceTailBottom = true;
+      viewerEl.scrollTop = viewerEl.scrollHeight;
+      requestAnimationFrame(() => {
+        if (activeTab === tab && viewerEl && (tab === 'transcript' ? forceTranscriptBottom : forceTailBottom)) {
+          viewerEl.scrollTop = viewerEl.scrollHeight;
+        }
+      });
+    } else {
+      const targetTop = saved.top;
+      viewerEl.scrollTop = targetTop;
+      requestAnimationFrame(() => {
+        if (activeTab === tab && viewerEl) viewerEl.scrollTop = targetTop;
+      });
+    }
   }
   if (!fromSelect && tab === 'tail') toggleKeypad(true);
   if (typeof syncBtwBanner === 'function') syncBtwBanner();
@@ -1344,7 +1378,15 @@ async function fetchTranscript(manual) {
     if (seq === transcriptReqSeq) transcriptBusy = false;
   }
   if (!data || seq !== transcriptReqSeq || selectedKey !== key) return;
-  if (data.ok && data.unchanged) return;
+  if (data.ok && data.unchanged) {
+    if (forceTranscriptBottom) {
+      forceTranscriptBottom = false;
+      v.scrollTop = v.scrollHeight;
+      markCurrentTranscriptRead();
+      updateJumpPill();
+    }
+    return;
+  }
   if (data.ok && data.sig) lastTranscriptServerSigMap[key] = data.sig;
   if (!data.ok) { renderInteractivePrompt(null, key); box.innerHTML = `<div class="empty">${esc(data.error||'读取失败')}</div>`; return; }
   const msgs = data.messages || [];
@@ -1457,7 +1499,15 @@ async function fetchTranscript(manual) {
   const qSig = qItems.map(it => `${it.id}:${(it.text||'').length}:${(it.text||'').slice(0,24)}`).join('|');
   const tokSig = tok ? `${tok.input||0}/${tok.output||0}/${tok.cache||0}` : '';
   const sig = `${key}|${p.status}|${data.source_file||''}|${msgs.length}|${lastMsg?(lastMsg.text||'').length:0}|${lastMsg?(lastMsg.tools||[]).length:0}|${actSig}|${lsSig}|${optSig}|${qSig}|${meta.model||''}|${tokSig}`;
-  if (!manual && !isNew && sig === lastTranscriptSig) return;
+  if (!manual && !isNew && sig === lastTranscriptSig) {
+    if (forceTranscriptBottom) {
+      forceTranscriptBottom = false;
+      v.scrollTop = v.scrollHeight;
+      markCurrentTranscriptRead();
+      updateJumpPill();
+    }
+    return;
+  }
 
   const prevDet = box.querySelector('details.activity-line');
   if (prevDet) actDetailsOpen = !!prevDet.open;
@@ -1469,7 +1519,7 @@ async function fetchTranscript(manual) {
   });
   const wasNearBottom = isViewerNearBottom(), prevScrollTop = v.scrollTop;
   let anchorSig = '', anchorDelta = 0;
-  if (!isNew && !wasNearBottom) {
+  if (!isNew && !forceTranscriptBottom && !wasNearBottom) {
     const _cardsEl = box.querySelectorAll(':scope > .msg-card[data-msig]');
     for (let _ai = 0; _ai < _cardsEl.length; _ai++) {
       const _el = _cardsEl[_ai];
@@ -1634,15 +1684,18 @@ async function fetchTranscript(manual) {
   if (pendingJumpIdx !== null) {
     const targetIdx = pendingJumpIdx;
     pendingJumpIdx = null;
+    forceTranscriptBottom = false;
     requestAnimationFrame(() => scrollToPromptNode(targetIdx));
   } else if (isNew && pendingReadAnchor > 0 && pendingReadAnchor < msgs.length) {
     const divEl = document.getElementById('unreadDivider');
     pendingReadAnchor = 0;
+    forceTranscriptBottom = false;
     if (divEl) requestAnimationFrame(() => divEl.scrollIntoView({ block: 'start' }));
     else v.scrollTop = v.scrollHeight;
-  } else if (isNew || (optActive && optimisticMsg.ts !== window._lastScrolledOptTs) || (document.getElementById('autoScroll').checked && wasNearBottom)) {
+  } else if (isNew || forceTranscriptBottom || (optActive && optimisticMsg.ts !== window._lastScrolledOptTs) || (document.getElementById('autoScroll').checked && wasNearBottom)) {
     if (optActive) window._lastScrolledOptTs = optimisticMsg.ts;
     pendingReadAnchor = 0;
+    forceTranscriptBottom = false;
     v.scrollTop = v.scrollHeight;
     markCurrentTranscriptRead();
   } else if (anchorSig) {
@@ -1706,6 +1759,7 @@ function jumpToPrompt(idx) {
   const p = currentPane(); if (!p) return;
   activePromptIdx = idx;
   forceTailBottom = false;
+  forceTranscriptBottom = false;
   renderPromptOutlineActive();
   if (window.innerWidth <= 860) {
     if (rightPanelOpen) closeRightPanel();
@@ -1726,6 +1780,7 @@ function scrollToPromptNode(idx) {
   const el = document.getElementById('umsg_' + idx);
   if (!el) return;
   forceTailBottom = false;
+  forceTranscriptBottom = false;
   activePromptIdx = idx;
   renderPromptOutlineActive();
   el.scrollIntoView({ behavior: 'smooth', block: 'start' });

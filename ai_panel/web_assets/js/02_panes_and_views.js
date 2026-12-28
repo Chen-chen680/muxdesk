@@ -2756,7 +2756,7 @@ function kuAutoSaveDraft() {
   if (!kuEditorState.open || !kuEditorState.docId) return;
   const key = _kuDraftKey(kuEditorState.docId, kuEditorState.mode);
   const ta = document.getElementById('rpKuTextarea');
-  const text = ta ? ta.value : '';
+  const text = (typeof kuStudioGetMd === 'function' && kuEditorState.tab === 'doc') ? kuStudioGetMd() : (ta ? ta.value : '');
   const shouldKeep = kuEditorState.mode === 'append' ? text.trim().length > 0 : text !== kuEditorState.baseText;
   try {
     if (!shouldKeep) {
@@ -2787,12 +2787,20 @@ function kuRestoreLocalDraft() {
   if (ta) ta.value = pd.text;
   if (kuEditorState.mode === 'append') kuEditorState.appendDraft = pd.text;
   else kuEditorState.coverDraft = pd.text;
+  if (typeof kuStudioRenderFromMd === 'function') {
+    kuStudioRenderFromMd(pd.text);
+    kuStudioResetHistory(pd.text);
+    if (typeof kuStudioState !== 'undefined') kuStudioState.docDirty = true;
+  }
   kuEditorState.pendingDraft = null;
   kuEditorState.noticeMsg = '已恢复本地未保存草稿';
   kuEditorState.noticeCls = 'ok';
   onKuEditorInput();
   _syncKuEditorUI();
-  if (ta) ta.focus();
+  if (kuEditorState.tab === 'doc') {
+    const cv = document.getElementById('rpKuCanvas');
+    if (cv) cv.focus();
+  } else if (ta) ta.focus();
 }
 function kuDiscardLocalDraft() {
   kuEditorState.pendingDraft = null;
@@ -2902,7 +2910,7 @@ function kuRenderDiffHtml(oldText, newText) {
 }
 function _kuDiffTargetText() {
   const ta = document.getElementById('rpKuTextarea');
-  const val = ta ? ta.value : '';
+  const val = (typeof kuStudioGetMd === 'function' && kuEditorState.tab === 'doc') ? kuStudioGetMd() : (ta ? ta.value : '');
   if (kuEditorState.mode === 'append') {
     if (!val.trim()) return kuEditorState.baseText || '';
     return kuEditorState.baseText ? (kuEditorState.baseText + '\n\n' + val) : val;
@@ -2960,9 +2968,14 @@ function toggleKuZenMode(force) {
     if (window.innerWidth >= 1100 && !kuEditorState.tocOpen) kuEditorState.tocOpen = true;
   }
   _syncKuEditorUI();
-  const ta = document.getElementById('rpKuTextarea');
-  if (ta && (kuEditorState.tab === 'edit' || kuEditorState.tab === 'split')) {
-    setTimeout(() => { if (kuEditorState.open) ta.focus(); }, 20);
+  if (kuEditorState.tab === 'doc') {
+    const cv = document.getElementById('rpKuCanvas');
+    if (cv) setTimeout(() => { if (kuEditorState.open) cv.focus(); }, 20);
+  } else {
+    const ta = document.getElementById('rpKuTextarea');
+    if (ta && (kuEditorState.tab === 'edit' || kuEditorState.tab === 'split')) {
+      setTimeout(() => { if (kuEditorState.open) ta.focus(); }, 20);
+    }
   }
 }
 function kuSyncScroll(src) {
@@ -3104,18 +3117,33 @@ function toggleKuFindBar(force) {
   if (kuEditorState.findOpen) {
     const inp = document.getElementById('rpKuFindInp');
     const ta = document.getElementById('rpKuTextarea');
-    if (inp && ta) {
-      const sel = String(ta.value || '').slice(ta.selectionStart || 0, ta.selectionEnd || 0);
+    if (inp) {
+      let sel = '';
+      if (kuEditorState.tab === 'doc') {
+        const ws = window.getSelection();
+        if (ws && !ws.isCollapsed) sel = ws.toString();
+      } else if (ta) {
+        sel = String(ta.value || '').slice(ta.selectionStart || 0, ta.selectionEnd || 0);
+      }
       if (sel && sel.length <= 80 && !sel.includes('\n')) inp.value = sel;
       kuUpdateFind(true);
       setTimeout(() => { inp.focus(); inp.select(); }, 15);
     }
   } else {
-    const ta = document.getElementById('rpKuTextarea');
-    if (ta && (kuEditorState.tab === 'edit' || kuEditorState.tab === 'split')) ta.focus();
+    if (kuEditorState.tab === 'doc') {
+      const cv = document.getElementById('rpKuCanvas');
+      if (cv) cv.focus();
+    } else {
+      const ta = document.getElementById('rpKuTextarea');
+      if (ta && (kuEditorState.tab === 'edit' || kuEditorState.tab === 'split')) ta.focus();
+    }
   }
 }
 function kuUpdateFind(keepPos) {
+  if (kuEditorState.tab === 'doc' && typeof kuStudioDocUpdateFind === 'function') {
+    kuStudioDocUpdateFind();
+    return;
+  }
   const inp = document.getElementById('rpKuFindInp');
   const cntEl = document.getElementById('rpKuFindCnt');
   const ta = document.getElementById('rpKuTextarea');
@@ -3149,6 +3177,10 @@ function kuUpdateFind(keepPos) {
   if (ta) _kuScrollTaToPos(ta, matches[kuEditorState.findIdx]);
 }
 function kuStepFind(dir) {
+  if (kuEditorState.tab === 'doc' && typeof kuStudioDocStepFind === 'function') {
+    kuStudioDocStepFind(dir);
+    return;
+  }
   const inp = document.getElementById('rpKuFindInp');
   const ta = document.getElementById('rpKuTextarea');
   const cntEl = document.getElementById('rpKuFindCnt');
@@ -3172,6 +3204,10 @@ function kuOnFindKey(ev) {
   }
 }
 function kuReplaceOne() {
+  if (kuEditorState.tab === 'doc' && typeof kuStudioDocReplaceOne === 'function') {
+    kuStudioDocReplaceOne();
+    return;
+  }
   const inp = document.getElementById('rpKuFindInp');
   const repInp = document.getElementById('rpKuRepInp');
   const ta = document.getElementById('rpKuTextarea');
@@ -3190,6 +3226,10 @@ function kuReplaceOne() {
   kuUpdateFind(true);
 }
 function kuReplaceAll() {
+  if (kuEditorState.tab === 'doc' && typeof kuStudioDocReplaceAll === 'function') {
+    kuStudioDocReplaceAll();
+    return;
+  }
   const inp = document.getElementById('rpKuFindInp');
   const repInp = document.getElementById('rpKuRepInp');
   const ta = document.getElementById('rpKuTextarea');
@@ -3207,6 +3247,8 @@ function kuReplaceAll() {
 }
 function _hideKuEditorUI() {
   _kuClearTimers();
+  if (typeof kuStudioHideOverlays === 'function') kuStudioHideOverlays();
+  if (typeof kuCloseInsertModal === 'function') kuCloseInsertModal();
   kuEditorState.open = false;
   kuEditorState.dirty = false;
   kuEditorState.zen = false;
@@ -3229,6 +3271,7 @@ function _syncKuEditorUI() {
   const titleBadge = document.getElementById('rpKuEditTitleBadge');
   const bApp = document.getElementById('rpKuModeAppend');
   const bCov = document.getElementById('rpKuModeCover');
+  const bDoc = document.getElementById('rpKuTabDoc');
   const bEdit = document.getElementById('rpKuTabEdit');
   const bSplit = document.getElementById('rpKuTabSplit');
   const bPrev = document.getElementById('rpKuTabPrev');
@@ -3241,6 +3284,7 @@ function _syncKuEditorUI() {
   const ws = document.getElementById('rpKuWorkspace');
   const verEl = document.getElementById('rpKuEditVer');
   const nEl = document.getElementById('rpKuEditNotice');
+  const docSc = document.getElementById('rpKuDocScroll');
   const ta = document.getElementById('rpKuTextarea');
   const pv = document.getElementById('rpKuPreview');
   const df = document.getElementById('rpKuDiff');
@@ -3257,6 +3301,7 @@ function _syncKuEditorUI() {
     bCov.disabled = !kuEditorState.coverAllowed;
     bCov.title = kuEditorState.coverAllowed ? '直接基于源文档全文编辑并保存（校验版本防覆盖）' : (kuEditorState.richWarning || '此文档已禁用全文覆盖');
   }
+  if (bDoc) bDoc.classList.toggle('btn-active', kuEditorState.tab === 'doc');
   if (bEdit) bEdit.classList.toggle('btn-active', kuEditorState.tab === 'edit');
   if (bSplit) bSplit.classList.toggle('btn-active', kuEditorState.tab === 'split');
   if (bPrev) bPrev.classList.toggle('btn-active', kuEditorState.tab === 'preview');
@@ -3270,7 +3315,10 @@ function _syncKuEditorUI() {
   if (findBar) findBar.style.display = kuEditorState.findOpen ? 'flex' : 'none';
   if (tocPanel) {
     tocPanel.style.display = kuEditorState.tocOpen ? 'flex' : 'none';
-    if (kuEditorState.tocOpen && ta) kuBuildToc(ta.value);
+    if (kuEditorState.tocOpen) {
+      if (typeof kuStudioBuildToc === 'function') kuStudioBuildToc();
+      else if (ta) kuBuildToc(ta.value);
+    }
   }
   if (ws) ws.dataset.view = kuEditorState.tab;
   if (verEl) verEl.textContent = (kuEditorState.version !== null && kuEditorState.version !== undefined && kuEditorState.version !== '') ? `v${kuEditorState.version}` : '';
@@ -3291,9 +3339,11 @@ function _syncKuEditorUI() {
       nEl.innerHTML = `<span>${esc(msg)}</span>${btns.length ? `<span class="row" style="gap:5px;flex:0 0 auto">${btns.join('')}</span>` : ''}`;
     } else nEl.style.display = 'none';
   }
+  const showDoc = kuEditorState.tab === 'doc';
   const showTa = kuEditorState.tab === 'edit' || kuEditorState.tab === 'split';
   const showPv = kuEditorState.tab === 'split' || kuEditorState.tab === 'preview';
   const showDf = kuEditorState.tab === 'diff';
+  if (docSc) docSc.style.display = showDoc ? 'block' : 'none';
   if (ta) ta.style.display = showTa ? 'block' : 'none';
   if (pv) {
     pv.style.display = showPv ? 'block' : 'none';
@@ -3303,7 +3353,10 @@ function _syncKuEditorUI() {
     df.style.display = showDf ? 'block' : 'none';
     if (showDf) df.innerHTML = kuRenderDiffHtml(kuEditorState.baseText, _kuDiffTargetText());
   }
-  if (ta) _kuUpdateStats(ta.value);
+  if (!showDoc && typeof kuStudioHideOverlays === 'function') kuStudioHideOverlays();
+  if (typeof kuStudioUpdateHistoryBtns === 'function') kuStudioUpdateHistoryBtns();
+  const curMd = (typeof kuStudioGetMd === 'function' && showDoc) ? kuStudioGetMd() : (ta ? ta.value : '');
+  _kuUpdateStats(curMd);
   if (stEl) {
     stEl.className = 'rp-ku-status' + (kuEditorState.dirty ? ' dirty' : '');
     stEl.textContent = kuEditorState.busy ? '保存中…' : (!kuEditorState.canEdit ? '只读（无编辑权限）' : (kuEditorState.dirty ? '有未保存改动' : '无未保存改动'));
@@ -3322,7 +3375,7 @@ async function openKuEditor() {
   kuEditorState = {
     open: true,
     mode: initMode,
-    tab: 'edit',
+    tab: 'doc',
     dirty: false,
     busy: false,
     zen: false,
@@ -3351,8 +3404,17 @@ async function openKuEditor() {
   };
   const ta = document.getElementById('rpKuTextarea');
   if (ta) ta.value = initText;
+  if (typeof kuStudioRenderFromMd === 'function') {
+    kuStudioRenderFromMd(initText);
+    kuStudioResetHistory(initText);
+  }
   _syncKuEditorUI();
-  setTimeout(() => { if (ta && kuEditorState.open) ta.focus(); }, 25);
+  setTimeout(() => {
+    if (!kuEditorState.open) return;
+    const cv = document.getElementById('rpKuCanvas');
+    if (kuEditorState.tab === 'doc' && cv) cv.focus();
+    else if (ta) ta.focus();
+  }, 25);
   // Best-effort edit permission probe (never blocks editing on unknown responses).
   const d = await apiGet(`/api/ku_doc?action=perm&doc_id=${encodeURIComponent(kuEditorState.docId)}`);
   if (kuEditorState.open && d && d.ok && d.can_edit === false) {
@@ -3370,10 +3432,9 @@ function closeKuEditor(force) {
 function setKuEditMode(mode) {
   if (mode === 'cover' && !kuEditorState.coverAllowed) { toast(kuEditorState.richWarning || '已禁用全文覆盖', true); return; }
   const ta = document.getElementById('rpKuTextarea');
-  if (ta) {
-    if (kuEditorState.mode === 'append') kuEditorState.appendDraft = ta.value;
-    else kuEditorState.coverDraft = ta.value;
-  }
+  const curVal = (typeof kuStudioGetMd === 'function' && kuEditorState.tab === 'doc') ? kuStudioGetMd() : (ta ? ta.value : '');
+  if (kuEditorState.mode === 'append') kuEditorState.appendDraft = curVal;
+  else kuEditorState.coverDraft = curVal;
   kuEditorState.mode = mode === 'cover' ? 'cover' : 'append';
   kuEditorState.noticeMsg = '';
   kuEditorState.noticeCls = '';
@@ -3381,17 +3442,40 @@ function setKuEditMode(mode) {
   const saved = _kuLoadLocalDraft(kuEditorState.docId, kuEditorState.mode);
   kuEditorState.pendingDraft = (saved && saved.text !== targetVal && (kuEditorState.mode === 'cover' || saved.text.trim().length > 0)) ? saved : null;
   if (ta) ta.value = targetVal;
-  onKuEditorInput();
+  if (typeof kuStudioRenderFromMd === 'function') {
+    kuStudioRenderFromMd(targetVal);
+    kuStudioResetHistory(targetVal);
+  }
+  kuEditorState.dirty = kuEditorState.mode === 'append' ? targetVal.trim().length > 0 : targetVal !== kuEditorState.baseText;
   _syncKuEditorUI();
 }
 function setKuEditTab(tab) {
-  const valid = (tab === 'split' || tab === 'preview' || tab === 'diff') ? tab : 'edit';
-  kuEditorState.tab = valid;
-  _syncKuEditorUI();
+  const prevTab = kuEditorState.tab;
+  const valid = (tab === 'doc' || tab === 'split' || tab === 'preview' || tab === 'diff') ? tab : 'edit';
   const ta = document.getElementById('rpKuTextarea');
-  if (ta && (valid === 'edit' || valid === 'split')) {
-    setTimeout(() => { if (kuEditorState.open) ta.focus(); }, 15);
+  if (prevTab === 'doc' && valid !== 'doc' && typeof kuStudioGetMd === 'function') {
+    const md = kuStudioGetMd();
+    if (ta) ta.value = md;
+    if (kuEditorState.mode === 'append') kuEditorState.appendDraft = md;
+    else kuEditorState.coverDraft = md;
+    if (typeof kuStudioHideOverlays === 'function') kuStudioHideOverlays();
   }
+  kuEditorState.tab = valid;
+  if (valid === 'doc' && prevTab !== 'doc' && typeof kuStudioRenderFromMd === 'function') {
+    const src = ta ? ta.value : (kuEditorState.mode === 'append' ? kuEditorState.appendDraft : kuEditorState.coverDraft);
+    kuStudioRenderFromMd(src || '');
+    kuStudioResetHistory(src || '');
+  }
+  _syncKuEditorUI();
+  setTimeout(() => {
+    if (!kuEditorState.open) return;
+    if (valid === 'doc') {
+      const cv = document.getElementById('rpKuCanvas');
+      if (cv) cv.focus();
+    } else if (ta && (valid === 'edit' || valid === 'split')) {
+      ta.focus();
+    }
+  }, 15);
 }
 function onKuEditorInput() {
   const ta = document.getElementById('rpKuTextarea');
@@ -3468,6 +3552,10 @@ async function reloadKuEditorDoc() {
   if (kuEditorState.mode === 'cover') {
     const ta = document.getElementById('rpKuTextarea');
     if (ta) ta.value = kuEditorState.coverDraft;
+    if (typeof kuStudioRenderFromMd === 'function') {
+      kuStudioRenderFromMd(kuEditorState.coverDraft);
+      kuStudioResetHistory(kuEditorState.coverDraft);
+    }
     kuEditorState.dirty = false;
     kuClearLocalDraft('cover');
   }
@@ -3481,8 +3569,13 @@ async function reloadKuEditorDoc() {
 async function saveKuDoc(publish) {
   if (kuEditorState.busy || !kuEditorState.canEdit) return;
   const ta = document.getElementById('rpKuTextarea');
-  const md = ta ? ta.value : '';
-  if (!md.trim()) { toast('请输入要保存的 Markdown 内容', true); if (ta) ta.focus(); return; }
+  const md = (typeof kuStudioGetMd === 'function' && kuEditorState.tab === 'doc') ? kuStudioGetMd() : (ta ? ta.value : '');
+  if (!md.trim()) {
+    toast('请输入要保存的 Markdown 内容', true);
+    if (kuEditorState.tab === 'doc') { const cv = document.getElementById('rpKuCanvas'); if (cv) cv.focus(); }
+    else if (ta) ta.focus();
+    return;
+  }
   if (kuEditorState.mode === 'cover') {
     const msg = publish
       ? '确定用当前编辑器全文覆盖线上文档并立即发布吗？（建议先确认未误删原有组件/图片）'
@@ -3739,15 +3832,19 @@ const _RP_W_KEY = 'aip_rp_w_v1';
 let curRightPanelW = (function(){
   try {
     const v = parseInt(localStorage.getItem(_RP_W_KEY) || '', 10);
-    return (!isNaN(v) && v >= 260 && v <= 980) ? v : 380;
+    return (!isNaN(v) && v >= 260 && v <= 1400) ? v : 380;
   } catch (_) { return 380; }
 })();
+let _rpDragCleanup = null;
+let _rpLastDragAt = 0;
 function applyRightPanelWidth(w) {
-  const maxW = Math.max(360, Math.round(window.innerWidth * 0.72));
+  const maxW = Math.min(1200, Math.max(360, Math.round(window.innerWidth * 0.72)));
   curRightPanelW = Math.max(260, Math.min(maxW, Math.round(Number(w) || 380)));
   document.documentElement.style.setProperty('--rp-w', curRightPanelW + 'px');
 }
-function resetRightPanelWidth() {
+function resetRightPanelWidth(ev) {
+  if (Date.now() - _rpLastDragAt < 350) return;
+  if (ev) { ev.preventDefault(); ev.stopPropagation(); }
   rightPanelWide = false;
   applyRightPanelWidth(380);
   try { localStorage.removeItem(_RP_W_KEY); } catch (_) {}
@@ -3761,25 +3858,54 @@ applyRightPanelWidth(curRightPanelW);
   handle.title = '拖动调整右侧面板宽度（双击恢复默认）';
   handle.addEventListener('dblclick', resetRightPanelWidth);
   handle.addEventListener('mousedown', (e) => {
+    if (!e || (typeof e.button === 'number' && e.button !== 0)) return;
+    if (_rpDragCleanup) _rpDragCleanup();
     e.preventDefault();
-    const startX = e.clientX, startW = panel.getBoundingClientRect().width;
+    e.stopPropagation();
+    const startX = e.clientX;
+    const rectW = Math.round(panel.getBoundingClientRect().width);
+    const startW = rectW > 0 ? rectW : curRightPanelW;
     if (rightPanelWide) {
-      rightPanelWide = false;
       applyRightPanelWidth(startW);
+      rightPanelWide = false;
       _syncRightPanelClasses();
     }
+    let moved = false, raf = 0, lastX = startX;
     document.body.classList.add('rp-resizing');
-    const onMove = (mv) => {
-      applyRightPanelWidth(startW + (startX - mv.clientX));
+    const commit = () => {
+      raf = 0;
+      applyRightPanelWidth(startW + (startX - lastX));
     };
-    const onUp = () => {
+    const cleanup = (persist) => {
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
+      document.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('blur', onUp);
       document.body.classList.remove('rp-resizing');
-      try { localStorage.setItem(_RP_W_KEY, String(curRightPanelW)); } catch (_) {}
+      _rpDragCleanup = null;
+      if (moved) {
+        _rpLastDragAt = Date.now();
+        if (persist) {
+          try { localStorage.setItem(_RP_W_KEY, String(curRightPanelW)); } catch (_) {}
+        }
+      }
     };
+    const onMove = (mv) => {
+      if (mv && typeof mv.buttons === 'number' && mv.buttons === 0) {
+        cleanup(true);
+        return;
+      }
+      lastX = mv.clientX;
+      if (Math.abs(lastX - startX) >= 2) moved = true;
+      if (!raf) raf = requestAnimationFrame(commit);
+    };
+    const onUp = () => cleanup(true);
+    _rpDragCleanup = () => cleanup(false);
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
+    document.addEventListener('pointercancel', onUp);
+    window.addEventListener('blur', onUp);
   });
 })();
 _syncRightPanelClasses();

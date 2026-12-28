@@ -19,6 +19,7 @@ _JS_MODULES = (
     "06_mobile_ux.js",
     "07_multi_layout.js",
     "08_memory.js",
+    "09_ku_studio.js",
 )
 
 

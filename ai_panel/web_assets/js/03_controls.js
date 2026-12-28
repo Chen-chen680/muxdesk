@@ -381,38 +381,94 @@ let btwPaneActiveThreadMap = {};
 let curBtwW = (function(){
   try {
     const v = parseInt(localStorage.getItem(_BTW_W_KEY) || '', 10);
-    return (!isNaN(v) && v >= 300 && v <= 980) ? v : 460;
+    return (!isNaN(v) && v >= 280 && v <= 1400) ? v : 460;
   } catch (_) { return 460; }
 })();
+let _btwDragCleanup = null;
+let _btwLastDragAt = 0;
+function _btwMaxWidth() {
+  const vw = window.innerWidth || 1280;
+  const main = document.querySelector('main');
+  const mainW = main ? main.getBoundingClientRect().width : vw;
+  const aside = document.querySelector('aside');
+  const asideW = (aside && !document.body.classList.contains('left-collapsed') && vw > 860) ? aside.getBoundingClientRect().width : 0;
+  const rp = document.getElementById('rightPanel');
+  const rpW = (rp && document.body.classList.contains('right-open') && vw > 860) ? rp.getBoundingClientRect().width : 0;
+  const avail = Math.round(mainW - asideW - rpW - 220);
+  const hardMax = Math.min(Math.round(vw * 0.72), 1200);
+  return Math.max(300, Math.min(hardMax, avail > 300 ? avail : hardMax));
+}
 function applyBtwWidth(w) {
-  const maxW = Math.max(360, Math.round(window.innerWidth * 0.78));
-  curBtwW = Math.max(300, Math.min(maxW, Math.round(Number(w) || 460)));
+  const maxW = _btwMaxWidth();
+  curBtwW = Math.max(280, Math.min(maxW, Math.round(Number(w) || 460)));
   document.documentElement.style.setProperty('--btw-w', curBtwW + 'px');
 }
-function resetBtwWidth() {
+function _clampBtwVisualWidth() {
+  const vw = window.innerWidth || 1280;
+  if (vw <= 860) return;
+  const maxW = _btwMaxWidth();
+  const vis = Math.max(280, Math.min(maxW, curBtwW));
+  document.documentElement.style.setProperty('--btw-w', vis + 'px');
+}
+function resetBtwWidth(ev) {
+  if (Date.now() - _btwLastDragAt < 350) return;
+  if (ev) { ev.preventDefault(); ev.stopPropagation(); }
   applyBtwWidth(460);
   try { localStorage.removeItem(_BTW_W_KEY); } catch (_) {}
 }
 function startBtwResize(ev) {
-  if (ev) ev.preventDefault();
+  if (!ev || (typeof ev.button === 'number' && ev.button !== 0)) return;
+  if (_btwDragCleanup) _btwDragCleanup();
+  ev.preventDefault();
+  ev.stopPropagation();
   const drw = document.getElementById('btwDrawer');
   if (!drw) return;
-  const startX = ev ? ev.clientX : 0;
-  const startW = drw.getBoundingClientRect().width;
+  const startX = ev.clientX;
+  const rectW = Math.round(drw.getBoundingClientRect().width);
+  const startW = rectW > 0 ? rectW : curBtwW;
+  let moved = false;
+  let raf = 0;
+  let lastX = startX;
+  let pendingW = startW;
   document.body.classList.add('btw-resizing');
-  const onMove = (mv) => {
-    applyBtwWidth(startW + (startX - mv.clientX));
+  const commit = () => {
+    raf = 0;
+    pendingW = startW + (startX - lastX);
+    applyBtwWidth(pendingW);
   };
-  const onUp = () => {
+  const cleanup = (persist) => {
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
     document.removeEventListener('mousemove', onMove);
     document.removeEventListener('mouseup', onUp);
+    document.removeEventListener('pointercancel', onUp);
+    window.removeEventListener('blur', onUp);
     document.body.classList.remove('btw-resizing');
-    try { localStorage.setItem(_BTW_W_KEY, String(curBtwW)); } catch (_) {}
+    _btwDragCleanup = null;
+    if (moved) {
+      _btwLastDragAt = Date.now();
+      if (persist) {
+        try { localStorage.setItem(_BTW_W_KEY, String(curBtwW)); } catch (_) {}
+      }
+    }
   };
+  const onMove = (mv) => {
+    if (mv && typeof mv.buttons === 'number' && mv.buttons === 0) {
+      cleanup(true);
+      return;
+    }
+    lastX = mv.clientX;
+    if (Math.abs(lastX - startX) >= 2) moved = true;
+    if (!raf) raf = requestAnimationFrame(commit);
+  };
+  const onUp = () => cleanup(true);
+  _btwDragCleanup = () => cleanup(false);
   document.addEventListener('mousemove', onMove);
   document.addEventListener('mouseup', onUp);
+  document.addEventListener('pointercancel', onUp);
+  window.addEventListener('blur', onUp);
 }
 applyBtwWidth(curBtwW);
+window.addEventListener('resize', _clampBtwVisualWidth);
 
 function _loadBtwVThreadsAll() {
   try {
@@ -2455,6 +2511,11 @@ document.addEventListener('keydown', (e) => {
     if (document.getElementById('mlHandoffPop') && document.getElementById('mlHandoffPop').classList.contains('open')) { closeMlHandoffPop(); return; }
     if (document.getElementById('dirModal').classList.contains('open')) { closeDirPicker(); return; }
     if (termSearchOpen && activeTab === 'tail') { closeTermSearch(); return; }
+    const kwIns = document.getElementById('kuInsertModal');
+    if (kwIns && kwIns.style.display === 'flex' && typeof kuCloseInsertModal === 'function') { kuCloseInsertModal(); return; }
+    const kwBm = document.getElementById('kuBlockMenu');
+    if (kwBm && kwBm.style.display === 'flex') { kwBm.style.display = 'none'; return; }
+    if (typeof kuStudioState !== 'undefined' && kuStudioState.slashOpen && typeof _kuCloseSlash === 'function') { _kuCloseSlash(); return; }
     if (typeof kuEditorState !== 'undefined' && kuEditorState.open) {
       if (kuEditorState.findOpen) { toggleKuFindBar(false); return; }
       if (kuEditorState.zen) { toggleKuZenMode(false); return; }

@@ -439,7 +439,7 @@
 
   <!-- Docked /btw · /side split sidebar (sits between main chat and right panel; never overlaps either) -->
   <div class="btw-drawer" id="btwDrawer" role="complementary" aria-label="旁路提问侧栏">
-    <div class="btw-resize" id="btwResizer" title="拖动调整旁路侧栏宽度（双击恢复默认）" onmousedown="startBtwResize(event)" ondblclick="resetBtwWidth()"></div>
+    <div class="btw-resize" id="btwResizer" title="拖动调整旁路侧栏宽度（双击恢复默认）" onmousedown="startBtwResize(event)" ondblclick="resetBtwWidth(event)"></div>
     <div class="btw-drw-split-bar">
       <span class="btw-split-indicator"><span class="btw-side-left">主窗口</span><span class="btw-split-arrow">← | →</span><span class="btw-side-right">旁路 Side</span></span>
       <span class="btw-drw-st" id="btwDrwStatus"></span>
@@ -601,39 +601,51 @@
           <div class="row" style="gap:4px;flex-wrap:wrap;min-width:0">
             <span class="rp-ku-title-badge" id="rpKuEditTitleBadge" style="display:none"></span>
             <button type="button" class="btn btn-sm btn-active" id="rpKuModeCover" onclick="setKuEditMode('cover')" title="直接基于源文档全文编辑并保存（校验版本防覆盖）">全文编辑</button>
-            <button type="button" class="btn btn-sm" id="rpKuModeAppend" onclick="setKuEditMode('append')" title="快速在文档末尾追加 Markdown">末尾追加</button>
+            <button type="button" class="btn btn-sm" id="rpKuModeAppend" onclick="setKuEditMode('append')" title="快速在文档末尾追加内容">末尾追加</button>
             <span class="rp-ku-ver" id="rpKuEditVer"></span>
           </div>
-          <div class="row" style="gap:3px;flex:0 0 auto;flex-wrap:wrap">
-            <button type="button" class="btn btn-sm btn-active" id="rpKuTabEdit" onclick="setKuEditTab('edit')" title="纯源码编辑">编辑</button>
-            <button type="button" class="btn btn-sm" id="rpKuTabSplit" onclick="setKuEditTab('split')" title="左右实时分栏编辑与同步滚动预览">分栏</button>
-            <button type="button" class="btn btn-sm" id="rpKuTabPrev" onclick="setKuEditTab('preview')" title="纯预览阅读">预览</button>
+          <div class="row rp-ku-mode-pills" style="gap:2px;flex:0 0 auto;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm btn-active" id="rpKuTabDoc" onclick="setKuEditTab('doc')" title="所见即所得文档画布（飞书风格，支持 / 菜单与 Markdown 快捷输入）">文档</button>
+            <button type="button" class="btn btn-sm" id="rpKuTabEdit" onclick="setKuEditTab('edit')" title="Markdown 源码编辑">源码</button>
+            <button type="button" class="btn btn-sm" id="rpKuTabSplit" onclick="setKuEditTab('split')" title="源码与预览左右分栏同步滚动">分栏</button>
+            <button type="button" class="btn btn-sm" id="rpKuTabPrev" onclick="setKuEditTab('preview')" style="display:none" title="纯预览阅读">预览</button>
             <button type="button" class="btn btn-sm" id="rpKuTabDiff" onclick="setKuEditTab('diff')" title="对比相对线上版本的改动">对比</button>
-            <button type="button" class="btn btn-sm" id="rpKuZenBtn" onclick="toggleKuZenMode()" title="专注全屏分栏编辑（Esc 退出）">专注</button>
+            <button type="button" class="btn btn-sm" id="rpKuZenBtn" onclick="toggleKuZenMode()" title="全屏沉浸式文档编写（Esc 退出）">专注</button>
           </div>
         </div>
-        <div class="rp-ku-tbar" id="rpKuToolbar" role="toolbar" aria-label="Markdown 格式工具栏">
-          <button type="button" class="ku-tb" onclick="kuPrefixLine('# ')" title="一级标题">H1</button>
-          <button type="button" class="ku-tb" onclick="kuPrefixLine('## ')" title="二级标题">H2</button>
-          <button type="button" class="ku-tb" onclick="kuPrefixLine('### ')" title="三级标题">H3</button>
+        <div class="rp-ku-tbar" id="rpKuToolbar" role="toolbar" aria-label="文档格式工具栏">
+          <button type="button" class="ku-tb" id="rpKuUndoBtn" onmousedown="event.preventDefault()" onclick="kuStudioUndo()" title="撤销 (Ctrl/Cmd+Z)">↩</button>
+          <button type="button" class="ku-tb" id="rpKuRedoBtn" onmousedown="event.preventDefault()" onclick="kuStudioRedo()" title="重做 (Ctrl/Cmd+Shift+Z)">↪</button>
           <span class="ku-tsep"></span>
-          <button type="button" class="ku-tb" onclick="kuWrapSel('**','**')" title="加粗 (Ctrl/Cmd+B)"><b>B</b></button>
-          <button type="button" class="ku-tb" onclick="kuWrapSel('*','*')" title="斜体 (Ctrl/Cmd+I)"><i>I</i></button>
-          <button type="button" class="ku-tb" onclick="kuWrapSel('~~','~~')" title="删除线"><s>S</s></button>
-          <button type="button" class="ku-tb" onclick="kuWrapSel('`','`')" title="行内代码 (Ctrl/Cmd+E)">&lt;/&gt;</button>
-          <button type="button" class="ku-tb" onclick="kuInsertCodeBlock()" title="代码块">```</button>
+          <select class="ku-tsel" id="rpKuBlockSel" onchange="kuApplyBlockType(this.value)" title="段落样式">
+            <option value="p">正文</option>
+            <option value="h1">标题 1</option>
+            <option value="h2">标题 2</option>
+            <option value="h3">标题 3</option>
+            <option value="quote">引用</option>
+            <option value="callout">提示框</option>
+            <option value="code">代码块</option>
+          </select>
           <span class="ku-tsep"></span>
-          <button type="button" class="ku-tb" onclick="kuPrefixLine('> ')" title="引用">引用</button>
-          <button type="button" class="ku-tb" onclick="kuPrefixLine('- ')" title="无序列表">• 列表</button>
-          <button type="button" class="ku-tb" onclick="kuPrefixLine('1. ')" title="有序列表">1. 列表</button>
-          <button type="button" class="ku-tb" onclick="kuPrefixLine('- [ ] ')" title="任务列表">☐</button>
-          <button type="button" class="ku-tb" onclick="kuInsertTable()" title="插入表格">表格</button>
-          <button type="button" class="ku-tb" onclick="kuInsertLink()" title="插入链接 (Ctrl/Cmd+K)">链接</button>
-          <button type="button" class="ku-tb" onclick="kuInsertImage()" title="插入图片">图片</button>
-          <button type="button" class="ku-tb" onclick="kuInsertHr()" title="分隔线">―</button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuFmtInline('bold')" title="加粗 (Ctrl/Cmd+B)"><b>B</b></button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuFmtInline('italic')" title="斜体 (Ctrl/Cmd+I)"><i>I</i></button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuFmtInline('strike')" title="删除线"><s>S</s></button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuFmtInline('code')" title="行内代码 (Ctrl/Cmd+E)">&lt;/&gt;</button>
           <span class="ku-tsep"></span>
-          <button type="button" class="ku-tb" id="rpKuTocBtn" onclick="toggleKuToc()" title="显示/隐藏标题大纲">大纲</button>
-          <button type="button" class="ku-tb" id="rpKuFindBtn" onclick="toggleKuFindBar()" title="查找与替换 (Ctrl/Cmd+F)">查找</button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuFmtList('ul')" title="无序列表">• 列表</button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuFmtList('ol')" title="有序列表">1. 列表</button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuFmtList('task')" title="待办清单">☐ 待办</button>
+          <span class="ku-tsep"></span>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuStudioInsertTable()" title="插入表格">表格</button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuOpenInsertModal('link')" title="插入链接 (Ctrl/Cmd+K)">链接</button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuOpenInsertModal('image')" title="插入图片">图片</button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuStudioInsertCodeBlock()" title="插入代码块">```</button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuStudioInsertCallout('NOTE')" title="插入提示卡片">提示</button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuOpenInsertModal('math')" title="插入数学公式">公式</button>
+          <button type="button" class="ku-tb" onmousedown="event.preventDefault()" onclick="kuStudioInsertHr()" title="分隔线">―</button>
+          <span class="ku-tsep"></span>
+          <button type="button" class="ku-tb" id="rpKuTocBtn" onmousedown="event.preventDefault()" onclick="toggleKuToc()" title="显示/隐藏标题大纲">大纲</button>
+          <button type="button" class="ku-tb" id="rpKuFindBtn" onmousedown="event.preventDefault()" onclick="toggleKuFindBar()" title="查找与替换 (Ctrl/Cmd+F)">查找</button>
         </div>
         <div class="rp-ku-findbar" id="rpKuFindBar" style="display:none">
           <input class="input" id="rpKuFindInp" placeholder="查找文本..." oninput="kuUpdateFind(true)" onkeydown="kuOnFindKey(event)">
@@ -646,10 +658,17 @@
           <button type="button" class="btn btn-sm btn-ghost" onclick="toggleKuFindBar(false)" title="关闭查找">✕</button>
         </div>
         <div class="rp-ku-notice" id="rpKuEditNotice" style="display:none"></div>
-        <div class="rp-ku-workspace" id="rpKuWorkspace" data-view="edit">
+        <div class="rp-ku-workspace" id="rpKuWorkspace" data-view="doc">
           <div class="rp-ku-toc" id="rpKuTocPanel" style="display:none"></div>
           <div class="rp-ku-panes">
-            <textarea class="input rp-ku-ta" id="rpKuTextarea" spellcheck="false" placeholder="输入 Markdown 内容（Ctrl/Cmd+S 保存草稿 · Ctrl/Cmd+Shift+S 保存并发布 · Tab 缩进 · Enter 自动续写列表）..." oninput="onKuEditorInput()" onkeydown="onKuEditorKeydown(event)" onscroll="kuSyncScroll('ta')"></textarea>
+            <div class="kw-scroll" id="rpKuDocScroll">
+              <div class="kw-sheet">
+                <div class="kw-doc-title" id="rpKuDocTitle"></div>
+                <div class="kw-doc-hint" id="rpKuDocHint">输入 <code>/</code> 插入块 · <code>#</code> 标题 · <code>-</code> 列表 · <code>[]</code> 待办 · <code>```</code> 代码 · 选中文字浮出格式栏</div>
+                <div class="kw-canvas md-view" id="rpKuCanvas" contenteditable="true" spellcheck="false" data-placeholder="开始撰写文档，或输入 / 插入标题、表格、待办、代码块…"></div>
+              </div>
+            </div>
+            <textarea class="input rp-ku-ta" id="rpKuTextarea" style="display:none" spellcheck="false" placeholder="输入 Markdown 内容（Ctrl/Cmd+S 保存草稿 · Ctrl/Cmd+Shift+S 保存并发布 · Tab 缩进 · Enter 自动续写列表）..." oninput="onKuEditorInput()" onkeydown="onKuEditorKeydown(event)" onscroll="kuSyncScroll('ta')"></textarea>
             <div class="rp-ku-prev md-view" id="rpKuPreview" style="display:none" onscroll="kuSyncScroll('pv')"></div>
             <div class="rp-ku-diff" id="rpKuDiff" style="display:none"></div>
           </div>
@@ -663,6 +682,49 @@
             <button type="button" class="btn btn-sm" onclick="closeKuEditor(false)">取消</button>
             <button type="button" class="btn btn-sm" id="rpKuSaveDraftBtn" onclick="saveKuDoc(false)" title="仅写入编辑态草稿，读者暂不可见 (Ctrl/Cmd+S)">保存草稿</button>
             <button type="button" class="btn btn-sm btn-primary" id="rpKuPublishBtn" onclick="saveKuDoc(true)" title="保存草稿并立即发布，回读校验 (Ctrl/Cmd+Shift+S)">保存并发布</button>
+          </div>
+        </div>
+        <!-- Feishu-style floating studio overlays -->
+        <div class="kw-slash" id="kuSlashMenu" role="listbox" aria-label="插入块菜单" style="display:none"></div>
+        <div class="kw-bubble" id="kuBubbleBar" role="toolbar" aria-label="选区格式" style="display:none" onmousedown="event.preventDefault()">
+          <button type="button" onclick="kuFmtInline('bold')" title="加粗"><b>B</b></button>
+          <button type="button" onclick="kuFmtInline('italic')" title="斜体"><i>I</i></button>
+          <button type="button" onclick="kuFmtInline('strike')" title="删除线"><s>S</s></button>
+          <button type="button" onclick="kuFmtInline('code')" title="行内代码">&lt;/&gt;</button>
+          <span class="kw-bsep"></span>
+          <button type="button" onclick="kuOpenInsertModal('link')" title="链接">链接</button>
+          <button type="button" onclick="kuApplyBlockType('h2')" title="转为二级标题">H2</button>
+          <button type="button" onclick="kuFmtList('task')" title="转为待办">☐</button>
+          <button type="button" onclick="kuClearFormatting()" title="清除格式">✕</button>
+        </div>
+        <div class="kw-bhandle" id="kuBlockHandle" style="display:none" contenteditable="false">
+          <button type="button" class="kw-bh-btn" onmousedown="event.preventDefault()" onclick="kuHandleAddBlockBelow()" title="在下方插入块">＋</button>
+          <button type="button" class="kw-bh-btn" onmousedown="event.preventDefault()" onclick="kuToggleBlockMenu(event)" title="块操作">⋮</button>
+        </div>
+        <div class="kw-bmenu" id="kuBlockMenu" style="display:none" onmousedown="event.preventDefault()"></div>
+        <div class="kw-tbar" id="kuTableBar" style="display:none" onmousedown="event.preventDefault()">
+          <button type="button" onclick="kuTableOp('row_above')" title="上方插入行">↑+行</button>
+          <button type="button" onclick="kuTableOp('row_below')" title="下方插入行">↓+行</button>
+          <button type="button" onclick="kuTableOp('col_left')" title="左侧插入列">←+列</button>
+          <button type="button" onclick="kuTableOp('col_right')" title="右侧插入列">→+列</button>
+          <span class="kw-bsep"></span>
+          <button type="button" onclick="kuTableOp('align_left')" title="左对齐">左</button>
+          <button type="button" onclick="kuTableOp('align_center')" title="居中">中</button>
+          <button type="button" onclick="kuTableOp('align_right')" title="右对齐">右</button>
+          <span class="kw-bsep"></span>
+          <button type="button" onclick="kuTableOp('del_row')" title="删除当前行">删行</button>
+          <button type="button" onclick="kuTableOp('del_col')" title="删除当前列">删列</button>
+          <button type="button" class="danger" onclick="kuTableOp('del_table')" title="删除整张表格">删表</button>
+        </div>
+        <div class="kw-linkpop" id="kuLinkPop" style="display:none" onmousedown="event.preventDefault()"></div>
+        <div class="kw-modal-bg" id="kuInsertModal" style="display:none" onclick="kuOnInsertModalBackdrop(event)">
+          <div class="kw-modal">
+            <div class="kw-modal-hdr"><span id="kuInsTitle">插入链接</span><button type="button" class="btn btn-sm btn-ghost" onclick="kuCloseInsertModal()">✕</button></div>
+            <div class="kw-modal-body" id="kuInsBody"></div>
+            <div class="kw-modal-foot">
+              <button type="button" class="btn btn-sm" onclick="kuCloseInsertModal()">取消</button>
+              <button type="button" class="btn btn-sm btn-primary" onclick="kuSubmitInsertModal()">确定</button>
+            </div>
           </div>
         </div>
       </div>

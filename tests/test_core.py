@@ -4860,6 +4860,44 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertIn(".rp-ku-editor.is-zen", web_static.APP_CSS)
         self.assertIn(".ku-dl.add", web_static.APP_CSS)
 
+    def test_v0337_feishu_studio_and_btw_resize_fix(self):
+        from ai_panel import web_static
+
+        html = web_static.APP_HTML
+        css = web_static.APP_CSS
+        for marker in (
+            'id="rpKuTabDoc"',
+            'id="rpKuDocScroll"',
+            'id="rpKuCanvas"',
+            'id="rpKuBlockSel"',
+            'id="kuSlashMenu"',
+            'id="kuBubbleBar"',
+            'id="kuBlockHandle"',
+            'id="kuBlockMenu"',
+            'id="kuTableBar"',
+            'id="kuLinkPop"',
+            'id="kuInsertModal"',
+            "kuMdToWysiwygHtml",
+            "kuWysiwygToMd",
+            "kuStudioUndo",
+            "kuStudioRedo",
+            "kuApplySlashItem",
+            "kuTableOp",
+            "kuOpenInsertModal",
+            "_kuSanitizeHtmlFragment",
+            "_btwDragCleanup",
+            "_btwMaxWidth",
+            "_clampBtwVisualWidth",
+            "resetBtwWidth(event)",
+        ):
+            self.assertIn(marker, html)
+        self.assertIn("flex: 0 0 var(--btw-w, 460px);", css)
+        self.assertIn("body.btw-resizing .btw-drawer", css)
+        self.assertNotIn("max-width: 55vw;", css)
+        self.assertIn(".kw-canvas", css)
+        self.assertIn(".kw-slash", css)
+        self.assertIn(".kw-bubble", css)
+
 
 if __name__ == "__main__":
     unittest.main()

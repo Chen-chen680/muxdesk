@@ -565,7 +565,46 @@ function quickChipStatus(val) {
   document.querySelectorAll('#asideQuickChips .qchip').forEach(el => {
     el.classList.toggle('active', el.dataset.qchip === val);
   });
+  if (typeof syncAsideFilterBadge === 'function') syncAsideFilterBadge();
   renderList();
+}
+function toggleAsideFilters() {
+  const panel = document.getElementById('asideFilterPanel');
+  const btn = document.getElementById('asideFilterToggle');
+  if (!panel) return;
+  const open = panel.classList.toggle('open');
+  if (btn) btn.classList.toggle('btn-active', open);
+}
+function syncAsideFilterBadge() {
+  const badge = document.getElementById('asideFilterBadge');
+  if (!badge) return;
+  let n = 0;
+  const nf = document.getElementById('nodeFilter');
+  const tf = document.getElementById('toolFilter');
+  const sf = document.getElementById('statusFilter');
+  const sm = document.getElementById('sortMode');
+  const ia = document.getElementById('includeAll');
+  if (nf && nf.value !== 'all') n++;
+  if (tf && tf.value !== 'all') n++;
+  if (sf && !['all', 'attention', 'running'].includes(sf.value)) n++;
+  if (sm && sm.value !== 'smart') n++;
+  if (ia && ia.checked) n++;
+  badge.textContent = String(n);
+  badge.style.display = n > 0 ? 'inline-block' : 'none';
+}
+function syncWsActionButtons(p) {
+  const ab = document.getElementById('wsApproveBtn');
+  const rb = document.getElementById('wsRejectBtn');
+  const cb = document.getElementById('wsCancelBtn');
+  const hasIp = !!(currentInteractivePrompt && currentInteractiveKey && currentInteractiveKey === selectedKey);
+  const needsApprove = !!(p && (p.status === 'waiting_input' || hasIp));
+  if (ab) ab.style.display = needsApprove ? 'inline-flex' : 'none';
+  if (rb) rb.style.display = needsApprove ? 'inline-flex' : 'none';
+  if (cb) {
+    const canStop = !!(p && (p.status === 'running' || p.status === 'waiting_input'));
+    cb.style.display = canStop ? 'inline-flex' : 'none';
+    cb.classList.toggle('btn-warn', !!(p && p.status === 'running'));
+  }
 }
 function syncQuickChipUI() {
   const sf = document.getElementById('statusFilter');
@@ -1058,6 +1097,7 @@ function updateDetailHeader() {
   const dn = document.getElementById('dNode'); dn.textContent = p.node_id;
   dn.className = p.node_id !== 'local' ? 'node-tag remote' : 'node-tag';
   document.getElementById('dMeta').textContent = `${p.target} · ${p.cwd||'-'}`;
+  if (typeof syncWsActionButtons === 'function') syncWsActionButtons(p);
   const mb = document.getElementById('muteBtn');
   mb.textContent = p.muted ? '取消静音' : '静音';
   mb.style.display = p.node_id === 'local' ? 'block' : 'none';
@@ -1533,7 +1573,7 @@ async function fetchTranscript(manual) {
   // Clear optimistic user bubble once the real message appears or after TTL (longer when queued/running).
   const _rawLsLine = String((data.live_status && data.live_status.status_line) || '');
   if (optimisticMsg && optimisticMsg.key === key && optimisticMsg.state !== 'error') {
-    const optTtl = (p.status === 'running' || /queued/i.test(_rawLsLine)) ? 180000 : 45000;
+    const optTtl = (p.status === 'running' || /queued/i.test(_rawLsLine)) ? 1800000 : 45000;
     const matched = msgs.slice(-8).some(m => m.role === 'user' && (m.text||'').trim() === optimisticMsg.text.trim());
     if (matched || (Date.now() - optimisticMsg.ts) > optTtl) optimisticMsg = null;
   }
@@ -1709,7 +1749,10 @@ async function fetchTranscript(manual) {
       ? `<div class="unread-divider" id="unreadDivider"><span>以下为 ${unreadCnt} 条新消息</span></div>`
       : '';
     const _mSig = curMsgSigs[idx];
-    cardsArr.push(`${dividerHtml}<div${msgIdAttr} data-msig="${esc(_mSig)}" class="msg-card${isUser?' user':''}">${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`);
+    const roleHdr = !isUser
+      ? `<div class="msg-role-hdr"><span class="msg-role-dot"></span><span class="msg-role-name">${esc(String(data.tool || p.tool || 'AI').toUpperCase())}</span>${ts ? `<span class="msg-role-ts">${esc(ts)}</span>` : ''}</div>`
+      : '';
+    cardsArr.push(`${dividerHtml}<div${msgIdAttr} data-msig="${esc(_mSig)}" class="msg-card${isUser?' user':''}">${roleHdr}${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`);
     nextSigs.push(_mSig);
     nextMsgEnds.push(msgCopyStore.length);
     nextCodeEnds.push(codeCopyStore.length);

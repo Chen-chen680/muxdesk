@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.21"
+AGENT_VERSION = "0.3.22"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -627,6 +627,8 @@ def _find_open_jsonl_for_pid(pane_pid, path_marker):
             if cp not in seen:
                 seen.add(cp)
                 q.append(cp)
+    candidates = []
+    seen_targets = set()
     for pid in pids:
         fd_dir = "/proc/{}/fd".format(pid)
         if not os.path.isdir(fd_dir):
@@ -637,10 +639,20 @@ def _find_open_jsonl_for_pid(pane_pid, path_marker):
                     target = os.readlink(os.path.join(fd_dir, fd))
                 except OSError:
                     continue
+                if target in seen_targets:
+                    continue
                 if target.endswith(".jsonl") and path_marker in target and os.path.isfile(target):
-                    return target
+                    seen_targets.add(target)
+                    try:
+                        st = os.stat(target)
+                        candidates.append((float(st.st_mtime), int(st.st_size), target))
+                    except OSError:
+                        continue
         except OSError:
             continue
+    if candidates:
+        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return candidates[0][2]
     for pid in pids:
         _, args = procs.get(pid, ("", ""))
         m = re.search(r"(?:--resume|--session-id|-r)[=\s]+([0-9a-fA-F\-]{36})", args or "")
@@ -652,6 +664,7 @@ def _find_open_jsonl_for_pid(pane_pid, path_marker):
         else:
             hits = glob.glob(os.path.expanduser("~/.claude/projects/*/{}.jsonl".format(sid)))
         if hits:
+            hits.sort(key=lambda p: os.path.getmtime(p), reverse=True)
             return hits[0]
     return None
 

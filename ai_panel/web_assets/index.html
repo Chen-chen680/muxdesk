@@ -92,30 +92,41 @@
 <main>
   <aside>
     <div class="aside-tools">
-      <input class="input" id="searchInput" placeholder="搜索会话 / 标题 / 目录..." oninput="renderList()">
-      <div class="row">
-        <select class="input" id="nodeFilter" onchange="fetchPanes()" style="padding:4px 5px;font-size:11.5px"><option value="all">全部节点</option></select>
-        <select class="input" id="statusFilter" onchange="renderList()" style="padding:4px 5px;font-size:11.5px">
-          <option value="all">全部状态</option><option value="attention">需要关注</option><option value="running">运行中</option>
-          <option value="waiting_input">等待审批</option><option value="done">已完成</option><option value="error">异常</option><option value="idle">空闲</option>
-        </select>
-        <select class="input" id="toolFilter" onchange="renderList()" style="padding:4px 5px;font-size:11.5px">
-          <option value="all">工具</option><option value="claude">claude</option><option value="codex">codex</option>
-          <option value="agy">agy</option><option value="agent">agent</option>
-        </select>
+      <div class="aside-search-row">
+        <input class="input" id="searchInput" placeholder="搜索会话 / 标题 / 目录..." oninput="renderList()">
+        <button type="button" class="btn btn-sm aside-filter-btn" id="asideFilterToggle" onclick="toggleAsideFilters()" title="展开/收起筛选与排序">
+          <svg class="ico" viewBox="0 0 24 24" style="width:13px;height:13px"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
+          <span>筛选</span>
+          <span class="aside-filter-cnt" id="asideFilterBadge" style="display:none">0</span>
+        </button>
       </div>
       <div class="aside-quick-chips" id="asideQuickChips">
         <button type="button" class="qchip active" data-qchip="all" onclick="quickChipStatus('all')">全部</button>
         <button type="button" class="qchip" data-qchip="attention" onclick="quickChipStatus('attention')">待处理</button>
         <button type="button" class="qchip" data-qchip="running" onclick="quickChipStatus('running')">运行中</button>
-        <select class="aside-sort-sel" id="sortMode" onchange="onSortModeChange(this.value)" title="左侧会话排序与分组规则">
-          <option value="smart">智能分组</option>
-          <option value="name">固定顺序</option>
-          <option value="recent">最近活跃</option>
-          <option value="node">按节点</option>
-        </select>
       </div>
-      <label class="chk"><input type="checkbox" id="includeAll" onchange="fetchPanes()"> 显示普通 tmux shell</label>
+      <div class="aside-filter-panel" id="asideFilterPanel">
+        <div class="row">
+          <select class="input" id="nodeFilter" onchange="fetchPanes();syncAsideFilterBadge()" style="padding:4px 5px;font-size:11.5px"><option value="all">全部节点</option></select>
+          <select class="input" id="statusFilter" onchange="renderList();syncQuickChipUI();syncAsideFilterBadge()" style="padding:4px 5px;font-size:11.5px">
+            <option value="all">全部状态</option><option value="attention">需要关注</option><option value="running">运行中</option>
+            <option value="waiting_input">等待审批</option><option value="done">已完成</option><option value="error">异常</option><option value="idle">空闲</option>
+          </select>
+          <select class="input" id="toolFilter" onchange="renderList();syncAsideFilterBadge()" style="padding:4px 5px;font-size:11.5px">
+            <option value="all">工具</option><option value="claude">claude</option><option value="codex">codex</option>
+            <option value="agy">agy</option><option value="agent">agent</option>
+          </select>
+        </div>
+        <div class="row" style="justify-content:space-between">
+          <select class="aside-sort-sel" id="sortMode" onchange="onSortModeChange(this.value);syncAsideFilterBadge()" title="左侧会话排序与分组规则">
+            <option value="smart">智能分组</option>
+            <option value="name">固定顺序</option>
+            <option value="recent">最近活跃</option>
+            <option value="node">按节点</option>
+          </select>
+          <label class="chk" style="white-space:nowrap"><input type="checkbox" id="includeAll" onchange="fetchPanes();syncAsideFilterBadge()"> 显示 Shell</label>
+        </div>
+      </div>
     </div>
     <div class="ptr-banner" id="ptrBanner" aria-hidden="true">下拉刷新</div>
     <div class="list" id="sessionList"></div>
@@ -187,9 +198,9 @@
         </div>
         <div class="ws-right">
           <button type="button" class="btn btn-sm mob-wait-pill" id="mobWaitPill" style="display:none" onclick="openInboxModal()" title="其他待处理或异常会话">待办 <b id="mobWaitCnt">0</b></button>
-          <button class="btn btn-sm btn-ok" onclick="sendApprove('y')" title="批准 (y)">批准</button>
-          <button class="btn btn-sm btn-warn" onclick="sendApprove('n')" title="拒绝 (n)">拒绝</button>
-          <button class="btn btn-sm" onclick="sendCancel()" title="中断 (Ctrl-C)">中断</button>
+          <button class="btn btn-sm btn-ok" id="wsApproveBtn" style="display:none" onclick="sendApprove('y')" title="批准 (y)">批准</button>
+          <button class="btn btn-sm btn-warn" id="wsRejectBtn" style="display:none" onclick="sendApprove('n')" title="拒绝 (n)">拒绝</button>
+          <button class="btn btn-sm" id="wsCancelBtn" onclick="sendCancel()" title="中断 (Ctrl-C)">中断</button>
           <button class="btn btn-sm" id="termToggleBtn" onclick="toggleTerminalView()" title="切换对话 / 终端视图">终端</button>
           <button class="btn btn-sm" id="keypadToggleBtn" onclick="toggleKeypad()" title="交互按键">按键</button>
           <button class="btn btn-sm" id="rightPanelToggleBtn" onclick="toggleRightPanel()" title="右侧产物与子 Agent 面板">面板</button>

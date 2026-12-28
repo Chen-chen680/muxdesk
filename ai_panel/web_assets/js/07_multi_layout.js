@@ -292,7 +292,40 @@ function _mlEnsureRuntime(count) {
   if (mlRuntime.length > count) mlRuntime.length = count;
 }
 
-const mlOptimisticMap = {}; // remote_key -> [{ id, text, images, ts, state, errMsg, payloadText }]
+const _ML_OPT_KEY = 'aip_ml_opt_v1';
+const _ML_OPT_RUNNING_TTL = 1800000; // 30 min so long-running Codex/Claude turns keep queued bubbles visible
+const mlOptimisticMap = (function(){
+  try {
+    const raw = JSON.parse(localStorage.getItem(_ML_OPT_KEY) || '{}');
+    if (!raw || typeof raw !== 'object') return {};
+    const now = Date.now(), out = {};
+    Object.keys(raw).forEach(k => {
+      if (!Array.isArray(raw[k])) return;
+      const kept = raw[k].filter(it => it && it.text && (it.state === 'error' || (now - (it.ts || 0)) <= _ML_OPT_RUNNING_TTL));
+      if (kept.length) out[k] = kept.slice(-8);
+    });
+    return out;
+  } catch (_) { return {}; }
+})(); // remote_key -> [{ id, text, images, ts, state, errMsg, payloadText }]
+function _saveMlOptMap() {
+  const persist = () => {
+    try {
+      const compact = {};
+      Object.keys(mlOptimisticMap).forEach(k => {
+        const arr = mlOptimisticMap[k];
+        if (!Array.isArray(arr) || !arr.length) return;
+        compact[k] = arr.slice(-8).map(it => ({
+          id: it.id, text: it.text, payloadText: it.payloadText || '',
+          images: Array.isArray(it.images) ? it.images.map(im => ({ url: im.url || '', name: im.name || 'image', path: im.path || '', mime: im.mime || 'image/png' })) : [],
+          ts: it.ts || 0, state: it.state || '', errMsg: it.errMsg || '',
+        }));
+      });
+      localStorage.setItem(_ML_OPT_KEY, JSON.stringify(compact));
+    } catch (_) {}
+  };
+  if (typeof scheduleLocalSave === 'function') scheduleLocalSave('ml_opt', persist, 250);
+  else persist();
+}
 const _mlMsgHtmlCache = new Map();
 const _ML_HTML_CACHE_MAX = 480;
 const _mlTranscriptCache = new Map(); // remote_key -> { data, ts }
@@ -362,8 +395,9 @@ function _mlReconcileOptimistic(p, msgs, rawStatusLine) {
   if (!list.length) return list;
   const now = Date.now();
   const isQueued = p.status === 'running' || /queued/i.test(String(rawStatusLine || ''));
-  const ttl = isQueued ? 180000 : 45000;
+  const ttl = isQueued ? _ML_OPT_RUNNING_TTL : 45000;
   const recentUsers = (msgs || []).slice(-10).filter(m => m.role === 'user').map(m => _mlNormMatchText(m.text));
+  const prevLen = list.length;
   const kept = list.filter(it => {
     if (it.state === 'error') return true;
     const tNorm = _mlNormMatchText(it.text);
@@ -373,6 +407,7 @@ function _mlReconcileOptimistic(p, msgs, rawStatusLine) {
     return (now - it.ts) <= ttl;
   });
   mlOptimisticMap[p.remote_key] = kept;
+  if (kept.length !== prevLen) _saveMlOptMap();
   return kept;
 }
 
@@ -438,6 +473,7 @@ async function mlRetryOpt(idx, optId) {
     setTimeout(() => { mlRefreshSlot(idx, false); fetchPanes(); }, 450);
   }
   _mlSyncOptDom(idx, p);
+  _saveMlOptMap();
 }
 
 function mlDismissOpt(idx, optId) {
@@ -445,6 +481,7 @@ function mlDismissOpt(idx, optId) {
   const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
   if (!p) return;
   mlOptimisticMap[p.remote_key] = _mlOptList(p.remote_key).filter(x => x.id !== optId);
+  _saveMlOptMap();
   _mlSyncOptDom(idx, p);
 }
 
@@ -1471,6 +1508,7 @@ async function mlSendFromSlot(idx) {
   const optList = _mlOptList(p.remote_key);
   optList.push(optItem);
   if (optList.length > 8) optList.splice(0, optList.length - 8);
+  _saveMlOptMap();
   if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
   if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(document.getElementById('mlMdHl_' + idx));
   if (typeof clearPasteChips === 'function') clearPasteChips(p.remote_key, 'mlPasteStrip_' + idx);
@@ -1484,6 +1522,7 @@ async function mlSendFromSlot(idx) {
     optItem.state = 'error';
     optItem.errMsg = (res && res.error) || '发送失败';
     toast(optItem.errMsg, true);
+    _saveMlOptMap();
     _mlSyncOptDom(idx, p);
     return;
   }
@@ -1491,6 +1530,7 @@ async function mlSendFromSlot(idx) {
   optItem.state = res.queued
     ? '已加入服务端队列'
     : (p.status === 'running' ? '已送达 · 排队等待当前轮完成…' : '已送达，等待响应…');
+  _saveMlOptMap();
   _mlSyncOptDom(idx, p);
   fastPollUntil = Date.now() + 6000;
   setTimeout(() => { mlRefreshSlot(idx, false); fetchPanes(); }, 420);
@@ -2304,6 +2344,7 @@ async function mlSendBroadcast() {
         errMsg: '',
       });
       if (optL.length > 8) optL.splice(0, optL.length - 8);
+      _saveMlOptMap();
       _mlSyncOptDom(t.idx, t.p);
       if (typeof pushPromptHistory === 'function') pushPromptHistory(t.p.remote_key, txt || payloadText);
     } else {

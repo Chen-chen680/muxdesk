@@ -822,10 +822,12 @@ function renderInteractivePrompt(ip, ownerKey) {
     currentInteractiveKey = '';
     if (boundKey) delete dismissedPromptSigs[boundKey];
     if (lastInteractiveSig !== '') { card.classList.remove('open'); card.innerHTML = ''; card.removeAttribute('data-owner-key'); lastInteractiveSig = ''; }
+    if (typeof syncWsActionButtons === 'function') syncWsActionButtons(currentPane());
     return;
   }
   currentInteractivePrompt = ip;
   currentInteractiveKey = boundKey;
+  if (typeof syncWsActionButtons === 'function') syncWsActionButtons(currentPane());
   card.setAttribute('data-owner-key', boundKey);
   const canShow = activeTab === 'transcript' || activeTab === 'tail';
   const sig = JSON.stringify([boundKey, ip.title, ip.question, ip.cursor_idx, ip.has_submit, ip.options.map(o => [o.num, o.checked, o.selected, o.label.slice(0, 60)])]);

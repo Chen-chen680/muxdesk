@@ -4307,6 +4307,51 @@ class TestAnsiSkillsHub(unittest.TestCase):
         # Redundant onclick beside onmousedown on .ml-tile removed
         self.assertNotIn('onmousedown="mlFocusSlot(${idx})" onclick="mlFocusSlot(${idx})"', web_static.APP_JS)
 
+    def test_v0322_open_jsonl_newest_and_opt_persist(self):
+        from ai_panel import transcript as tr_mod, tmux_ctl, web_static
+
+        with tempfile.TemporaryDirectory() as td:
+            sess_dir = os.path.join(td, ".codex", "sessions", "2026", "12")
+            os.makedirs(sess_dir)
+            old_fp = os.path.join(sess_dir, "rollout-old.jsonl")
+            new_fp = os.path.join(sess_dir, "rollout-new.jsonl")
+            with open(old_fp, "w", encoding="utf-8") as f:
+                f.write('{"type":"session_meta"}\n')
+            with open(new_fp, "w", encoding="utf-8") as f:
+                f.write('{"type":"session_meta"}\n')
+            os.utime(old_fp, (1000, 1000))
+            os.utime(new_fp, (5000, 5000))
+
+            fake_links = {
+                "/proc/999/fd/1": old_fp,
+                "/proc/999/fd/2": new_fp,
+            }
+            with mock.patch.object(tmux_ctl, "list_process_tree", return_value=({999: ("codex", "codex")}, {})), \
+                 mock.patch.object(tmux_ctl, "get_descendants", return_value=[]), \
+                 mock.patch("os.path.isdir", side_effect=lambda p: p == "/proc/999/fd"), \
+                 mock.patch("os.listdir", return_value=["1", "2"]), \
+                 mock.patch("os.readlink", side_effect=lambda p: fake_links[p]):
+                picked = tr_mod._find_open_jsonl_for_pid(999, "/.codex/sessions/")
+            self.assertEqual(picked, new_fp)
+
+        for marker in ("_ML_OPT_KEY", "_ML_OPT_RUNNING_TTL = 1800000", "_saveMlOptMap()", "1800000 : 45000"):
+            self.assertIn(marker, web_static.APP_JS)
+
+        # P0/P1 UI & typography markers
+        for marker in (
+            'id="asideFilterToggle"',
+            'id="asideFilterPanel"',
+            'id="wsApproveBtn"',
+            'id="wsRejectBtn"',
+            "syncAsideFilterBadge",
+            "syncWsActionButtons",
+            "msg-role-hdr",
+            "max-width: 76ch",
+            "font-size: 1.32em",
+            "#8b949e",
+        ):
+            self.assertIn(marker, web_static.APP_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

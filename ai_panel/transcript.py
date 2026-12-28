@@ -188,6 +188,10 @@ def _find_open_jsonl_for_pid(pane_pid: int, path_marker: str) -> Optional[str]:
         return None
     pids = [pane_pid] + [int(pid) for pid, _, _ in desc if int(pid) > 0]
     # 1) Inspect open file descriptors (exact binding even when multiple sessions share cwd).
+    # A single Codex/Claude process can keep multiple rollout JSONLs open (main + old/side panes),
+    # so pick the most recently modified open file (tie-break by size) instead of the first fd.
+    candidates: List[Tuple[float, int, str]] = []
+    seen_targets = set()
     for pid in pids:
         fd_dir = "/proc/{}/fd".format(pid)
         if not os.path.isdir(fd_dir):
@@ -198,10 +202,20 @@ def _find_open_jsonl_for_pid(pane_pid: int, path_marker: str) -> Optional[str]:
                     target = os.readlink(os.path.join(fd_dir, fd))
                 except OSError:
                     continue
+                if target in seen_targets:
+                    continue
                 if target.endswith(".jsonl") and path_marker in target and os.path.isfile(target):
-                    return target
+                    seen_targets.add(target)
+                    try:
+                        st = os.stat(target)
+                        candidates.append((float(st.st_mtime), int(st.st_size), target))
+                    except OSError:
+                        continue
         except OSError:
             continue
+    if candidates:
+        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return candidates[0][2]
     # 2) Fallback: check explicit --resume / --session-id UUID in argv.
     for _, args in [procs.get(pane_pid, ("", ""))] + [(c, a) for _, c, a in desc]:
         m = re.search(r"(?:--resume|--session-id|-r)[=\s]+([0-9a-fA-F\-]{36})", args or "")
@@ -213,6 +227,7 @@ def _find_open_jsonl_for_pid(pane_pid: int, path_marker: str) -> Optional[str]:
         else:
             hits = glob.glob(os.path.expanduser("~/.claude/projects/*/{}.jsonl".format(sid)))
         if hits:
+            hits.sort(key=lambda p: os.path.getmtime(p), reverse=True)
             return hits[0]
     return None
 

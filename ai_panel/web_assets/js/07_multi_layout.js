@@ -569,6 +569,7 @@ function _mlBuildTileInner(idx, slot) {
        <div class="ml-btw-bar" id="mlBtw_${idx}" style="display:${mlBtwSlots.has(idx) ? 'flex' : 'none'}">
          <span>旁路 /btw</span>
          <span class="row" style="gap:3px">
+           <button type="button" class="kbtn" onclick="mlSendBtwDismiss(${idx},'c-/',true)" title="Codex 侧栏开关 Ctrl+/">Ctrl+/</button>
            <button type="button" class="kbtn" onclick="mlSendBtwDismiss(${idx},'space',false)">Space</button>
            <button type="button" class="kbtn" onclick="mlSendBtwDismiss(${idx},'enter',false)">Enter</button>
            <button type="button" class="kbtn" onclick="mlSendBtwDismiss(${idx},'esc',true)">Esc</button>
@@ -600,6 +601,7 @@ function _mlBuildTileInner(idx, slot) {
         <span class="ml-pick-name">${esc(pickLabel)}</span>${toolPill}${nodeTag}<span class="ml-pick-chev">▾</span>
       </button>
       <div class="ml-acts">
+        <button type="button" class="ml-btw-badge" id="mlBtwBadge_${idx}" style="display:none" onclick="mlOpenBtwDrawer(${idx})" title="当前窗格已开启旁路侧栏（点击查看或退出）"><span class="btw-dot"></span>side</button>
         ${interruptBtn}
         ${modelBtn}
         <button type="button" class="ml-ibtn${tab === 'transcript' ? ' active' : ''}" onclick="mlSetSlotTab(${idx},'transcript')" title="对话视图">话</button>
@@ -1619,9 +1621,25 @@ function _mlRenderTranscriptHtml(msgs, idx, paneObj, pendList) {
   return parts.join('') + (optHtml ? `<div class="ml-opt-wrap">${optHtml}</div>` : '');
 }
 
+function mlOpenBtwDrawer(idx) {
+  const lay = _mlActiveLayout();
+  const slot = lay && lay.slots && lay.slots[idx];
+  const p = slot && slot.key ? _mlFindPane(slot.key) : null;
+  if (!p) return;
+  if (typeof openBtwDrawerForPane === 'function') openBtwDrawerForPane(p, idx);
+}
 function _mlUpdateLiveBars(idx, p, data) {
   const actEl = document.getElementById('mlAct_' + idx);
   const ipEl = document.getElementById('mlIp_' + idx);
+  const btwBadge = document.getElementById('mlBtwBadge_' + idx);
+  const bs = (data && data.live_status && data.live_status.btw_state) || null;
+  if (p && typeof updatePaneBtwState === 'function') updatePaneBtwState(p.remote_key, bs);
+  if (btwBadge) {
+    const cached = (p && typeof paneBtwStateMap !== 'undefined') ? paneBtwStateMap[p.remote_key] : null;
+    const isSideOpen = !!(cached && cached.side_open);
+    btwBadge.style.display = isSideOpen ? 'inline-flex' : 'none';
+    if (isSideOpen && cached && cached.exit_label) btwBadge.title = `旁路侧栏已开启（${cached.exit_label} 退出）· 点击查看或关闭`;
+  }
   if (actEl) {
     const act = data && data.live_activity;
     const ls = data && data.live_status;

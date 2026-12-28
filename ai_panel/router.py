@@ -920,6 +920,8 @@ class CommandRouter:
         ok, raw = tmux_ctl.capture_pane(str(pane["pane_id"]), lines=42)
         if not ok or not raw:
             return out
+        from . import btw_state as _btw_state
+        out["btw_state"] = _btw_state.detect_btw_state(str(pane.get("tool") or ""), raw)
         ip = detector.parse_interactive_prompt(raw)
         if ip:
             out["interactive_prompt"] = ip

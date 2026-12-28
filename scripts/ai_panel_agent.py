@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.25"
+AGENT_VERSION = "0.3.26"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -2133,6 +2133,7 @@ class RemoteAgent:
                 "enter": "Enter", "tab": "Tab", "btab": "BTab", "shift-tab": "BTab",
                 "esc": "Escape", "escape": "Escape", "space": "Space", "bspace": "BSpace",
                 "c-c": "C-c", "c-d": "C-d", "c-l": "C-l", "c-o": "C-o", "c-b": "C-b",
+                "c-/": "C-/", "c-slash": "C-/", "c-_": "C-_",
                 "y": "y", "n": "n", "a": "a", "p": "p", "1": "1", "2": "2", "3": "3", "4": "4", "5": "5", "6": "6", "7": "7", "8": "8", "9": "9", "q": "q",
             }
             if k == "esc2":
@@ -2159,7 +2160,7 @@ class RemoteAgent:
                         break
             shortcuts = {
                 "claude": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Ctrl+O 详情", "key": "c-o"}, {"label": "Ctrl+B 后台", "key": "c-b"}, {"label": "Esc 中断", "key": "esc"}, {"label": "Esc×2 回退", "key": "esc2"}],
-                "codex": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Tab 补全", "key": "tab"}, {"label": "Esc 取消", "key": "esc"}, {"label": "批准 y", "key": "y"}, {"label": "总是 a", "key": "a"}],
+                "codex": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Ctrl+/ 侧栏", "key": "c-/"}, {"label": "Tab 补全", "key": "tab"}, {"label": "Esc 取消", "key": "esc"}, {"label": "批准 y", "key": "y"}, {"label": "总是 a", "key": "a"}],
                 "agy": [{"label": "Shift+Tab 模式", "key": "btab"}, {"label": "Tab 补全", "key": "tab"}, {"label": "Esc 取消", "key": "esc"}, {"label": "Ctrl+C 中断", "key": "c-c"}, {"label": "Ctrl+L 清屏", "key": "c-l"}],
             }
             data = {"tool": t, "shortcuts": shortcuts.get(t, [{"label": "Shift+Tab", "key": "btab"}, {"label": "Esc", "key": "esc"}])}

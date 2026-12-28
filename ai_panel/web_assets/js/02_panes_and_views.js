@@ -42,8 +42,12 @@ function pushNotif(pane, oldSt, newSt) {
 }
 function updateNotifBadge() {
   const el = document.getElementById('notifBadge');
-  if (unreadNotifs > 0) { el.style.display = 'inline-block'; el.textContent = unreadNotifs > 99 ? '99+' : unreadNotifs; }
-  else el.style.display = 'none';
+  if (el) {
+    if (unreadNotifs > 0) { el.style.display = 'inline-block'; el.textContent = unreadNotifs > 99 ? '99+' : unreadNotifs; }
+    else el.style.display = 'none';
+  }
+  const dot = document.getElementById('hdrSettingsDot');
+  if (dot) dot.style.display = unreadNotifs > 0 ? 'block' : 'none';
 }
 function renderNotifHint() {
   const box = document.getElementById('notifHintBox');
@@ -1102,6 +1106,7 @@ function updateDetailHeader() {
   mb.textContent = p.muted ? '取消静音' : '静音';
   mb.style.display = p.node_id === 'local' ? 'block' : 'none';
   if (typeof syncBtwBanner === 'function') syncBtwBanner();
+  if (typeof syncWsBtwPill === 'function') syncWsBtwPill(p);
   renderSubwinBar();
 }
 
@@ -1128,7 +1133,7 @@ function switchTab(tab, fromSelect) {
   if (typeof syncMobNavUI === 'function') syncMobNavUI();
   document.getElementById('termControls').style.display = tab === 'tail' ? 'flex' : 'none';
   const ttBtn = document.getElementById('termToggleBtn');
-  if (ttBtn) ttBtn.classList.toggle('btn-active', tab === 'tail');
+  if (ttBtn && !ttBtn.classList.contains('tab')) ttBtn.classList.toggle('btn-active', tab === 'tail');
   const tsb = document.getElementById('termSearchBar');
   if (tsb && tab !== 'tail') tsb.classList.remove('open');
   else if (tsb && tab === 'tail' && termSearchOpen) tsb.classList.add('open');
@@ -1580,6 +1585,7 @@ async function fetchTranscript(manual) {
   const act = data.live_activity || null;
   lastLiveActivity = act;
   const ls = data.live_status || null;
+  if (typeof updatePaneBtwState === 'function') updatePaneBtwState(key, (ls && ls.btw_state) || null);
   if (ls && ls.interactive_prompt) {
     renderInteractivePrompt(ls.interactive_prompt, key);
   } else if (p.node_id !== 'local') {

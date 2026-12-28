@@ -180,6 +180,46 @@ function startAsideResize(ev) {
   document.addEventListener('mouseup', onUp);
 }
 applyAsideWidth(curAsideW);
+function toggleHdrSettingsMenu(ev) {
+  if (ev) ev.stopPropagation();
+  const m = document.getElementById('hdrSettingsMenu');
+  const b = document.getElementById('hdrSettingsBtn');
+  if (!m) return;
+  const open = !m.classList.contains('open');
+  if (open) { closeMoreMenu(); closeModelPop(); closeAllSmallPops(); }
+  else { closeFontMenu(); closeThemeMenu(); }
+  m.classList.toggle('open', open);
+  if (b) b.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+function closeHdrSettingsMenu() {
+  const m = document.getElementById('hdrSettingsMenu');
+  const b = document.getElementById('hdrSettingsBtn');
+  if (m) m.classList.remove('open');
+  if (b) b.setAttribute('aria-expanded', 'false');
+  closeFontMenu();
+  closeThemeMenu();
+}
+function togglePopMenu(id, ev) {
+  if (ev) ev.stopPropagation();
+  const el = document.getElementById(id);
+  if (!el) return;
+  const wasOpen = el.classList.contains('open');
+  closeAllSmallPops(id);
+  closeMoreMenu(); closeModelPop();
+  if (!wasOpen) {
+    closeHdrSettingsMenu();
+    el.classList.add('open');
+  } else {
+    el.classList.remove('open');
+  }
+}
+function closeAllSmallPops(exceptId) {
+  ['wsSplitMenu', 'compToolsPop', 'compOptsPop', 'memMoreSubMenu', 'memToolsPop'].forEach(pid => {
+    if (pid === exceptId) return;
+    const el = document.getElementById(pid);
+    if (el) el.classList.remove('open');
+  });
+}
 function toggleFontMenu(ev) {
   if (ev) ev.stopPropagation();
   const m = document.getElementById('fontMenu'); if (!m) return;

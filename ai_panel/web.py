@@ -840,6 +840,23 @@ class WebConsoleServer:
                     self._send_json(200, {"ok": True, "panes": panes, "counts": counts}, use_etag=True, cache_control="private, no-cache")
                     return
 
+                if path == "/api/btw_state":
+                    from . import btw_state as _btw_state
+                    node_id = (qs.get("node", ["local"])[0] or "local").strip()
+                    target = (qs.get("target", [""])[0] or "").strip()
+                    tool_q = (qs.get("tool", [""])[0] or "").strip().lower()
+                    if node_id and node_id != "local":
+                        tail_res = app.hub.call_node(node_id, "tail", {"target": target, "lines": 80})
+                    else:
+                        tail_res = app.router.execute("tail", {"target": target, "lines": 80}, source="web:{}".format(user))
+                    if not tail_res.get("ok"):
+                        self._send_json(400, {"ok": False, "error": tail_res.get("error") or "capture failed"})
+                        return
+                    bs = _btw_state.detect_btw_state(tool_q, str(tail_res.get("text") or ""))
+                    bs["ok"] = True
+                    self._send_json(200, bs)
+                    return
+
                 if path == "/api/tail":
                     node_id = (qs.get("node", ["local"])[0] or "local").strip()
                     target = qs.get("target", [""])[0]

@@ -4466,6 +4466,121 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertNotIn("mlSetSlotTab(slotIdx, 'tail')", sbq)
         self.assertIn("_renderBtwDrawer();", sbq)
 
+    def test_v0326_menus_and_btw_lifecycle(self):
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from ai_panel import btw_state, tool_inspector, web_static
+        from ai_panel.web import WebConsoleServer, hash_password
+
+        # 1. CJK-aligned Codex vertical split side-pane detection (no chrome leak)
+        codex_sample = "\n".join([
+            "Main line one with 中文混合内容                         │ Side Tab ×  +  ›",
+            "Main line two ascii only text here                      │ › Ask something",
+            "Main line three 更多中文字符 alignment check             │ 这里是旁路回答第一行",
+            "Main line four normal ascii content padding             │ 这里是旁路回答第二行",
+            "Main line five another line padding out                 │ New activity · ↓ Back to bottom · esc",
+            "Main line six bottom prompt padding out                 │ › Ask a follow-up question",
+            "Main line seven status bar padding out                  │ GPT-6.3 · ~/proj · Agent",
+        ])
+        bs = btw_state.detect_btw_state("codex", codex_sample)
+        self.assertTrue(bs["side_open"])
+        self.assertEqual(bs["kind"], "codex_side")
+        self.assertEqual(bs["exit_key"], "c-/")
+        self.assertEqual(bs["fallback_exit_key"], "c-_")
+        self.assertIn("这里是旁路回答第一行", bs["content"])
+        self.assertNotIn("Ask a follow-up", bs["content"])
+        self.assertNotIn("New activity", bs["content"])
+        self.assertNotIn("Side Tab", bs["content"])
+
+        # 2. Normal Codex table (< 8 rows, no side footer hint) must NOT false-positive
+        tbl_sample = "\n".join([
+            "col1 long header padding here                           │ val1",
+            "col2 long header padding here                           │ val2",
+            "col3 long header padding here                           │ val3",
+            "col4 long header padding here                           │ val4",
+        ])
+        self.assertFalse(btw_state.detect_btw_state("codex", tbl_sample)["side_open"])
+
+        # 3. Claude /btw overlay detection
+        claude_sample = "╭─── btw · quick question ───╮\n│ Answer body line           │\n│ Press Space, Enter, or Esc to dismiss │\n╰────────────────────────────╯"
+        cs = btw_state.detect_btw_state("claude", claude_sample)
+        self.assertTrue(cs["side_open"])
+        self.assertEqual(cs["exit_key"], "esc")
+        self.assertEqual(cs["fallback_exit_key"], "space")
+        self.assertIn("Answer body line", cs["content"])
+
+        # 4. ALLOWED_KEYS includes Ctrl+/ and fallback Ctrl+_
+        for k in ("c-/", "c-slash", "c-_"):
+            self.assertIn(k, tool_inspector.ALLOWED_KEYS)
+
+        # 5. Frontend markers for unified dropdowns & docked /btw sidebar
+        for marker in (
+            'id="hdrSettingsBtn"',
+            'id="hdrSettingsMenu"',
+            'id="wsSplitMenu"',
+            'id="memFilterPop"',
+            'id="memToolsPop"',
+            'id="compToolsBtn"',
+            'id="compOptsPop"',
+            'id="wsBtwPill"',
+            'id="btwToggleBtn"',
+            'id="btwDrwInput"',
+            'id="btwDrwStateBar"',
+            "exitBtwMode",
+            "aip_btw_hist_v1",
+            "openBtwDrawerForPane",
+            "insertBtwToMainComposer",
+        ):
+            self.assertIn(marker, web_static.APP_HTML)
+
+        # 6. GET /api/btw_state endpoint
+        import tempfile
+        from ai_panel.config import DEFAULT_CONFIG
+        from ai_panel.notifier import Notifier
+        from ai_panel.router import CommandRouter
+        from ai_panel.store import StateStore
+
+        td = tempfile.TemporaryDirectory()
+        try:
+            store = StateStore(os.path.join(td.name, "state.db"))
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg, store, Notifier(cfg, store))
+            orig_exec = router.execute
+
+            def _fake_exec(cmd, args, source="unknown"):
+                if cmd == "tail":
+                    return {"ok": True, "text": codex_sample}
+                return orig_exec(cmd, args, source=source)
+
+            router.execute = _fake_exec
+            srv = WebConsoleServer(
+                {"host": "127.0.0.1", "port": 0, "username": "alice", "password_hash": hash_password("pw123"), "agent_token": "tok_test_btw"},
+                router,
+            )
+            srv.start()
+            port = srv._server.server_address[1]
+            try:
+                cj = CookieJar()
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(cj))
+                req = urllib.request.Request(
+                    "http://127.0.0.1:%d/api/auth/login" % port,
+                    data=json.dumps({"username": "alice", "password": "pw123"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Requested-With": "ai-panel"},
+                    method="POST",
+                )
+                opener.open(req, timeout=5).read()
+                d = json.loads(opener.open("http://127.0.0.1:%d/api/btw_state?node=local&target=%%1&tool=codex" % port, timeout=5).read().decode("utf-8"))
+                self.assertTrue(d["ok"])
+                self.assertTrue(d["side_open"])
+                self.assertEqual(d["exit_key"], "c-/")
+                self.assertNotIn("Ask a follow-up", d["content"])
+            finally:
+                srv.stop()
+        finally:
+            td.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

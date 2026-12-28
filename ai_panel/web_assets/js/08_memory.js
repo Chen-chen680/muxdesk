@@ -86,14 +86,41 @@ function _memSyncStatsBar() {
     btn.classList.toggle('alert', flt === 'stale' && memState.staleCount > 0);
   });
 }
+function toggleMemFilterPop() {
+  const pop = document.getElementById('memFilterPop');
+  const btn = document.getElementById('memFilterPopBtn');
+  if (!pop) return;
+  const open = pop.style.display === 'none';
+  pop.style.display = open ? 'flex' : 'none';
+  if (btn) btn.classList.toggle('btn-active', open);
+}
+function syncMemFilterBadge() {
+  const badge = document.getElementById('memFilterPopBadge');
+  if (!badge) return;
+  let cnt = 0;
+  if (memState.scope && memState.scope !== 'current') cnt++;
+  if (memState.filter) cnt++;
+  badge.textContent = String(cnt);
+  badge.style.display = cnt > 0 ? 'inline-block' : 'none';
+}
+function _memSyncSubBtns() {
+  document.querySelectorAll('#rpMemoryBody .mem-sub-btn[data-mem-sub]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.memSub === memState.sub);
+  });
+  const moreBtn = document.getElementById('memMoreSubBtn');
+  if (moreBtn) {
+    const isMore = (memState.sub === 'sessions' || memState.sub === 'native');
+    moreBtn.classList.toggle('active', isMore);
+    moreBtn.textContent = memState.sub === 'sessions' ? '索引 ▾' : (memState.sub === 'native' ? '原生 ▾' : '更多 ▾');
+  }
+}
 function memSetFilter(flt) {
   memState.specialView = '';
   memState.filter = flt || '';
   if (flt === 'quarantined' || flt === 'suppressed') memState.sub = 'archived';
   else if (flt === 'stale') memState.sub = 'active';
-  document.querySelectorAll('#rpMemoryBody .mem-sub-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.memSub === memState.sub);
-  });
+  _memSyncSubBtns();
+  syncMemFilterBadge();
   loadMemoryPanel(true);
 }
 function _memCurrentPaneCtx() {
@@ -123,14 +150,17 @@ function memSwitchSub(sub) {
   memState.specialView = '';
   memState.filter = '';
   memState.sub = (sub === 'pending' || sub === 'archived' || sub === 'native' || sub === 'sessions') ? sub : 'active';
-  document.querySelectorAll('#rpMemoryBody .mem-sub-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.memSub === memState.sub);
-  });
+  _memSyncSubBtns();
+  syncMemFilterBadge();
   const filterRow = document.getElementById('memFilterBar');
-  const chipRow = document.getElementById('memChipFilters');
+  const filterPop = document.getElementById('memFilterPop');
   const showF = (memState.sub !== 'native' && memState.sub !== 'sessions');
   if (filterRow) filterRow.style.display = showF ? 'flex' : 'none';
-  if (chipRow) chipRow.style.display = showF ? 'flex' : 'none';
+  if (filterPop && !showF) {
+    filterPop.style.display = 'none';
+    const fb = document.getElementById('memFilterPopBtn');
+    if (fb) fb.classList.remove('btn-active');
+  }
   _memSyncStatsBar();
   loadMemoryPanel(true);
 }

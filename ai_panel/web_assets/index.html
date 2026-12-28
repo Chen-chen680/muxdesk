@@ -38,53 +38,6 @@
       <svg class="ico" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
       <span class="lbl-md">待审批</span> <span class="unread-badge" id="inboxBadge" style="display:none">0</span>
     </button>
-    <button class="btn" onclick="openNotifModal()" title="通知">
-      <svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-      <span class="lbl-md">通知</span> <span class="unread-badge" id="notifBadge" style="display:none">0</span>
-    </button>
-    <button class="btn" onclick="openNodesModal()" title="节点">
-      <svg class="ico" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
-      <span class="lbl-md">节点</span> <span id="nodeCount" style="color:var(--muted)">1</span>
-    </button>
-    <button type="button" class="btn" onclick="openFavModal()" title="收藏">
-      <span style="color:var(--wait);font-size:13px;line-height:1">★</span>
-      <span class="lbl-md">收藏</span> <span id="favCount" style="color:var(--muted);font-variant-numeric:tabular-nums">0</span>
-    </button>
-    <div class="font-wrap">
-      <button type="button" class="btn" id="fontBtn" onclick="toggleFontMenu(event)" title="字体与字号">Aa</button>
-      <div class="font-pop" id="fontMenu" role="dialog" aria-label="字体与字号">
-        <div>
-          <div class="font-sec-lbl">字体</div>
-          <div class="font-fam-grid" id="fontFamGrid"></div>
-        </div>
-        <div>
-          <div class="font-sec-lbl">字号</div>
-          <div class="font-sz-row">
-            <button type="button" class="btn btn-sm" onclick="stepFontSize(-1)">A-</button>
-            <span class="font-sz-val" id="fontSizeVal">14.5px</span>
-            <button type="button" class="btn btn-sm" onclick="stepFontSize(1)">A+</button>
-          </div>
-          <div class="font-sz-pills" id="fontSzPills"></div>
-        </div>
-        <div>
-          <div class="font-sec-lbl">行距</div>
-          <div class="font-sz-pills" id="fontLhPills"></div>
-        </div>
-        <div class="font-opt-row">
-          <span class="font-sec-lbl" style="margin:0">代码软换行</span>
-          <button type="button" class="btn btn-sm" id="codeWrapGlobalBtn" onclick="toggleGlobalCodeWrap()" style="height:24px;padding:0 8px;font-size:11px">关</button>
-        </div>
-      </div>
-    </div>
-    <div class="theme-wrap">
-      <button type="button" class="btn" id="themeBtn" onclick="toggleThemeMenu(event)" title="选择主题">
-        <span class="theme-swatch" id="themeSwatch"></span>
-        <span class="lbl-md" id="themeLabel">石墨</span>
-        <span style="font-size:9px;opacity:.65">▾</span>
-      </button>
-      <div class="theme-pop" id="themeMenu" role="menu"></div>
-    </div>
-    <span class="h-sep hide-sm"></span>
     <button type="button" class="btn hide-sm" id="multiLayoutBtn" onclick="openMultiLayoutEntry()" title="多会话分屏布局（左右 / 上下 / 三列 / 四宫格）">
       <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>
       <span class="lbl-md">分屏</span>
@@ -93,7 +46,67 @@
       <svg class="ico" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
       新建
     </button>
-    <button class="btn btn-ghost hide-sm" onclick="logout()" title="退出登录" id="userLabel">退出</button>
+    <div class="hdr-set-wrap" id="hdrSettingsWrap">
+      <button type="button" class="btn hdr-set-btn" id="hdrSettingsBtn" onclick="toggleHdrSettingsMenu(event)" title="通知、节点、收藏、排版、主题与账户" aria-haspopup="menu" aria-expanded="false">
+        <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
+        <span class="hdr-set-dot" id="hdrSettingsDot" style="display:none"></span>
+      </button>
+      <div class="hdr-set-menu" id="hdrSettingsMenu" role="menu" aria-label="系统菜单">
+        <button type="button" class="hdr-mi" onclick="closeHdrSettingsMenu();openNotifModal()">
+          <span class="hdr-mi-l"><svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span>通知中心</span></span>
+          <span class="unread-badge" id="notifBadge" style="display:none">0</span>
+        </button>
+        <button type="button" class="hdr-mi" onclick="closeHdrSettingsMenu();openNodesModal()">
+          <span class="hdr-mi-l"><svg class="ico" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg><span>节点管理</span></span>
+          <span class="hdr-mi-cnt" id="nodeCount">1</span>
+        </button>
+        <button type="button" class="hdr-mi" onclick="closeHdrSettingsMenu();openFavModal()">
+          <span class="hdr-mi-l"><span style="color:var(--wait);font-size:13px;line-height:1;width:15px;text-align:center">★</span><span>收藏夹</span></span>
+          <span class="hdr-mi-cnt" id="favCount">0</span>
+        </button>
+        <div class="hdr-sep"></div>
+        <div class="font-wrap hdr-sub-wrap">
+          <button type="button" class="hdr-mi" id="fontBtn" onclick="toggleFontMenu(event)" title="字体、字号、行距与软换行">
+            <span class="hdr-mi-l"><span class="hdr-aa-ico">Aa</span><span>阅读排版</span></span>
+            <span class="hdr-mi-r">▾</span>
+          </button>
+          <div class="font-pop" id="fontMenu" role="dialog" aria-label="字体与字号">
+            <div>
+              <div class="font-sec-lbl">字体</div>
+              <div class="font-fam-grid" id="fontFamGrid"></div>
+            </div>
+            <div>
+              <div class="font-sec-lbl">字号</div>
+              <div class="font-sz-row">
+                <button type="button" class="btn btn-sm" onclick="stepFontSize(-1)">A-</button>
+                <span class="font-sz-val" id="fontSizeVal">14.5px</span>
+                <button type="button" class="btn btn-sm" onclick="stepFontSize(1)">A+</button>
+              </div>
+              <div class="font-sz-pills" id="fontSzPills"></div>
+            </div>
+            <div>
+              <div class="font-sec-lbl">行距</div>
+              <div class="font-sz-pills" id="fontLhPills"></div>
+            </div>
+            <div class="font-opt-row">
+              <span class="font-sec-lbl" style="margin:0">代码软换行</span>
+              <button type="button" class="btn btn-sm" id="codeWrapGlobalBtn" onclick="toggleGlobalCodeWrap()" style="height:24px;padding:0 8px;font-size:11px">关</button>
+            </div>
+          </div>
+        </div>
+        <div class="theme-wrap hdr-sub-wrap">
+          <button type="button" class="hdr-mi" id="themeBtn" onclick="toggleThemeMenu(event)" title="选择主题">
+            <span class="hdr-mi-l"><span class="theme-swatch" id="themeSwatch"></span><span>界面主题</span></span>
+            <span class="hdr-mi-r"><span id="themeLabel">石墨</span> ▾</span>
+          </button>
+          <div class="theme-pop" id="themeMenu" role="menu"></div>
+        </div>
+        <div class="hdr-sep"></div>
+        <button type="button" class="hdr-mi danger" onclick="closeHdrSettingsMenu();logout()" title="退出登录" id="userLabel">
+          <span class="hdr-mi-l"><svg class="ico" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg><span>退出登录</span></span>
+        </button>
+      </div>
+    </div>
   </div>
 </header>
 
@@ -145,9 +158,14 @@
     <div class="ws-tabbar" id="wsTabBar" style="display:none" role="tablist" aria-label="已打开会话与分屏布局">
       <div class="ws-tabbar-scroll" id="wsTabScroll"></div>
       <div class="ws-tabbar-acts">
-        <button type="button" class="wt-qbtn" onclick="quickSplitFromTabs('split_2h')" title="用已打开标签一键左右分屏">左右</button>
-        <button type="button" class="wt-qbtn" onclick="quickSplitFromTabs('split_3h')" title="用已打开标签一键三列分屏">三列</button>
-        <button type="button" class="wt-qbtn" onclick="quickSplitFromTabs('split_4')" title="用已打开标签一键四窗宫格">四格</button>
+        <div class="menu-wrap" id="wsSplitWrap">
+          <button type="button" class="wt-qbtn" id="wsSplitBtn" onclick="togglePopMenu('wsSplitMenu',event)" title="用已打开标签一键分屏">分屏 ▾</button>
+          <div class="menu-pop compact-pop" id="wsSplitMenu" role="menu">
+            <button type="button" onclick="closeAllSmallPops();quickSplitFromTabs('split_2h')">左右两列</button>
+            <button type="button" onclick="closeAllSmallPops();quickSplitFromTabs('split_3h')">三列并排</button>
+            <button type="button" onclick="closeAllSmallPops();quickSplitFromTabs('split_4')">四窗宫格</button>
+          </div>
+        </div>
         <button type="button" class="wt-qbtn" onclick="openQuickNewTerminal()" title="新建普通 Shell 终端窗口">+ 终端</button>
         <button type="button" class="wt-qbtn wt-add" onclick="openLayoutModal()" title="新建自定义命名布局">+ 布局</button>
       </div>
@@ -206,11 +224,16 @@
           <span class="ws-meta hide-sm" id="dMeta">-</span>
         </div>
         <div class="ws-right">
+          <div class="ws-btw-pill" id="wsBtwPill" style="display:none" title="检测到终端已开启旁路侧栏">
+            <button type="button" class="ws-btw-main" onclick="openBtwDrawerForPane()" id="wsBtwPillOpen">
+              <span class="btw-dot"></span><span id="wsBtwPillTxt">Side 分栏已开</span>
+            </button>
+            <button type="button" class="ws-btw-exit" onclick="exitBtwMode()" id="wsBtwPillExit" title="退出旁路模式">退出</button>
+          </div>
           <button type="button" class="btn btn-sm mob-wait-pill" id="mobWaitPill" style="display:none" onclick="openInboxModal()" title="其他待处理或异常会话">待办 <b id="mobWaitCnt">0</b></button>
           <button class="btn btn-sm btn-ok" id="wsApproveBtn" style="display:none" onclick="sendApprove('y')" title="批准 (y)">批准</button>
           <button class="btn btn-sm btn-warn" id="wsRejectBtn" style="display:none" onclick="sendApprove('n')" title="拒绝 (n)">拒绝</button>
           <button class="btn btn-sm" id="wsCancelBtn" onclick="sendCancel()" title="中断 (Ctrl-C)">中断</button>
-          <button class="btn btn-sm" id="termToggleBtn" onclick="toggleTerminalView()" title="切换对话 / 终端视图">终端</button>
           <button class="btn btn-sm" id="keypadToggleBtn" onclick="toggleKeypad()" title="交互按键">按键</button>
           <button class="btn btn-sm" id="rightPanelToggleBtn" onclick="toggleRightPanel()" title="右侧产物与子 Agent 面板">面板</button>
           <div class="menu-wrap">
@@ -239,7 +262,7 @@
       <div class="tabs">
         <div class="tab-group">
           <div class="tab active" data-tab="transcript" onclick="switchTab('transcript')">对话</div>
-          <div class="tab" data-tab="tail" onclick="switchTab('tail')">终端</div>
+          <div class="tab" id="termToggleBtn" data-tab="tail" onclick="switchTab('tail')">终端</div>
           <div class="tab" data-tab="git_diff" onclick="switchTab('git_diff')">改动</div>
           <div class="tab" data-tab="tool_info" onclick="switchTab('tool_info')">详情</div>
           <div class="tab" data-tab="events" onclick="switchTab('events')">日志</div>
@@ -257,7 +280,7 @@
             <button class="btn" id="termFindBtn" style="padding:2px 7px;font-size:11px" onclick="toggleTermSearch()" title="在终端输出中查找 (Ctrl/Cmd+F)">查找</button>
             <button class="btn" style="padding:2px 7px;font-size:11px" onclick="copyPlainTail()">复制</button>
           </div>
-          <button class="btn" style="padding:2px 7px;font-size:11px" onclick="refreshActiveTab()">刷新</button>
+          <button class="btn btn-ghost" style="padding:2px 7px;font-size:13px;line-height:1" onclick="refreshActiveTab()" title="刷新当前视图">↻</button>
         </div>
       </div>
 
@@ -359,16 +382,31 @@
               <button class="btn btn-sm" id="modelPickBtn" onclick="toggleModelPop(event)" title="切换模型与思考强度"><span class="mp-dot"></span><span class="mp-txt" id="modelPickTxt">模型</span><span class="mp-chev">▾</span></button>
               <button type="button" class="btn btn-sm" id="imgPickBtn" onclick="pickImageFiles()" title="添加/粘贴图片 (PNG/JPEG/WebP/GIF，最多 4 张，单张 ≤ 8MB)">图片</button>
               <input type="file" id="imgFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" onchange="onImgFilePicked(event)">
-              <button class="btn btn-sm" id="mdToggleBarBtn" onclick="toggleMdToolbar()" title="Markdown 工具栏与预览">MD</button>
-              <button class="btn btn-sm" onclick="openStatusModal()" title="状态、周额度与 Token 用量">用量</button>
-              <button class="btn btn-sm" id="artifactBtn" style="display:none" onclick="openArtifactBrowser()" title="浏览会话产物 (/artifact)">产物</button>
-              <button class="btn btn-sm" onclick="openSkillsModal()" title="命令与 Skills">Skills <span id="skillBadgeCount" style="color:var(--muted)">0</span></button>
-              <div id="quickCmds"></div>
+              <button type="button" class="btn btn-sm btw-toggle-btn" id="btwToggleBtn" onclick="toggleBtwDrawer()" title="打开/关闭右侧旁路 /btw · /side 侧栏"><span class="btw-dot"></span><span>/btw</span></button>
+              <div class="menu-wrap pop-up" id="compToolsWrap">
+                <button type="button" class="btn btn-sm" id="compToolsBtn" onclick="togglePopMenu('compToolsPop',event)" title="Markdown 工具栏、用量、产物与快捷命令">+ 工具</button>
+                <div class="menu-pop comp-tools-pop" id="compToolsPop" role="menu">
+                  <div class="pop-sec-lbl">常用功能</div>
+                  <div class="pop-btn-row">
+                    <button type="button" class="btn btn-sm" id="mdToggleBarBtn" onclick="closeAllSmallPops();toggleMdToolbar()" title="Markdown 工具栏与预览">MD</button>
+                    <button type="button" class="btn btn-sm" onclick="closeAllSmallPops();openStatusModal()" title="状态、周额度与 Token 用量">用量</button>
+                    <button type="button" class="btn btn-sm" id="artifactBtn" style="display:none" onclick="closeAllSmallPops();openArtifactBrowser()" title="浏览会话产物 (/artifact)">产物</button>
+                    <button type="button" class="btn btn-sm" onclick="closeAllSmallPops();openSkillsModal()" title="命令与 Skills">Skills <span id="skillBadgeCount" style="color:var(--muted)">0</span></button>
+                  </div>
+                  <div class="pop-sec-lbl" style="margin-top:6px">快捷命令</div>
+                  <div id="quickCmds" class="pop-quick-cmds"></div>
+                </div>
+              </div>
             </div>
             <div class="composer-bar-right">
               <button class="composer-q-pill" id="composerQueuePill" style="display:none" onclick="switchTab('queue')" title="待发送草稿">暂存 0</button>
-              <label class="chk" title="勾选后暂存在本地，不直接发送给 Agent"><input type="checkbox" id="queueSend"> 暂存</label>
-              <label class="chk" title="新输出自动滚动到底部"><input type="checkbox" id="autoScroll" checked> 贴底</label>
+              <div class="menu-wrap pop-up pop-right" id="compOptsWrap">
+                <button type="button" class="btn btn-sm btn-ghost" id="compOptsBtn" onclick="togglePopMenu('compOptsPop',event)" title="发送选项（暂存 / 贴底）">选项 ▾</button>
+                <div class="menu-pop compact-pop" id="compOptsPop" role="menu">
+                  <label class="pop-chk-row" title="勾选后暂存在本地，不直接发送给 Agent"><input type="checkbox" id="queueSend"> <span>暂存草稿</span></label>
+                  <label class="pop-chk-row" title="新输出自动滚动到底部"><input type="checkbox" id="autoScroll" checked> <span>自动贴底</span></label>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -428,43 +466,63 @@
         <button type="button" class="mem-sub-btn active" data-mem-sub="active" onclick="memSwitchSub('active')">生效中</button>
         <button type="button" class="mem-sub-btn" data-mem-sub="pending" onclick="memSwitchSub('pending')">待审 <span id="memSubPendingCnt">0</span></button>
         <button type="button" class="mem-sub-btn" data-mem-sub="archived" onclick="memSwitchSub('archived')">归档</button>
-        <button type="button" class="mem-sub-btn" data-mem-sub="sessions" onclick="memSwitchSub('sessions')">索引</button>
-        <button type="button" class="mem-sub-btn" data-mem-sub="native" onclick="memSwitchSub('native')">原生文件</button>
+        <div class="menu-wrap" id="memMoreSubWrap">
+          <button type="button" class="mem-sub-btn" id="memMoreSubBtn" onclick="togglePopMenu('memMoreSubMenu',event)">更多 ▾</button>
+          <div class="menu-pop compact-pop" id="memMoreSubMenu" role="menu">
+            <button type="button" class="mem-sub-btn" data-mem-sub="sessions" onclick="closeAllSmallPops();memSwitchSub('sessions')">L0 会话索引</button>
+            <button type="button" class="mem-sub-btn" data-mem-sub="native" onclick="closeAllSmallPops();memSwitchSub('native')">原生记忆文件</button>
+          </div>
+        </div>
+        <button type="button" class="btn btn-sm" style="margin-left:auto" onclick="openMemEditModal('')">+ 记忆</button>
       </div>
-      <div class="mem-stats-bar" id="memStatsBar" style="display:none"></div>
       <div class="mem-filter-bar" id="memFilterBar">
         <input class="input" id="memSearchInput" placeholder="搜索记忆..." oninput="memOnSearchInput(this.value)">
-        <select class="select" id="memScopeSel" onchange="memOnScopeChange(this.value)">
-          <option value="current">当前上下文</option>
-          <option value="global">全局</option>
-          <option value="project">项目</option>
-          <option value="node">本节点</option>
-          <option value="all">全部</option>
-        </select>
-        <button type="button" class="btn btn-sm" onclick="openMemEditModal('')">+ 记忆</button>
+        <button type="button" class="btn btn-sm mem-flt-toggle" id="memFilterPopBtn" onclick="toggleMemFilterPop()" title="作用域、状态筛选与统计">
+          筛选<span class="aside-filter-cnt" id="memFilterPopBadge" style="display:none">0</span>
+        </button>
+        <div class="menu-wrap pop-right" id="memToolsWrap">
+          <button type="button" class="btn btn-sm" id="memToolsBtn" onclick="togglePopMenu('memToolsPop',event)" title="提炼、体检、诊断、MCP 与导出">⋯</button>
+          <div class="menu-pop mem-tools-pop" id="memToolsPop" role="menu">
+            <div class="mem-tool-eng-row">
+              <button type="button" class="btn btn-sm mem-act-primary" id="memExtractBtn" onclick="closeAllSmallPops();memExtractCurrent()" title="用本机 CLI 按需提炼当前会话记忆候选">提炼会话</button>
+              <select class="select mem-eng-sel" id="memEngineSel" title="提炼引擎">
+                <option value="auto">auto</option>
+                <option value="claude">claude</option>
+                <option value="codex">codex</option>
+                <option value="agy">agy</option>
+              </select>
+            </div>
+            <div class="hdr-sep"></div>
+            <button type="button" onclick="closeAllSmallPops();memOpenAudit()" title="体检：过期、隔离、重复、冷记忆与未归一化目录">记忆体检</button>
+            <button type="button" onclick="closeAllSmallPops();memOpenDoctor()" title="诊断：本机指引、数据库、快照与远端节点版本">系统诊断</button>
+            <button type="button" onclick="closeAllSmallPops();copyMemoryMcpConfig()">复制 MCP 配置</button>
+            <button type="button" onclick="closeAllSmallPops();copyMemoryGuide()">复制接入指引</button>
+            <div class="hdr-sep"></div>
+            <button type="button" onclick="closeAllSmallPops();exportMemoriesFile('md',true)">导出 Markdown</button>
+            <button type="button" onclick="closeAllSmallPops();exportMemoriesFile('json',true)">导出 JSON</button>
+            <button type="button" onclick="closeAllSmallPops();exportMemoriesFile('json',false)" title="剔除 node 私有记忆">分享导出（脱敏）</button>
+          </div>
+        </div>
       </div>
-      <div class="mem-chip-filters" id="memChipFilters">
-        <button type="button" class="mem-fchip active" data-mem-flt="" onclick="memSetFilter('')">全部</button>
-        <button type="button" class="mem-fchip" data-mem-flt="stale" onclick="memSetFilter('stale')">疑似过期 <span id="memFltStaleCnt">0</span></button>
-        <button type="button" class="mem-fchip" data-mem-flt="recent_auto" onclick="memSetFilter('recent_auto')">近24h自动 <span id="memFltAutoCnt">0</span></button>
-        <button type="button" class="mem-fchip" data-mem-flt="quarantined" onclick="memSetFilter('quarantined')">已隔离 <span id="memFltQuarCnt">0</span></button>
-        <button type="button" class="mem-fchip" data-mem-flt="suppressed" onclick="memSetFilter('suppressed')">禁重记</button>
-      </div>
-      <div class="mem-tools-row">
-        <button type="button" class="btn btn-sm mem-act-primary" id="memExtractBtn" onclick="memExtractCurrent()" title="用本机 CLI 按需提炼当前会话记忆候选">提炼会话</button>
-        <select class="select mem-eng-sel" id="memEngineSel" title="提炼引擎">
-          <option value="auto">auto</option>
-          <option value="claude">claude</option>
-          <option value="codex">codex</option>
-          <option value="agy">agy</option>
-        </select>
-        <button type="button" class="btn btn-sm btn-ghost" onclick="memOpenAudit()" title="体检：过期、隔离、重复、冷记忆与未归一化目录">体检</button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick="memOpenDoctor()" title="诊断：本机指引、数据库、快照与远端节点版本">诊断</button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick="copyMemoryMcpConfig()">MCP 配置</button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick="copyMemoryGuide()">指引</button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('md',true)">MD</button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('json',true)">JSON</button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick="exportMemoriesFile('json',false)" title="剔除 node 私有记忆">分享导出</button>
+      <div class="mem-filter-pop" id="memFilterPop" style="display:none">
+        <div class="mem-stats-bar" id="memStatsBar" style="display:none"></div>
+        <div class="mem-filter-pop-row">
+          <span class="mem-fp-lbl">作用域</span>
+          <select class="select" id="memScopeSel" onchange="memOnScopeChange(this.value);syncMemFilterBadge()">
+            <option value="current">当前上下文</option>
+            <option value="global">全局</option>
+            <option value="project">项目</option>
+            <option value="node">本节点</option>
+            <option value="all">全部</option>
+          </select>
+        </div>
+        <div class="mem-chip-filters" id="memChipFilters">
+          <button type="button" class="mem-fchip active" data-mem-flt="" onclick="memSetFilter('')">全部</button>
+          <button type="button" class="mem-fchip" data-mem-flt="stale" onclick="memSetFilter('stale')">疑似过期 <span id="memFltStaleCnt">0</span></button>
+          <button type="button" class="mem-fchip" data-mem-flt="recent_auto" onclick="memSetFilter('recent_auto')">近24h自动 <span id="memFltAutoCnt">0</span></button>
+          <button type="button" class="mem-fchip" data-mem-flt="quarantined" onclick="memSetFilter('quarantined')">已隔离 <span id="memFltQuarCnt">0</span></button>
+          <button type="button" class="mem-fchip" data-mem-flt="suppressed" onclick="memSetFilter('suppressed')">禁重记</button>
+        </div>
       </div>
       <div class="mem-list" id="memListBody"></div>
     </div>
@@ -855,26 +913,43 @@
   </div>
 </div></div>
 
-<div class="btw-drawer" id="btwDrawer" role="complementary" aria-label="旁路提问回答">
+<div class="btw-drawer" id="btwDrawer" role="complementary" aria-label="旁路提问侧栏">
+  <div class="btw-drw-split-bar">
+    <span class="btw-split-indicator"><span class="btw-side-left">主窗口</span><span class="btw-split-arrow">← | →</span><span class="btw-side-right">旁路 Side</span></span>
+    <span class="btw-drw-st" id="btwDrwStatus"></span>
+  </div>
   <div class="btw-drw-hdr">
     <div class="row" style="gap:6px;min-width:0;flex:1">
       <span class="sk-mode-tag btw" id="btwDrwTag">/btw</span>
       <span class="btw-drw-meta" id="btwDrwMeta">-</span>
-      <span class="btw-drw-st" id="btwDrwStatus"></span>
     </div>
     <div class="row" style="gap:3px;flex:0 0 auto">
       <button type="button" class="btn btn-sm btn-ghost btw-hbtn" id="btwDrwModeBtn" onclick="toggleBtwDrawerMode()" title="切换 Markdown 渲染 / 原始提取文本">原文</button>
-      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="copyBtwAnswer()" title="复制回答">复制</button>
-      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="followUpBtwDrawer()" title="继续发起旁路提问">追问</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="copyBtwAnswer()" title="复制当前回答">复制</button>
       <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="openBtwInTerminal()" title="在终端查看原始界面">终端</button>
-      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="closeBtwDrawer(true)" title="关闭卡片并向终端发送 Esc 退出旁路模式">关闭</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="closeBtwDrawer(false)" title="收起侧栏面板（不关闭终端里的旁路）">收起</button>
     </div>
   </div>
-  <div class="btw-drw-q" id="btwDrwQ"></div>
-  <div class="btw-drw-body" id="btwDrwBody"><div class="btw-drw-wait">正在等待旁路回答…</div></div>
+  <div class="btw-drw-state-bar" id="btwDrwStateBar" style="display:none">
+    <span id="btwDrwStateTxt">当前终端侧栏已开启</span>
+    <button type="button" class="btn btn-sm btw-exit-btn" id="btwDrwExitTopBtn" onclick="closeBtwDrawer(true)">退出旁路</button>
+  </div>
+  <div class="btw-drw-q" id="btwDrwQ" style="display:none"></div>
+  <div class="btw-drw-scroll">
+    <div class="btw-drw-body" id="btwDrwBody"><div class="btw-drw-wait">输入问题开始旁路提问，不污染主对话记录</div></div>
+    <div class="btw-drw-hist" id="btwDrwHist" style="display:none"></div>
+  </div>
+  <div class="btw-drw-comp">
+    <textarea class="input btw-drw-inp" id="btwDrwInput" rows="2" placeholder="输入旁路追问（Enter 发送，Shift+Enter 换行）..." onkeydown="onBtwDrawerInputKeydown(event)"></textarea>
+    <button type="button" class="btn btn-sm btn-primary btw-drw-send" onclick="sendBtwDrawerFollowup()">发送</button>
+  </div>
   <div class="btw-drw-foot">
-    <span id="btwDrwFootHint">独立于主对话上下文（后台抓取并渲染为 Markdown）</span>
-    <button type="button" class="btn btn-sm btn-ghost" style="height:22px;padding:0 6px;font-size:11px" onclick="closeBtwDrawer(false)" title="仅隐藏卡片，不向终端发送 Esc">仅收起</button>
+    <span id="btwDrwFootHint">独立本地记录（不写入主对话 JSONL）</span>
+    <div class="row" style="gap:4px">
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="clearBtwHistory()" title="清空当前会话的本地旁路记录">清空</button>
+      <button type="button" class="btn btn-sm btn-ghost btw-hbtn" onclick="closeBtwDrawer(false)" title="仅隐藏面板，不发送退出键">收起面板</button>
+      <button type="button" class="btn btn-sm btw-hbtn btw-exit-foot" id="btwDrwExitFootBtn" onclick="closeBtwDrawer(true)" title="向终端发送退出键并验证是否已退出旁路">退出旁路</button>
+    </div>
   </div>
 </div>
 

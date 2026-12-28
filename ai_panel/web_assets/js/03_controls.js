@@ -971,12 +971,12 @@ function autoSizeComposer() {
   if (sendTa.value && sendTa.scrollHeight > minH) {
     sendTa.style.height = Math.min(sendTa.scrollHeight, maxH) + 'px';
   }
-  const autoPv = document.getElementById('sendAutoMdPreview');
-  if (autoPv && typeof scheduleAutoMdPreview === 'function') {
+  const mdHl = document.getElementById('sendMdHl');
+  if (mdHl && typeof syncInlineMdBackdrop === 'function') {
     if (mdPreviewOn || !sendTa.value.trim()) {
-      if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(autoPv);
+      if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(mdHl, sendTa);
     } else {
-      scheduleAutoMdPreview(sendTa, autoPv);
+      syncInlineMdBackdrop(sendTa, mdHl);
     }
   }
 }

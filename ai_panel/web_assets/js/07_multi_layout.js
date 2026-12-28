@@ -500,13 +500,15 @@ function _mlBuildTileInner(idx, slot) {
        <div class="ml-ip-bar" id="mlIp_${idx}" style="display:none"></div>
        <div class="ml-comp" ondragover="mlOnFileDragOver(event,${idx})" ondragleave="mlOnFileDragLeave(event,${idx})" ondrop="mlOnFileDrop(event,${idx})">
          <div class="paste-strip" id="mlPasteStrip_${idx}" style="display:none"></div>
-         <div class="md-auto-preview md-view ml-auto-md" id="mlMdPv_${idx}" style="display:none"></div>
          <div class="ml-img-strip" id="mlImgStrip_${idx}"></div>
          <div class="ml-comp-row">
            <button type="button" class="ml-img-btn" onclick="mlPickImage(${idx})" title="添加/粘贴截图 (支持 Ctrl+V 粘贴或拖入图片)">
              <svg class="ico" viewBox="0 0 24 24" style="width:14px;height:14px"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
            </button>
-           <textarea class="ml-input" id="mlInput_${idx}" rows="1" placeholder="支持 Markdown、粘贴图片（Enter 发送 · Shift+Enter 换行）" onkeydown="mlOnInputKey(event,${idx})" oninput="mlOnInputDraft(${idx},this.value,this)" onpaste="mlOnPaste(event,${idx})">${esc(draftVal)}</textarea>
+           <div class="md-inline-wrap ml-md-wrap">
+             <div class="md-inline-hl ml-md-hl" id="mlMdHl_${idx}" aria-hidden="true"></div>
+             <textarea class="ml-input" id="mlInput_${idx}" rows="1" placeholder="支持 Markdown 实时着色、粘贴图片（Enter 发送 · Shift+Enter 换行）" onkeydown="mlOnInputKey(event,${idx})" oninput="mlOnInputDraft(${idx},this.value,this)" onpaste="mlOnPaste(event,${idx})">${esc(draftVal)}</textarea>
+           </div>
            <button type="button" class="btn btn-sm btn-primary ml-send-btn" onclick="mlSendFromSlot(${idx})">发送</button>
          </div>
        </div>`
@@ -885,7 +887,7 @@ function renderMultiLayout(forceRebuild) {
       else {
         mlRenderImgStrip(idx);
         _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
-      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdPv_' + idx));
+      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdHl_' + idx));
       if (slot.key && typeof syncPasteChips === 'function') syncPasteChips(slot.key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
       }
       const rt = mlRuntime[idx];
@@ -955,7 +957,7 @@ function mlAssignSlot(idx, key) {
     else {
       mlRenderImgStrip(idx);
       _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
-      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdPv_' + idx));
+      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdHl_' + idx));
       if (lay.slots[idx] && lay.slots[idx].key && typeof syncPasteChips === 'function') syncPasteChips(lay.slots[idx].key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
     }
   }
@@ -1003,7 +1005,7 @@ function mlSetSlotTab(idx, tab) {
     else {
       mlRenderImgStrip(idx);
       _mlAutoSizeEl(document.getElementById('mlInput_' + idx));
-      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdPv_' + idx));
+      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(document.getElementById('mlInput_' + idx), document.getElementById('mlMdHl_' + idx));
       if (lay.slots[idx] && lay.slots[idx].key && typeof syncPasteChips === 'function') syncPasteChips(lay.slots[idx].key, document.getElementById('mlInput_' + idx), 'mlPasteStrip_' + idx);
     }
   }
@@ -1228,7 +1230,7 @@ function mlOnInputDraft(idx, val, el) {
   if (p && el && typeof syncPasteChips === 'function') syncPasteChips(p.remote_key, el, 'mlPasteStrip_' + idx);
   if (el) _mlAutoSizeEl(el);
   if (el && typeof scheduleAutoMdPreview === 'function') {
-    scheduleAutoMdPreview(el, document.getElementById('mlMdPv_' + idx));
+    scheduleAutoMdPreview(el, document.getElementById('mlMdHl_' + idx));
   }
   if (el) mlUpdateAc(idx, el);
 }
@@ -1352,7 +1354,7 @@ async function mlSendFromSlot(idx) {
   optList.push(optItem);
   if (optList.length > 8) optList.splice(0, optList.length - 8);
   if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
-  if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(document.getElementById('mlMdPv_' + idx));
+  if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(document.getElementById('mlMdHl_' + idx));
   if (typeof clearPasteChips === 'function') clearPasteChips(p.remote_key, 'mlPasteStrip_' + idx);
   if (mlRuntime[idx]) { mlRuntime[idx].lastDraft = ''; mlRuntime[idx].hIdx = -1; }
   if (typeof clearComposerDraft === 'function') clearComposerDraft(p.remote_key);
@@ -2051,7 +2053,7 @@ function mlOnBcPaste(ev) {
   if (el && typeof maybeFoldPastedText === 'function') {
     maybeFoldPastedText(ev, el, '__broadcast__', 'mlBcPasteStrip', (t) => {
       _mlAutoSizeEl(t);
-      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(t, document.getElementById('mlBcAutoMdPreview'));
+      if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(t, document.getElementById('mlBcMdHl'));
     });
   }
 }
@@ -2087,7 +2089,7 @@ function mlOnBcKey(ev) {
   const el = ev.target;
   if (typeof handleSmartMdKeydown === 'function' && handleSmartMdKeydown(ev, el, (t) => {
     _mlAutoSizeEl(t);
-    scheduleAutoMdPreview(t, document.getElementById('mlBcAutoMdPreview'));
+    scheduleAutoMdPreview(t, document.getElementById('mlBcMdHl'));
   }, false)) return;
   if ((ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) || (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey))) {
     ev.preventDefault();
@@ -2153,7 +2155,7 @@ async function mlSendBroadcast() {
   }
   if (okCnt > 0) {
     if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
-    if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(document.getElementById('mlBcAutoMdPreview'));
+    if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(document.getElementById('mlBcMdHl'));
     if (typeof clearPasteChips === 'function') clearPasteChips('__broadcast__', 'mlBcPasteStrip');
     mlBcImages = [];
     mlRenderBcImgStrip();

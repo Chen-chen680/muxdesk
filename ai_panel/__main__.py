@@ -845,7 +845,12 @@ def main(argv=None) -> int:
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             elif res.get("ok"):
-                print("Deduped (already exists)." if res.get("deduped") else "Submitted memory candidate (pending review).")
+                if res.get("deduped"):
+                    print("Deduped (already exists).")
+                elif (res.get("item") or {}).get("status") == "active":
+                    print("Saved and activated memory (id={}).".format((res.get("item") or {}).get("id", "")))
+                else:
+                    print("Submitted memory candidate (pending review).")
             else:
                 print("Error: {}".format(res.get("error")), file=sys.stderr)
             return 0 if res.get("ok") else 1
@@ -862,9 +867,22 @@ def main(argv=None) -> int:
                     "project_key": pk_v if m_f else "",
                     "node": args.node,
                     "limit": str(max(1, min(int(a_obj.get("limit") or 5), 10))),
+                    "mode": str(a_obj.get("mode") or "auto"),
                     "record_hit": "1",
                 })
                 return a2a.a2a_http_call(hub_url, token, "GET", "/api/memories?" + qs, timeout=15.0)
+
+            def _mcp_get(a_obj):
+                raw_ids = a_obj.get("ids") if isinstance(a_obj.get("ids"), list) else []
+                qs = urllib.parse.urlencode({"ids": ",".join(str(x).strip() for x in raw_ids if str(x).strip()), "node": args.node})
+                return a2a.a2a_http_call(hub_url, token, "GET", "/api/memories/get?" + qs, timeout=15.0)
+
+            def _mcp_flag_stale(a_obj):
+                return a2a.a2a_http_call(
+                    hub_url, token, "POST", "/api/memories/flag_stale",
+                    {"id": str(a_obj.get("id") or ""), "reason": str(a_obj.get("reason") or ""), "node_id": args.node, "tool": "mcp"},
+                    timeout=15.0,
+                )
 
             def _mcp_propose(a_obj):
                 cv = str(a_obj.get("cwd") or default_cwd)
@@ -880,12 +898,18 @@ def main(argv=None) -> int:
                         "scope": sc, "scope_key": sk,
                         "kind": str(a_obj.get("kind") or "gotcha"),
                         "tags": str(a_obj.get("tags") or ""),
+                        "cwd": cv,
                         "node_id": args.node, "tool": "mcp", "run_git": False,
                     },
                     timeout=15.0,
                 )
 
-            return _mmcp.serve_mcp_stdio(_mcp_search, _mcp_propose, version=updater.get_local_version())
+            return _mmcp.serve_mcp_stdio(
+                _mcp_search, _mcp_propose,
+                version=updater.get_local_version(),
+                get_fn=_mcp_get,
+                flag_stale_fn=_mcp_flag_stale,
+            )
 
         p_mem.print_help()
         return 1

@@ -784,8 +784,7 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
   return out.join('\n');
 }
 
-/* ---- Shared Automatic Markdown Detection, Live Preview & Smart Editing ---- */
-const _autoMdTimers = new WeakMap();
+/* ---- Shared Automatic Markdown Detection, Inline Highlight & Smart Editing ---- */
 
 function hasMarkdownSyntax(raw) {
   const s = String(raw || '');
@@ -804,38 +803,113 @@ function hasMarkdownSyntax(raw) {
   return false;
 }
 
-function clearAutoMdPreview(pvEl) {
-  if (!pvEl) return;
-  const old = _autoMdTimers.get(pvEl);
-  if (old) { clearTimeout(old); _autoMdTimers.delete(pvEl); }
-  pvEl.style.display = 'none';
-  pvEl.innerHTML = '';
-  pvEl.removeAttribute('data-md-sig');
+const _mdHlBound = new WeakSet();
+
+function _hlInlineMdSegment(seg) {
+  let s = esc(seg);
+  // Inline code (`...`) first so markers inside code stay untouched.
+  const codeToks = [];
+  s = s.replace(/(`+)([^`\n]+?)\1/g, (_, tk, body) => {
+    const idx = codeToks.push(`<span class="mdl-code"><span class="mdl-mk">${tk}</span>${body}<span class="mdl-mk">${tk}</span></span>`) - 1;
+    return `\x00C${idx}\x00`;
+  });
+  // Links [label](url)
+  s = s.replace(/(!?\[)([^\]]+)(\]\()([^)\s]+)(\))/g, (_, o, txt, m, u, c) =>
+    `<span class="mdl-mk">${o}</span><span class="mdl-link">${txt}</span><span class="mdl-mk">${m}</span><span class="mdl-url">${u}</span><span class="mdl-mk">${c}</span>`
+  );
+  // Bold **...** or __...__ (text-shadow faux-bold avoids caret width drift!)
+  s = s.replace(/(\*\*|__)(?!\s)([^\n]+?)(?<!\s)\1/g, (_, mk, body) =>
+    `<span class="mdl-mk">${mk}</span><span class="mdl-b">${body}</span><span class="mdl-mk">${mk}</span>`
+  );
+  // Italic *...*
+  s = s.replace(/(^|[\s(（])(\*)(?!\s|\*)([^\n*]+?)(?<!\s)\2(?=$|[\s.,;:!?）)])/g, (_, pre, mk, body) =>
+    `${pre}<span class="mdl-mk">${mk}</span><span class="mdl-i">${body}</span><span class="mdl-mk">${mk}</span>`
+  );
+  // Strikethrough ~~...~~
+  s = s.replace(/(~~)(?!\s)([^\n~]+?)(?<!\s)\1/g, (_, mk, body) =>
+    `<span class="mdl-mk">${mk}</span><span class="mdl-s">${body}</span><span class="mdl-mk">${mk}</span>`
+  );
+  // Inline math $...$
+  s = s.replace(/(\$)(?!\s|\$)([^\n$]+?)(?<!\s)\1/g, (_, mk, body) =>
+    `<span class="mdl-mk">${mk}</span><span class="mdl-math">${body}</span><span class="mdl-mk">${mk}</span>`
+  );
+  s = s.replace(/\x00C(\d+)\x00/g, (_, i) => codeToks[Number(i)] || '');
+  return s;
 }
 
-function scheduleAutoMdPreview(el, pvEl) {
-  if (!el || !pvEl) return;
-  const old = _autoMdTimers.get(pvEl);
-  if (old) clearTimeout(old);
-  const val = String(el.value || '');
-  if (!val.trim() || !hasMarkdownSyntax(val)) {
-    clearAutoMdPreview(pvEl);
+function renderInlineMdHighlight(raw) {
+  const lines = String(raw || '').split('\n');
+  let inFence = false;
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (/^\s*```/.test(ln)) {
+      out.push(`<span class="mdl-fence">${esc(ln)}</span>`);
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      out.push(`<span class="mdl-code-ln">${esc(ln)}</span>`);
+      continue;
+    }
+    const hm = ln.match(/^(#{1,6}\s+)(.*)$/);
+    if (hm) {
+      out.push(`<span class="mdl-mk">${esc(hm[1])}</span><span class="mdl-h">${_hlInlineMdSegment(hm[2])}</span>`);
+      continue;
+    }
+    const qm = ln.match(/^(\s*&gt;\s?|\s*>\s?)(.*)$/);
+    if (qm) {
+      out.push(`<span class="mdl-qmk">${esc(qm[1])}</span><span class="mdl-q">${_hlInlineMdSegment(qm[2])}</span>`);
+      continue;
+    }
+    const lm = ln.match(/^(\s*(?:[-*+]\s+\[[ xX]\]|[-*+]|\d+\.)\s+)(.*)$/);
+    if (lm) {
+      out.push(`<span class="mdl-lmk">${esc(lm[1])}</span>${_hlInlineMdSegment(lm[2])}`);
+      continue;
+    }
+    if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(ln)) {
+      out.push(`<span class="mdl-mk">${esc(ln)}</span>`);
+      continue;
+    }
+    out.push(_hlInlineMdSegment(ln));
+  }
+  return out.join('\n') + (String(raw || '').endsWith('\n') ? ' ' : '');
+}
+
+function clearAutoMdPreview(hlEl, taEl) {
+  if (hlEl) {
+    hlEl.innerHTML = '';
+    hlEl.removeAttribute('data-md-sig');
+    hlEl.style.display = 'none';
+    const host = taEl || (hlEl.parentElement ? hlEl.parentElement.querySelector('textarea') : null);
+    if (host) host.classList.remove('is-md-live');
+  }
+}
+
+function syncInlineMdBackdrop(el, hlEl) {
+  if (!el || !hlEl) return;
+  if (!_mdHlBound.has(el)) {
+    _mdHlBound.add(el);
+    el.addEventListener('scroll', () => { hlEl.scrollTop = el.scrollTop; hlEl.scrollLeft = el.scrollLeft; }, { passive: true });
+  }
+  const cur = String(el.value || '');
+  if (!cur.trim() || !hasMarkdownSyntax(cur)) {
+    clearAutoMdPreview(hlEl, el);
     return;
   }
-  const run = () => {
-    _autoMdTimers.delete(pvEl);
-    const cur = String(el.value || '');
-    if (!cur.trim() || !hasMarkdownSyntax(cur)) {
-      clearAutoMdPreview(pvEl);
-      return;
-    }
-    const sig = `${cur.length}|${cur.slice(0, 48)}|${cur.slice(-48)}`;
-    if (pvEl.getAttribute('data-md-sig') === sig && pvEl.style.display === 'block') return;
-    pvEl.setAttribute('data-md-sig', sig);
-    pvEl.innerHTML = renderMarkdownRich(cur, true);
-    pvEl.style.display = 'block';
-  };
-  _autoMdTimers.set(pvEl, setTimeout(run, 80));
+  const sig = `${cur.length}|${cur.slice(0, 48)}|${cur.slice(-48)}`;
+  if (hlEl.getAttribute('data-md-sig') !== sig) {
+    hlEl.setAttribute('data-md-sig', sig);
+    hlEl.innerHTML = renderInlineMdHighlight(cur);
+  }
+  hlEl.style.display = 'block';
+  el.classList.add('is-md-live');
+  hlEl.scrollTop = el.scrollTop;
+  hlEl.scrollLeft = el.scrollLeft;
+}
+
+function scheduleAutoMdPreview(el, hlEl) {
+  syncInlineMdBackdrop(el, hlEl);
 }
 
 function mdApplyToEl(el, start, end, text, selStart, selEnd, onAfter) {

@@ -2892,13 +2892,16 @@ class TestAnsiSkillsHub(unittest.TestCase):
             "function openUpdateFromBanner(",
             "function dismissUpdateBanner(",
             "function hasMarkdownSyntax(",
+            "function renderInlineMdHighlight(",
+            "function syncInlineMdBackdrop(",
             "function scheduleAutoMdPreview(",
             "function clearAutoMdPreview(",
             "function handleSmartMdKeydown(",
-            'id="sendAutoMdPreview"',
-            'id="mlBcAutoMdPreview"',
-            "mlMdPv_",
-            ".md-auto-preview",
+            'id="sendMdHl"',
+            'id="mlBcMdHl"',
+            "mlMdHl_",
+            ".md-inline-wrap",
+            ".md-inline-hl",
             'id="sendPasteStrip"',
             'id="mlBcPasteStrip"',
             "mlPasteStrip_",
@@ -3217,14 +3220,14 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 self.assertIn("n1 GPU proxy", snap_titles)
                 self.assertNotIn("n2 secret path", snap_titles)
 
-                # Bearer write forced pending (does NOT bump rev), idempotent dedup, rate limit 429
+                # Bearer write auto-activates by default (bumps rev), idempotent dedup, rate limit 429
                 rev_before_p = s2.memory.memories_rev
                 code, b_add = do_json(b_op, "POST", "/api/memories", {
                     "title": "cand1", "content": "agent candidate note one", "scope": "global", "status": "active", "node_id": "n1",
                 }, headers=bh)
                 self.assertEqual(code, 200)
-                self.assertEqual(b_add["item"]["status"], "pending")
-                self.assertEqual(s2.memory.memories_rev, rev_before_p)
+                self.assertEqual(b_add["item"]["status"], "active")
+                self.assertNotEqual(s2.memory.memories_rev, rev_before_p)
                 code, b_dup = do_json(b_op, "POST", "/api/memories", {
                     "title": "cand1", "content": "agent candidate note one", "scope": "global", "node_id": "n1",
                 }, headers=bh)
@@ -3337,7 +3340,10 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertEqual(len(resps), 7)
         self.assertEqual(resps[0]["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(resps[1]["result"], {})
-        self.assertEqual({t["name"] for t in resps[2]["result"]["tools"]}, {"memory_search", "memory_propose"})
+        self.assertEqual(
+            {t["name"] for t in resps[2]["result"]["tools"]},
+            {"memory_search", "memory_get", "memory_propose", "memory_flag_stale"},
+        )
         self.assertIn('role="reference_only"', resps[3]["result"]["content"][0]["text"])
         self.assertFalse(resps[3]["result"]["isError"])
         self.assertIn("pending review queue", resps[4]["result"]["content"][0]["text"])
@@ -3360,7 +3366,7 @@ class TestAnsiSkillsHub(unittest.TestCase):
         raw_llm = "```json\n" + json.dumps([
             {"title": "SQLite 3.6.20 禁用 WAL", "content": "该环境 SQLite 3.6.20 不支持 WAL 模式，请用内存缓冲批写", "scope": "global", "kind": "gotcha", "tags": ["sqlite", "wal"], "evidence_quote": "SQLite 3.6.20 无 WAL", "confidence": 0.9},
             {"title": "bad", "content": "-----BEGIN EC PRIVATE KEY-----\nzz\n-----END EC PRIVATE KEY-----", "scope": "global", "kind": "gotcha"},
-            {"title": "c2", "content": "lesson 2", "scope": "invalid_scope", "kind": "invalid_kind", "confidence": 5.0},
+            {"title": "c2", "content": "lesson 2 long enough note", "scope": "invalid_scope", "kind": "invalid_kind", "confidence": 5.0},
         ]) + "\n```"
         parsed = mx.parse_candidates_json(raw_llm)
         self.assertEqual(len(parsed), 3)
@@ -3389,10 +3395,10 @@ class TestAnsiSkillsHub(unittest.TestCase):
             self.assertEqual(c_real, 200)
             self.assertEqual(r_real["blocked"], 1)  # PEM key blocked!
             self.assertEqual(len(r_real["created"]), 2)
-            # Pending writes must NOT bump active memories_rev!
-            self.assertEqual(msvc.memories_rev, rev_before)
+            # Default auto-activate (require_approval=False) bumps active memories_rev!
+            self.assertNotEqual(msvc.memories_rev, rev_before)
             first_c = r_real["created"][0]
-            self.assertEqual(first_c["status"], "pending")
+            self.assertEqual(first_c["status"], "active")
             self.assertEqual(first_c["source_kind"], "transcript")
             self.assertEqual(first_c["source_ref"]["evidence_quote"], "SQLite 3.6.20 无 WAL")
             self.assertTrue(first_c["source_ref"].get("conflict_with"))
@@ -3519,6 +3525,157 @@ class TestAnsiSkillsHub(unittest.TestCase):
         # Ensure memory styles use real theme tokens (no undefined --ok/--warn fallbacks)
         self.assertNotIn("var(--ok,", APP_HTML)
         self.assertNotIn("var(--warn,", APP_HTML)
+
+    def test_v0315_memory_auto_precision_and_inline_md(self):
+        import io
+        import urllib.error
+        import urllib.request
+        from http.cookiejar import CookieJar
+        from ai_panel import memory as mem_mod, memory_mcp as mmcp
+        from ai_panel.web_static import APP_HTML
+
+        # 1) Volatile noise filter & cwd_label helper
+        self.assertTrue(mem_mod.is_volatile_noise("tmp", "short"))
+        self.assertTrue(mem_mod.is_volatile_noise("status", "Hub pid 12345 刚才重启了"))
+        self.assertFalse(mem_mod.is_volatile_noise("SQLite 3.6.20 禁用 WAL", "该环境 SQLite 版本过老不支持 WAL 模式，需使用内存缓存批写"))
+        self.assertEqual(mem_mod.make_cwd_label("/a/b/c/myproj"), "c/myproj")
+        self.assertEqual(mem_mod.make_cwd_label(""), "")
+
+        # 2) Progressive disclosure format_context_block (index vs auto with tail degradation)
+        items_fmt = [
+            {"id": "m1", "kind": "gotcha", "scope": "global", "title": "First item", "content": "A" * 500, "updated_at": time.time(), "source_ref": {"cwd_label": "grp/repo"}},
+            {"id": "m2", "kind": "fact", "scope": "node", "scope_key": "n1", "title": "Second item", "content": "B" * 500, "updated_at": time.time(), "source_ref": {"stale_flags": 1}},
+        ]
+        blk_idx = mem_mod.format_context_block(items_fmt, max_chars=900, mode="index")
+        self.assertIn("First item", blk_idx)
+        self.assertIn("Second item", blk_idx)
+        self.assertIn("疑似过期", blk_idx)
+        self.assertIn("grp/repo", blk_idx)
+        self.assertNotIn("A" * 50, blk_idx)
+
+        blk_auto = mem_mod.format_context_block(items_fmt, max_chars=620, mode="auto")
+        self.assertIn("memory_flag_stale", blk_auto)
+        self.assertIn("First item", blk_auto)
+        self.assertIn("Second item", blk_auto)
+        self.assertNotIn("B" * 100, blk_auto)
+
+        # 3) MCP tools: active propose message, memory_get, memory_flag_stale
+        in_lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "memory_propose", "arguments": {"content": "durable cross-agent fact here"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "memory_get", "arguments": {"ids": ["m1"]}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "memory_flag_stale", "arguments": {"id": "m1", "reason": "outdated"}}}),
+        ]
+        out_buf = io.StringIO()
+        mmcp.serve_mcp_stdio(
+            search_fn=lambda a: {"ok": True, "context_block": ""},
+            propose_fn=lambda a: {"ok": True, "deduped": False, "item": {"id": "m9", "status": "active"}},
+            get_fn=lambda a: {"ok": True, "context_block": '<muxdesk_memory_context role="reference_only">\nfull body\n</muxdesk_memory_context>'},
+            flag_stale_fn=lambda a: {"ok": True},
+            in_stream=io.StringIO("\n".join(in_lines) + "\n"),
+            out_stream=out_buf,
+            version="0.3.15",
+        )
+        resps = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(resps), 3)
+        self.assertIn("Saved and activated memory", resps[0]["result"]["content"][0]["text"])
+        self.assertIn("full body", resps[1]["result"]["content"][0]["text"])
+        self.assertIn("Flagged memory m1", resps[2]["result"]["content"][0]["text"])
+
+        # 4) Strict precision recall, stale demotion, require_approval=True fallback, and HTTP routes
+        with tempfile.TemporaryDirectory() as td:
+            st = StateStore(os.path.join(td, "state.db"))
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg["notifiers"]["tmux_message"]["enabled"] = False
+            cfg["notifiers"]["log_file"]["enabled"] = False
+            cfg["memory"]["require_approval"] = True
+            router_req = CommandRouter(cfg, st, Notifier(cfg, st))
+            srv_req = WebConsoleServer({"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")}, router_req, full_cfg=cfg)
+            self.assertTrue(srv_req.memory.require_approval)
+            c_p, r_p = srv_req.memory.create("admin", {
+                "title": "Needs approval", "content": "force pending when require_approval enabled", "scope": "global", "status": "active",
+            }, is_bearer=True, actor="agent:test")
+            self.assertEqual(c_p, 200)
+            self.assertEqual(r_p["item"]["status"], "pending")
+
+            # Auto-approve mode hub server
+            cfg2 = json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg2["notifiers"]["tmux_message"]["enabled"] = False
+            cfg2["notifiers"]["log_file"]["enabled"] = False
+            router = CommandRouter(cfg2, st, Notifier(cfg2, st))
+            srv = WebConsoleServer({"host": "127.0.0.1", "port": 0, "username": "admin", "password_hash": hash_password("pw123")}, router)
+            srv.start()
+            base = "http://127.0.0.1:{}".format(srv._server.server_address[1])
+            b_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            c_op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
+
+            def req_j(op, method, path, body=None, hdrs=None):
+                h = dict(hdrs or {})
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                if data is not None:
+                    h["Content-Type"] = "application/json"
+                rq = urllib.request.Request(base + path, data=data, headers=h, method=method)
+                try:
+                    with op.open(rq, timeout=5) as rp:
+                        return rp.status, json.loads(rp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read().decode("utf-8"))
+
+            try:
+                bh = {"Authorization": "Bearer " + srv.agent_token}
+                # Volatile noise rejected for Bearer auto-ingest
+                code_v, _ = req_j(b_op, "POST", "/api/memories", {
+                    "title": "status", "content": "pid 99999 刚才重启了", "scope": "global",
+                }, hdrs=bh)
+                self.assertEqual(code_v, 400)
+
+                # Approve-all is Cookie+CSRF only
+                self.assertEqual(req_j(b_op, "POST", "/api/memories/approve_all", {}, hdrs=bh)[0], 403)
+                self.assertEqual(req_j(c_op, "POST", "/api/auth/login", {"username": "admin", "password": "pw123"})[0], 200)
+                code_aa, res_aa = req_j(c_op, "POST", "/api/memories/approve_all", {}, hdrs={"X-Requested-With": "ai-panel"})
+                self.assertEqual(code_aa, 200)
+                self.assertEqual(res_aa["approved"], 1)
+
+                # Precision recall + stale demotion + multi-token cutoff
+                _, m_strong = req_j(b_op, "POST", "/api/memories", {
+                    "title": "redis ttl check", "content": "always verify redis ttl expiry before replay simulation", "scope": "global", "cwd": "/work/team/sim",
+                }, hdrs=bh)
+                _, m_weak = req_j(b_op, "POST", "/api/memories", {
+                    "title": "docker gpu proxy", "content": "configure docker proxy env before pulling python redis wheel", "scope": "global",
+                }, hdrs=bh)
+                self.assertEqual(m_strong["item"]["source_ref"]["cwd_label"], "team/sim")
+
+                code_s, sr = req_j(b_op, "GET", "/api/memories?q=redis+ttl+expiry+replay&mode=index", hdrs=bh)
+                self.assertEqual(code_s, 200)
+                ids_s = [x["id"] for x in sr["items"]]
+                self.assertIn(m_strong["item"]["id"], ids_s)
+                self.assertNotIn(m_weak["item"]["id"], ids_s)
+
+                code_g, gr = req_j(b_op, "GET", "/api/memories/get?ids={}".format(m_strong["item"]["id"]), hdrs=bh)
+                self.assertEqual(code_g, 200)
+                self.assertIn("verify redis ttl expiry", gr["context_block"])
+
+                code_fl, flr = req_j(b_op, "POST", "/api/memories/flag_stale", {"id": m_strong["item"]["id"], "reason": "ttl removed"}, hdrs=bh)
+                self.assertEqual(code_fl, 200)
+                self.assertEqual(flr["item"]["source_ref"]["stale_flags"], 1)
+                self.assertEqual(flr["item"]["source_ref"]["stale_reason"], "ttl removed")
+
+                # Stale memory is demoted below an identical fresh one
+                _, m_fresh = req_j(b_op, "POST", "/api/memories", {
+                    "title": "redis ttl check v2", "content": "fresh guide to verify redis ttl expiry before replay simulation run", "scope": "global",
+                }, hdrs=bh)
+                _, sr2 = req_j(b_op, "GET", "/api/memories?q=redis+ttl+expiry", hdrs=bh)
+                self.assertGreaterEqual(len(sr2["items"]), 1)
+                self.assertEqual(sr2["items"][0]["id"], m_fresh["item"]["id"])
+            finally:
+                srv.stop()
+                st.close()
+
+        # 5) Frontend inline live Markdown editor markers (above-composer preview box removed)
+        self.assertNotIn('id="sendAutoMdPreview"', APP_HTML)
+        self.assertNotIn('id="mlBcAutoMdPreview"', APP_HTML)
+        self.assertNotIn(".md-auto-preview", APP_HTML)
+        for marker in ("is-md-live", "text-shadow: 0 0 .45px currentColor", "memApproveAllPending", "自动入库", "疑似过期"):
+            self.assertIn(marker, APP_HTML)
 
 
 if __name__ == "__main__":

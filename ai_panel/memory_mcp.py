@@ -3,9 +3,11 @@
 Protocol invariants:
 - Strictly newline-delimited JSON-RPC 2.0 on stdin/stdout (NO Content-Length headers).
 - Zero logs/warnings/banners written to stdout; diagnostics go strictly to stderr.
-- Exposes only two bounded, schema-validated tools:
+- Exposes bounded, schema-validated tools:
   1) ``memory_search``: read-only recall wrapped in ``<muxdesk_memory_context role="reference_only">``.
-  2) ``memory_propose``: always submits ``status="pending"`` candidates (never writes active directly).
+  2) ``memory_get``: fetch full bodies for IDs returned by ``memory_search(mode="index")``.
+  3) ``memory_propose``: saves reusable cross-session memories (auto-activates by default when Hub ``require_approval=False``).
+  4) ``memory_flag_stale``: marks an outdated/conflicting memory without deleting it.
 """
 
 import json
@@ -18,24 +20,38 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "memory_search",
         "description": (
-            "Search MuxDesk long-term cross-agent memories (gotchas, node quirks, preferences, decisions). "
-            "Returns reference-only facts wrapped in <muxdesk_memory_context role=\"reference_only\">."
+            "Search MuxDesk cross-agent long-term memories (gotchas, node quirks, preferences, decisions) "
+            "across projects and machines. Uses strict relevance filtering to avoid noisy context. "
+            "Use mode='index' for cheap 1-line summaries, then call memory_get(ids) for full details."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search keywords or problem summary"},
+                "query": {"type": "string", "description": "Specific search keywords or problem summary"},
                 "cwd": {"type": "string", "description": "Optional working directory for project scope matching"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                "mode": {"type": "string", "enum": ["auto", "index"], "default": "auto"},
             },
             "required": ["query"],
         },
     },
     {
+        "name": "memory_get",
+        "description": "Fetch full details of specific MuxDesk memory IDs returned by memory_search(mode='index').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}, "description": "Up to 10 memory IDs"},
+            },
+            "required": ["ids"],
+        },
+    },
+    {
         "name": "memory_propose",
         "description": (
-            "Propose a reusable cross-session memory candidate into MuxDesk's human pending review queue "
-            "(never activates automatically). Use only for durable gotchas, environment quirks, or key decisions."
+            "Save a durable, reusable cross-session memory into MuxDesk so Claude Code, Codex, and agy stay "
+            "continuous across tasks and new projects (auto-activates by default — submit only verified gotchas, "
+            "environment quirks, or key decisions; NEVER store secrets, raw logs, PIDs, or temporary branch status)."
         ),
         "inputSchema": {
             "type": "object",
@@ -49,9 +65,21 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "default": "gotcha",
                 },
                 "tags": {"type": "string", "description": "Optional comma-separated bilingual keywords"},
-                "cwd": {"type": "string", "description": "Optional working directory for project normalization"},
+                "cwd": {"type": "string", "description": "Optional working directory for project normalization and readable label"},
             },
             "required": ["content"],
+        },
+    },
+    {
+        "name": "memory_flag_stale",
+        "description": "Flag a recalled memory as outdated or conflicting with live code/commands (does not delete it).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Memory ID to flag"},
+                "reason": {"type": "string", "description": "Brief factual discrepancy observed"},
+            },
+            "required": ["id"],
         },
     },
 ]
@@ -69,7 +97,9 @@ def handle_mcp_request(
     msg: Dict[str, Any],
     search_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
-    version: str = "0.3.12",
+    version: str = "0.3.15",
+    get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Handle one parsed JSON-RPC 2.0 request dict; return None for notifications."""
     if not isinstance(msg, dict):
@@ -146,8 +176,35 @@ def handle_mcp_request(
                     req_id,
                     {"content": [{"type": "text", "text": "Error: {}".format(res.get("error") or "propose failed")}], "isError": True},
                 )
-            msg_out = "Deduped: identical memory already exists." if res.get("deduped") else "Submitted memory candidate into pending review queue."
+            if res.get("deduped"):
+                msg_out = "Deduped: identical memory already exists."
+            elif (res.get("item") or {}).get("status") == "active":
+                msg_out = "Saved and activated memory (id={}).".format((res.get("item") or {}).get("id", ""))
+            else:
+                msg_out = "Submitted memory candidate into pending review queue."
             return _jrpc_ok(req_id, {"content": [{"type": "text", "text": msg_out}], "isError": False})
+
+        if name == "memory_get":
+            ids = args.get("ids") if isinstance(args.get("ids"), list) else []
+            if not ids or get_fn is None:
+                return _jrpc_ok(req_id, {"content": [{"type": "text", "text": "Error: ids list required"}], "isError": True})
+            try:
+                res = get_fn(args)
+            except Exception as exc:
+                return _jrpc_ok(req_id, {"content": [{"type": "text", "text": "Error: {}".format(exc)}], "isError": True})
+            txt = str(res.get("context_block") or "").strip() or "No matching memories found."
+            return _jrpc_ok(req_id, {"content": [{"type": "text", "text": txt}], "isError": not bool(res.get("ok", True))})
+
+        if name == "memory_flag_stale":
+            mid = str(args.get("id") or "").strip()
+            if not mid or flag_stale_fn is None:
+                return _jrpc_ok(req_id, {"content": [{"type": "text", "text": "Error: id required"}], "isError": True})
+            try:
+                res = flag_stale_fn(args)
+            except Exception as exc:
+                return _jrpc_ok(req_id, {"content": [{"type": "text", "text": "Error: {}".format(exc)}], "isError": True})
+            ok_f = bool(res.get("ok"))
+            return _jrpc_ok(req_id, {"content": [{"type": "text", "text": "Flagged memory {} as stale/conflicting.".format(mid) if ok_f else ("Error: " + str(res.get("error") or "failed"))}], "isError": not ok_f})
 
         return _jrpc_err(req_id, -32602, "Unknown tool: {}".format(name))
 
@@ -159,7 +216,9 @@ def serve_mcp_stdio(
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     in_stream: Optional[TextIO] = None,
     out_stream: Optional[TextIO] = None,
-    version: str = "0.3.12",
+    version: str = "0.3.15",
+    get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> int:
     """Run line-delimited JSON-RPC 2.0 MCP loop until EOF."""
     inp = in_stream if in_stream is not None else sys.stdin
@@ -173,7 +232,7 @@ def serve_mcp_stdio(
         except ValueError:
             resp = _jrpc_err(None, -32700, "Parse error")
         else:
-            resp = handle_mcp_request(msg, search_fn, propose_fn, version=version)
+            resp = handle_mcp_request(msg, search_fn, propose_fn, version=version, get_fn=get_fn, flag_stale_fn=flag_stale_fn)
         if resp is not None:
             out.write(json.dumps(resp, ensure_ascii=False) + "\n")
             out.flush()

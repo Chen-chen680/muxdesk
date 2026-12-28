@@ -420,7 +420,7 @@ function syncDraftInputsForKey(key, val, sourceEl) {
           inp.value = s;
           if (typeof _mlAutoSizeEl === 'function') _mlAutoSizeEl(inp);
           if (typeof syncPasteChips === 'function') syncPasteChips(key, inp, 'mlPasteStrip_' + j);
-          if (typeof scheduleAutoMdPreview === 'function') scheduleAutoMdPreview(inp, document.getElementById('mlMdPv_' + j));
+          if (typeof syncInlineMdBackdrop === 'function') syncInlineMdBackdrop(inp, document.getElementById('mlMdHl_' + j));
         }
         if (typeof mlRuntime !== 'undefined' && mlRuntime[j]) mlRuntime[j].lastDraft = s;
       });

@@ -131,6 +131,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "repo": "Chen-chen680/muxdesk",
         "branch": "main",
     },
+    "memory": {
+        "require_approval": False,
+        "project_aliases": {},
+    },
     "session_aliases": {},
 }
 

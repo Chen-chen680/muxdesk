@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.14"
+AGENT_VERSION = "0.3.15"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -3272,7 +3272,7 @@ def memory_cli_main(argv):
             },
             {
                 "name": "memory_propose",
-                "description": "Propose a memory candidate into MuxDesk pending review queue (never activates automatically).",
+                "description": "Save a durable, reusable cross-session memory (auto-activates by default; no secrets/PIDs/temp status).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3285,6 +3285,16 @@ def memory_cli_main(argv):
                     },
                     "required": ["content"],
                 },
+            },
+            {
+                "name": "memory_get",
+                "description": "Fetch full details of specific MuxDesk memory IDs.",
+                "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}}}, "required": ["ids"]},
+            },
+            {
+                "name": "memory_flag_stale",
+                "description": "Flag a recalled memory as outdated or conflicting with live code/commands.",
+                "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "reason": {"type": "string"}}, "required": ["id"]},
             },
         ]
         for raw_ln in sys.stdin:
@@ -3342,12 +3352,35 @@ def memory_cli_main(argv):
                     sc = sc_in if (sc_in != "project" or matched) else "node"
                     sk = "" if sc == "global" else (pk if pk else node_n)
                     try:
-                        r_obj = _mem_http(hub_u, tok, "POST", "/api/memories", {"title": str(ta.get("title") or ""), "content": str(ta.get("content") or ""), "scope": sc, "scope_key": sk, "kind": str(ta.get("kind") or "gotcha"), "tags": str(ta.get("tags") or ""), "node_id": node_n, "tool": "mcp", "run_git": False})
+                        r_obj = _mem_http(hub_u, tok, "POST", "/api/memories", {"title": str(ta.get("title") or ""), "content": str(ta.get("content") or ""), "scope": sc, "scope_key": sk, "kind": str(ta.get("kind") or "gotcha"), "tags": str(ta.get("tags") or ""), "cwd": c_dir, "node_id": node_n, "tool": "mcp", "run_git": False})
                         ok_f = bool(r_obj.get("ok"))
-                        txt = ("Deduped: identical memory already exists." if r_obj.get("deduped") else "Submitted memory candidate into pending review queue.") if ok_f else ("Error: " + str(r_obj.get("error") or "propose failed"))
+                        if not ok_f:
+                            txt = "Error: " + str(r_obj.get("error") or "propose failed")
+                        elif r_obj.get("deduped"):
+                            txt = "Deduped: identical memory already exists."
+                        elif (r_obj.get("item") or {}).get("status") == "active":
+                            txt = "Saved and activated memory (id={}).".format((r_obj.get("item") or {}).get("id", ""))
+                        else:
+                            txt = "Submitted memory candidate into pending review queue."
                         resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": txt}], "isError": not ok_f}}
                     except Exception as exc:
                         resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "Error: Hub unreachable: {}".format(exc)}], "isError": True}}
+                elif tn == "memory_get":
+                    raw_ids = ta.get("ids") if isinstance(ta.get("ids"), list) else []
+                    qs = urllib.parse.urlencode({"ids": ",".join(str(x).strip() for x in raw_ids if str(x).strip()), "node": node_n})
+                    try:
+                        r_obj = _mem_http(hub_u, tok, "GET", "/api/memories/get?" + qs, timeout=8.0)
+                        txt = str(r_obj.get("context_block") or "").strip() or "No matching memories found."
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": txt}], "isError": not bool(r_obj.get("ok"))}}
+                    except Exception as exc:
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "Error: {}".format(exc)}], "isError": True}}
+                elif tn == "memory_flag_stale":
+                    try:
+                        r_obj = _mem_http(hub_u, tok, "POST", "/api/memories/flag_stale", {"id": str(ta.get("id") or ""), "reason": str(ta.get("reason") or ""), "node_id": node_n, "tool": "mcp"}, timeout=8.0)
+                        ok_f = bool(r_obj.get("ok"))
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "Flagged as stale." if ok_f else ("Error: " + str(r_obj.get("error") or "failed"))}], "isError": not ok_f}}
+                    except Exception as exc:
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "Error: {}".format(exc)}], "isError": True}}
                 else:
                     resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Unknown tool: " + tn}}
             else:

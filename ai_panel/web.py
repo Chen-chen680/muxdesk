@@ -228,7 +228,8 @@ class WebConsoleServer:
         self.store = router.store
         mem_cfg = (full_cfg or {}).get("memory") if isinstance((full_cfg or {}).get("memory"), dict) else {}
         mem_aliases = mem_cfg.get("project_aliases") if isinstance(mem_cfg.get("project_aliases"), dict) else {}
-        self.memory = memory.MemoryService(router.store, aliases=mem_aliases) if router.store is not None else None
+        mem_req_app = bool(mem_cfg.get("require_approval", False))
+        self.memory = memory.MemoryService(router.store, aliases=mem_aliases, require_approval=mem_req_app) if router.store is not None else None
         # Shared SSE snapshot cache + condition variable so state changes push immediately.
         self._sse_lock = threading.Lock()
         self._sse_cond = threading.Condition(self._sse_lock)
@@ -525,11 +526,12 @@ class WebConsoleServer:
                             node_val = "local"
                         scope_val = (qs.get("scope", [""])[0] or "").strip().lower()
                         status_val = (qs.get("status", ["active"])[0] or "active").strip().lower()
+                        mode_val = (qs.get("mode", ["auto"])[0] or "auto").strip().lower()
                         rec_hit = qs.get("record_hit", ["0"])[0] in ("1", "true", "yes")
                         try:
-                            lim_val = int(qs.get("limit", ["20" if not q_val else "8"])[0])
+                            lim_val = int(qs.get("limit", ["20" if not q_val else "5"])[0])
                         except ValueError:
-                            lim_val = 8
+                            lim_val = 5
                         res = app.memory.search(
                             mem_user,
                             query=q_val,
@@ -541,7 +543,18 @@ class WebConsoleServer:
                             is_bearer=is_bearer,
                             limit=lim_val,
                             record_hit=rec_hit,
+                            mode=mode_val,
                         )
+                        self._send_json(200, res)
+                        return
+
+                    if path == "/api/memories/get":
+                        ids_raw = (qs.get("ids", [""])[0] or "")
+                        node_val = (qs.get("node", qs.get("node_id", [""]))[0] or "").strip()
+                        if not node_val and not is_bearer:
+                            node_val = "local"
+                        ids_list = [x.strip() for x in ids_raw.split(",") if x.strip()]
+                        res = app.memory.get_by_ids(mem_user, ids_list, is_bearer=is_bearer, node_id=node_val)
                         self._send_json(200, res)
                         return
 
@@ -1212,6 +1225,31 @@ class WebConsoleServer:
                             return
                         app.memory.record_hit(str(data.get("id") or ""))
                         self._send_json(200, {"ok": True})
+                        return
+
+                    if path == "/api/memories/flag_stale":
+                        actor = (
+                            "agent:{}:{}".format(
+                                str(data.get("node_id") or "remote")[:24],
+                                str(data.get("tool") or "cli")[:16],
+                            )
+                            if is_bearer
+                            else "web:{}".format(mem_user)
+                        )
+                        code, res = app.memory.flag_stale(
+                            mem_user,
+                            str(data.get("id") or ""),
+                            reason=str(data.get("reason") or ""),
+                            actor=actor,
+                        )
+                        self._send_json(code, res)
+                        return
+
+                    if path == "/api/memories/approve_all":
+                        if is_bearer:
+                            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+                            return
+                        self._send_json(200, app.memory.approve_all_pending(mem_user, actor="web:{}".format(mem_user)))
                         return
 
                     if path == "/api/memories/scan_history":

@@ -184,10 +184,18 @@ function _memRenderItems(listEl) {
       acts.push(`<button type="button" class="btn btn-sm btn-danger" onclick="memDelete('${idSafe}',true)">删除</button>`);
     }
     const supNote = it.superseded_by ? `<span class="mem-chip warn">已被替代</span>` : '';
+    const staleNote = (it.source_ref && Number(it.source_ref.stale_flags) > 0)
+      ? `<span class="mem-chip warn" title="${esc(it.source_ref.stale_reason || 'Agent 反馈可能已过期')}">疑似过期</span>`
+      : '';
     const conflictNote = (it.source_ref && it.source_ref.conflict_with) ? `<span class="mem-chip warn" title="与现有记忆相似">疑似重复</span>` : '';
-    const srcChip = it.source_kind === 'transcript' ? `<span class="mem-chip">提炼</span>` : '';
+    const srcChip = it.source_kind === 'transcript' ? `<span class="mem-chip">提炼</span>`
+      : (it.source_kind === 'agent' ? `<span class="mem-chip">自动入库</span>` : '');
+    const cwdLbl = (it.source_ref && it.source_ref.cwd_label) ? `<span title="${esc(it.scope_key || '')}">目录: ${esc(it.source_ref.cwd_label)}</span>` : '';
     const evQuote = (it.source_ref && it.source_ref.evidence_quote)
       ? `<div class="mem-evidence">证据：${esc(it.source_ref.evidence_quote)}</div>`
+      : '';
+    const staleQuote = (it.source_ref && it.source_ref.stale_reason)
+      ? `<div class="mem-evidence">过期提示：${esc(it.source_ref.stale_reason)}</div>`
       : '';
     const scoreChip = (memState.query.trim() && it.score != null) ? `<span class="mem-chip">${Number(it.score).toFixed(2)}</span>` : '';
     return `<div class="mem-card${it.pinned ? ' pinned' : ''}">
@@ -196,21 +204,31 @@ function _memRenderItems(listEl) {
         <div class="mem-chips">
           <span class="mem-chip kind-${esc(it.kind || 'gotcha')}">${esc(_memKindLabel(it.kind))}</span>
           <span class="mem-chip">${esc(_memScopeLabel(it.scope))}</span>
-          ${srcChip}${conflictNote}${supNote}${scoreChip}
+          ${srcChip}${staleNote}${conflictNote}${supNote}${scoreChip}
         </div>
       </div>
       <div class="mem-card-body">${esc(it.content || '')}</div>
-      ${evQuote}
+      ${evQuote}${staleQuote}
       <div class="mem-card-meta">
         <span>验证: ${esc(dt)}</span>
         <span>命中: ${Number(it.hit_count) || 0}</span>
+        ${cwdLbl}
         ${it.updated_by ? `<span>来源: ${esc(it.updated_by)}</span>` : ''}
         ${tagsHtml}
       </div>
       <div class="mem-card-acts">${acts.join('')}</div>
     </div>`;
   }).join('');
-  listEl.innerHTML = `<div class="mem-ctx-row">${ctxHint}<span class="mem-ctx-cnt">${memState.items.length} 条</span></div>${cards}`;
+  const batchApproveBtn = (memState.sub === 'pending' && memState.items.length > 0)
+    ? `<button type="button" class="btn btn-sm mem-act-primary" onclick="memApproveAllPending()">全部批准</button>`
+    : '';
+  listEl.innerHTML = `<div class="mem-ctx-row">${ctxHint}<span class="row" style="gap:6px">${batchApproveBtn}<span class="mem-ctx-cnt">${memState.items.length} 条</span></span></div>${cards}`;
+}
+async function memApproveAllPending() {
+  const res = await apiPostJson('/api/memories/approve_all', {});
+  if (!res || !res.ok) { toast((res && res.error) || '操作失败', true); return; }
+  toast(`已批准 ${Number(res.approved) || 0} 条记忆`);
+  memSwitchSub('active');
 }
 
 function _memRenderNativeList(listEl) {
@@ -582,15 +600,12 @@ function copyMemoryMcpConfig() {
 
 function copyMemoryGuide() {
   const guide = [
-    '## MuxDesk 长期记忆按需协作指引',
-    '- 排查环境/部署/构建报错、进入不熟悉模块或涉及历史约定时，先查一次记忆：',
-    '  - 远端节点：`python3 ~/ai_panel_agent.py memory search "<关键词>" --cwd "$PWD" --prompt`',
-    '  - Hub 本机：`muxdesk memory search "<关键词>" --cwd "$PWD" --prompt`',
-    '- 仅当发现跨会话可复用的踩坑（gotcha）/环境怪癖/已拍板决策时，提交候选待审：',
-    '  - 远端节点：`python3 ~/ai_panel_agent.py memory add --kind gotcha --scope project --title "..." --content "..." --cwd "$PWD"`',
-    '  - Hub 本机：`muxdesk memory add --kind gotcha --scope project --title "..." --content "..." --cwd "$PWD"`',
+    '## MuxDesk 跨 Agent 长期记忆（默认自动入库，已接入 `muxdesk-memory` MCP）',
+    '- 排查环境/构建/部署报错、进入陌生模块或新项目沿用历史经验前，调用 `memory_search`（可用 `mode="index"` 先看单行索引，再用 `memory_get` 取全文）。',
+    '- 发现跨会话可复用的踩坑（gotcha）、环境怪癖（node）或已拍板决策（decision）时，调用 `memory_propose`（默认自动生效；禁存密钥、临时 PID/端口或未提交状态）。',
+    '- 若某条记忆与当前代码或实测冲突，以实测为准，并调用 `memory_flag_stale` 标记。',
   ].join('\n');
-  copyText(guide, '已复制 3 行 Agent 记忆接入指引');
+  copyText(guide, '已复制 Agent 记忆接入指引');
 }
 function exportMemoriesFile(fmt, includeNode) {
   const url = `/api/memories/export?format=${encodeURIComponent(fmt || 'json')}&include_node=${includeNode ? '1' : '0'}`;

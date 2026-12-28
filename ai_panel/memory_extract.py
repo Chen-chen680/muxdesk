@@ -28,7 +28,7 @@ _DISTILL_PROMPT_TEMPLATE = """你是一名克制的技术记忆提炼器。请�
 
 严格规则：
 1. 只提取三类高价值信息：踩坑与负向约束（gotcha）、环境/机器怪癖（node）、已拍板的关键决策或偏好（decision/preference）。
-2. 不要提取普通代码事实（Agent 读代码就能知道）、一次性调试过程、临时路径或任何密钥。
+2. 不要提取普通代码事实（Agent 读代码就能知道）、一次性调试过程、临时 PID/端口/分支进度/未提交状态或任何密钥。
 3. **只输出合法 JSON 数组**，不要输出解释文字或 Markdown。每个元素字段：
    - `title`: 字符串（<= 80 字）
    - `content`: 字符串（<= 600 字，简洁可操作）
@@ -269,10 +269,11 @@ def distill_messages(
         if memory_svc.store.find_memory_by_hash(username, ch, statuses=["active", "pending"]):
             deduped += 1
             continue
-        s_cnt, g_cnt = memory_svc.store.count_pending_memories(username, scope=sc, scope_key=sk)
-        if s_cnt >= mem_mod.PENDING_CAP_PER_SCOPE or g_cnt >= mem_mod.PENDING_CAP_GLOBAL:
-            cap_hit = True
-            break
+        if memory_svc.require_approval:
+            s_cnt, g_cnt = memory_svc.store.count_pending_memories(username, scope=sc, scope_key=sk)
+            if s_cnt >= mem_mod.PENDING_CAP_PER_SCOPE or g_cnt >= mem_mod.PENDING_CAP_GLOBAL:
+                cap_hit = True
+                break
         dups = memory_svc.find_similar_candidates(username, sc, sk, title, content)
         sref: Dict[str, Any] = {
             "node_id": node_id,
@@ -284,6 +285,10 @@ def distill_messages(
         }
         if dups:
             sref["conflict_with"] = dups[0]["id"]
+        target_status = "pending" if memory_svc.require_approval else "active"
+        if not memory_svc.require_approval and mem_mod.is_volatile_noise(title, content):
+            blocked += 1
+            continue
         code, res = memory_svc.create(
             username,
             {
@@ -293,11 +298,12 @@ def distill_messages(
                 "scope_key": sk,
                 "kind": c["kind"],
                 "tags": tags,
-                "status": "pending",
+                "status": target_status,
                 "confidence": c["confidence"],
                 "source_kind": "transcript",
                 "source_ref": sref,
                 "node_id": node_id,
+                "cwd": cwd,
                 "skip_dup_warn": True,
                 "run_git": False,
             },

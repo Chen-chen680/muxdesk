@@ -4421,6 +4421,29 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 srv.stop()
                 st.close()
 
+    def test_v0324_p2_polish(self):
+        from ai_panel import web_static
+
+        for marker in (
+            'id="asideResizer"',
+            'id="fontLhPills"',
+            'id="codeWrapGlobalBtn"',
+            "startAsideResize",
+            "resetAsideWidth",
+            "toggleCodeBlockWrap",
+            "toggleGlobalCodeWrap",
+            "setLineHeight",
+            "--chat-line-height",
+            "--aside-w",
+            "body.code-wrap .code-block pre",
+            '[data-theme="paper"] .code-block',
+            '[data-theme="daylight"] .code-block',
+            '[data-theme="mint"] .code-block',
+            ".msg-card:not(.user):last-of-type .msg-foot",
+            "font-variant-numeric: tabular-nums",
+        ):
+            self.assertIn(marker, web_static.APP_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

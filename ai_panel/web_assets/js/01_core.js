@@ -732,7 +732,7 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
         codeCopyStore.push(codeStr);
         copyBtn = `<button class="code-copy" onclick="copyText(codeCopyStore[${cid}],'已复制代码')">复制</button>`;
       }
-      out.push(`<div class="code-block"><div class="code-hdr"><span>${esc(lang)}</span>${copyBtn}</div><pre>${highlightCode(codeStr, lang)}</pre></div>`);
+      out.push(`<div class="code-block"><div class="code-hdr"><span>${esc(lang)}</span><span class="code-hdr-acts"><button type="button" class="code-copy code-wrap-btn" onclick="toggleCodeBlockWrap(this)" title="切换此代码块软换行">换行</button>${copyBtn}</span></div><pre>${highlightCode(codeStr, lang)}</pre></div>`);
       continue;
     }
 

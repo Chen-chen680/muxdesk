@@ -2442,7 +2442,7 @@ function _renderRightReaderBody(opts) {
     if (rpCurrentType === 'markdown') {
       renEl.innerHTML = renderMarkdownRich(rpCurrentContent, true);
     } else if (rpCurrentType === 'json' || rpCurrentType === 'code') {
-      renEl.innerHTML = `<div class="code-block"><div class="code-hdr"><span>${esc(rpCurrentLang || rpCurrentType)}</span><button class="code-copy" onclick="copyRightReader()">复制</button></div><pre>${highlightCode(rpCurrentContent, rpCurrentLang)}</pre></div>`;
+      renEl.innerHTML = `<div class="code-block"><div class="code-hdr"><span>${esc(rpCurrentLang || rpCurrentType)}</span><span class="code-hdr-acts"><button type="button" class="code-copy code-wrap-btn" onclick="toggleCodeBlockWrap(this)" title="切换软换行">换行</button><button class="code-copy" onclick="copyRightReader()">复制</button></span></div><pre>${highlightCode(rpCurrentContent, rpCurrentLang)}</pre></div>`;
     } else {
       renEl.innerHTML = `<pre class="term wrap">${esc(rpCurrentContent)}</pre>`;
     }

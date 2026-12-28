@@ -93,23 +93,93 @@ const _FONT_FAMS = [
   { id: 'system', label: '系统默认', css: 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif' },
 ];
 const _FONT_SIZES = [12, 13, 14, 15, 16, 18];
+const _LINE_HEIGHTS = [
+  { id: 'compact', label: '紧凑', val: 1.52 },
+  { id: 'normal', label: '标准', val: 1.72 },
+  { id: 'loose', label: '宽松', val: 1.92 },
+];
+const _CODE_WRAP_KEY = 'aip_code_wrap_v1';
+const _LINE_HEIGHT_KEY = 'aip_line_height_v1';
+const _ASIDE_W_KEY = 'aip_aside_w_v1';
 let curFontFam = (function(){ try { return localStorage.getItem('aip_font_fam') || 'sans'; } catch (_) { return 'sans'; } })();
 let curFontSize = (function(){ try { const v = parseFloat(localStorage.getItem('aip_font_size')); return (!isNaN(v) && v >= 11 && v <= 22) ? v : 14.5; } catch (_) { return 14.5; } })();
+let curLineHeightId = (function(){ try { return localStorage.getItem(_LINE_HEIGHT_KEY) || 'normal'; } catch (_) { return 'normal'; } })();
+let curCodeWrap = (function(){ try { return localStorage.getItem(_CODE_WRAP_KEY) === '1'; } catch (_) { return false; } })();
+let curAsideW = (function(){ try { const v = parseInt(localStorage.getItem(_ASIDE_W_KEY) || '', 10); return (!isNaN(v) && v >= 200 && v <= 480) ? v : 280; } catch (_) { return 280; } })();
+
 function applyFontPrefs() {
   const fam = _FONT_FAMS.find(x => x.id === curFontFam) || _FONT_FAMS[0];
+  const lh = _LINE_HEIGHTS.find(x => x.id === curLineHeightId) || _LINE_HEIGHTS[1];
   document.documentElement.style.setProperty('--chat-font', fam.css);
   document.documentElement.style.setProperty('--chat-font-size', curFontSize + 'px');
+  document.documentElement.style.setProperty('--chat-line-height', String(lh.val));
+  document.body.classList.toggle('code-wrap', !!curCodeWrap);
   const sv = document.getElementById('fontSizeVal'); if (sv) sv.textContent = curFontSize + 'px';
   const fg = document.getElementById('fontFamGrid');
   if (fg) fg.innerHTML = _FONT_FAMS.map(x => `<button type="button" class="font-fam-btn${x.id===fam.id?' active':''}" style="font-family:${x.css.replace(/"/g,"'")}" onclick="setFontFam('${x.id}')">${x.label}</button>`).join('');
   const sp = document.getElementById('fontSzPills');
   if (sp) sp.innerHTML = _FONT_SIZES.map(sz => `<button type="button" class="font-sz-pill${Math.abs(curFontSize-sz)<0.51?' active':''}" onclick="setFontSize(${sz})">${sz}</button>`).join('');
-  try { localStorage.setItem('aip_font_fam', fam.id); localStorage.setItem('aip_font_size', String(curFontSize)); } catch (_) {}
+  const lhp = document.getElementById('fontLhPills');
+  if (lhp) lhp.innerHTML = _LINE_HEIGHTS.map(x => `<button type="button" class="font-sz-pill${x.id===lh.id?' active':''}" onclick="setLineHeight('${x.id}')">${x.label}</button>`).join('');
+  const cwBtn = document.getElementById('codeWrapGlobalBtn');
+  if (cwBtn) { cwBtn.textContent = curCodeWrap ? '开' : '关'; cwBtn.classList.toggle('btn-active', !!curCodeWrap); }
+  try {
+    localStorage.setItem('aip_font_fam', fam.id);
+    localStorage.setItem('aip_font_size', String(curFontSize));
+    localStorage.setItem(_LINE_HEIGHT_KEY, lh.id);
+    localStorage.setItem(_CODE_WRAP_KEY, curCodeWrap ? '1' : '0');
+  } catch (_) {}
   syncPrefsPatch({ font_fam: fam.id, font_size: curFontSize });
 }
 function setFontFam(id) { curFontFam = id; applyFontPrefs(); }
 function setFontSize(sz) { curFontSize = Math.max(11, Math.min(22, Number(sz) || 14.5)); applyFontPrefs(); }
 function stepFontSize(d) { curFontSize = Math.max(11, Math.min(22, Math.round((curFontSize + d) * 2) / 2)); applyFontPrefs(); }
+function setLineHeight(id) { curLineHeightId = id; applyFontPrefs(); }
+function toggleGlobalCodeWrap() { curCodeWrap = !curCodeWrap; applyFontPrefs(); }
+function toggleCodeBlockWrap(btn) {
+  const blk = btn && btn.closest ? btn.closest('.code-block') : null;
+  if (!blk) return;
+  const on = blk.classList.toggle('is-wrap');
+  btn.classList.toggle('active', on);
+}
+function applyAsideWidth(w) {
+  curAsideW = Math.max(200, Math.min(480, Math.round(Number(w) || 280)));
+  document.documentElement.style.setProperty('--aside-w', curAsideW + 'px');
+}
+function resetAsideWidth() {
+  applyAsideWidth(280);
+  try { localStorage.setItem(_ASIDE_W_KEY, '280'); } catch (_) {}
+  toast('已恢复默认侧边栏宽度');
+}
+function startAsideResize(ev) {
+  if (!ev || window.innerWidth <= 860 || document.body.classList.contains('left-collapsed')) return;
+  ev.preventDefault();
+  const handle = document.getElementById('asideResizer');
+  if (handle) handle.classList.add('active');
+  document.body.classList.add('aside-resizing');
+  const startX = ev.clientX;
+  const startW = curAsideW;
+  let raf = 0, lastX = startX;
+  const apply = () => {
+    raf = 0;
+    applyAsideWidth(startW + (lastX - startX));
+  };
+  const onMove = (me) => {
+    lastX = me.clientX;
+    if (!raf) raf = requestAnimationFrame(apply);
+  };
+  const onUp = () => {
+    if (raf) cancelAnimationFrame(raf);
+    if (handle) handle.classList.remove('active');
+    document.body.classList.remove('aside-resizing');
+    document.removeEventListener('mousemove', onMove);
+    document.removeEventListener('mouseup', onUp);
+    try { localStorage.setItem(_ASIDE_W_KEY, String(curAsideW)); } catch (_) {}
+  };
+  document.addEventListener('mousemove', onMove, { passive: true });
+  document.addEventListener('mouseup', onUp);
+}
+applyAsideWidth(curAsideW);
 function toggleFontMenu(ev) {
   if (ev) ev.stopPropagation();
   const m = document.getElementById('fontMenu'); if (!m) return;

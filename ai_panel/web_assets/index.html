@@ -66,6 +66,14 @@
           </div>
           <div class="font-sz-pills" id="fontSzPills"></div>
         </div>
+        <div>
+          <div class="font-sec-lbl">行距</div>
+          <div class="font-sz-pills" id="fontLhPills"></div>
+        </div>
+        <div class="font-opt-row">
+          <span class="font-sec-lbl" style="margin:0">代码软换行</span>
+          <button type="button" class="btn btn-sm" id="codeWrapGlobalBtn" onclick="toggleGlobalCodeWrap()" style="height:24px;padding:0 8px;font-size:11px">关</button>
+        </div>
       </div>
     </div>
     <div class="theme-wrap">
@@ -131,6 +139,7 @@
     <div class="ptr-banner" id="ptrBanner" aria-hidden="true">下拉刷新</div>
     <div class="list" id="sessionList"></div>
   </aside>
+  <div class="aside-resizer" id="asideResizer" title="拖动调整侧边栏宽度（双击恢复默认）" onmousedown="startAsideResize(event)" ondblclick="resetAsideWidth()"></div>
 
   <section class="detail">
     <div class="ws-tabbar" id="wsTabBar" style="display:none" role="tablist" aria-label="已打开会话与分屏布局">

@@ -2455,6 +2455,10 @@ document.addEventListener('keydown', (e) => {
     if (document.getElementById('mlHandoffPop') && document.getElementById('mlHandoffPop').classList.contains('open')) { closeMlHandoffPop(); return; }
     if (document.getElementById('dirModal').classList.contains('open')) { closeDirPicker(); return; }
     if (termSearchOpen && activeTab === 'tail') { closeTermSearch(); return; }
+    if (typeof kuEditorState !== 'undefined' && kuEditorState.open) {
+      if (kuEditorState.findOpen) { toggleKuFindBar(false); return; }
+      if (kuEditorState.zen) { toggleKuZenMode(false); return; }
+    }
     closeModals(); closeMoreMenu(); closeAc();
   }
 });

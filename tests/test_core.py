@@ -4827,6 +4827,39 @@ class TestAnsiSkillsHub(unittest.TestCase):
         ):
             self.assertIn(marker, js)
 
+    def test_v0336_ku_markdown_studio(self):
+        from ai_panel import web_static
+
+        html = web_static.APP_HTML
+        for marker in (
+            'id="rpKuEditTitleBadge"',
+            'id="rpKuTabSplit"',
+            'id="rpKuTabDiff"',
+            'id="rpKuZenBtn"',
+            'id="rpKuToolbar"',
+            'id="rpKuFindBar"',
+            'id="rpKuFindInp"',
+            'id="rpKuFindCnt"',
+            'id="rpKuRepInp"',
+            'id="rpKuWorkspace"',
+            'id="rpKuTocPanel"',
+            'id="rpKuEditStats"',
+            "kuRenderDiffHtml",
+            "kuSyncScroll",
+            "kuBuildToc",
+            "kuHandleSmartEnter",
+            "kuAutoSaveDraft",
+            "aip_ku_draft_v1",
+            "toggleKuZenMode",
+            "toggleKuFindBar",
+            "kuReplaceAll",
+            "kuRestoreLocalDraft",
+            "kuDiscardLocalDraft",
+        ):
+            self.assertIn(marker, html)
+        self.assertIn(".rp-ku-editor.is-zen", web_static.APP_CSS)
+        self.assertIn(".ku-dl.add", web_static.APP_CSS)
+
 
 if __name__ == "__main__":
     unittest.main()

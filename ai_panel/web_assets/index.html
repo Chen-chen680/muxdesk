@@ -598,25 +598,71 @@
       </div>
       <div class="rp-ku-editor" id="rpKuEditor" style="display:none">
         <div class="rp-ku-etop">
-          <div class="row" style="gap:4px;flex-wrap:wrap">
+          <div class="row" style="gap:4px;flex-wrap:wrap;min-width:0">
+            <span class="rp-ku-title-badge" id="rpKuEditTitleBadge" style="display:none"></span>
             <button type="button" class="btn btn-sm btn-active" id="rpKuModeCover" onclick="setKuEditMode('cover')" title="直接基于源文档全文编辑并保存（校验版本防覆盖）">全文编辑</button>
             <button type="button" class="btn btn-sm" id="rpKuModeAppend" onclick="setKuEditMode('append')" title="快速在文档末尾追加 Markdown">末尾追加</button>
-          </div>
-          <div class="row" style="gap:4px;flex:0 0 auto">
             <span class="rp-ku-ver" id="rpKuEditVer"></span>
-            <button type="button" class="btn btn-sm btn-active" id="rpKuTabEdit" onclick="setKuEditTab('edit')">编辑</button>
-            <button type="button" class="btn btn-sm" id="rpKuTabPrev" onclick="setKuEditTab('preview')">预览</button>
+          </div>
+          <div class="row" style="gap:3px;flex:0 0 auto;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm btn-active" id="rpKuTabEdit" onclick="setKuEditTab('edit')" title="纯源码编辑">编辑</button>
+            <button type="button" class="btn btn-sm" id="rpKuTabSplit" onclick="setKuEditTab('split')" title="左右实时分栏编辑与同步滚动预览">分栏</button>
+            <button type="button" class="btn btn-sm" id="rpKuTabPrev" onclick="setKuEditTab('preview')" title="纯预览阅读">预览</button>
+            <button type="button" class="btn btn-sm" id="rpKuTabDiff" onclick="setKuEditTab('diff')" title="对比相对线上版本的改动">对比</button>
+            <button type="button" class="btn btn-sm" id="rpKuZenBtn" onclick="toggleKuZenMode()" title="专注全屏分栏编辑（Esc 退出）">专注</button>
           </div>
         </div>
+        <div class="rp-ku-tbar" id="rpKuToolbar" role="toolbar" aria-label="Markdown 格式工具栏">
+          <button type="button" class="ku-tb" onclick="kuPrefixLine('# ')" title="一级标题">H1</button>
+          <button type="button" class="ku-tb" onclick="kuPrefixLine('## ')" title="二级标题">H2</button>
+          <button type="button" class="ku-tb" onclick="kuPrefixLine('### ')" title="三级标题">H3</button>
+          <span class="ku-tsep"></span>
+          <button type="button" class="ku-tb" onclick="kuWrapSel('**','**')" title="加粗 (Ctrl/Cmd+B)"><b>B</b></button>
+          <button type="button" class="ku-tb" onclick="kuWrapSel('*','*')" title="斜体 (Ctrl/Cmd+I)"><i>I</i></button>
+          <button type="button" class="ku-tb" onclick="kuWrapSel('~~','~~')" title="删除线"><s>S</s></button>
+          <button type="button" class="ku-tb" onclick="kuWrapSel('`','`')" title="行内代码 (Ctrl/Cmd+E)">&lt;/&gt;</button>
+          <button type="button" class="ku-tb" onclick="kuInsertCodeBlock()" title="代码块">```</button>
+          <span class="ku-tsep"></span>
+          <button type="button" class="ku-tb" onclick="kuPrefixLine('> ')" title="引用">引用</button>
+          <button type="button" class="ku-tb" onclick="kuPrefixLine('- ')" title="无序列表">• 列表</button>
+          <button type="button" class="ku-tb" onclick="kuPrefixLine('1. ')" title="有序列表">1. 列表</button>
+          <button type="button" class="ku-tb" onclick="kuPrefixLine('- [ ] ')" title="任务列表">☐</button>
+          <button type="button" class="ku-tb" onclick="kuInsertTable()" title="插入表格">表格</button>
+          <button type="button" class="ku-tb" onclick="kuInsertLink()" title="插入链接 (Ctrl/Cmd+K)">链接</button>
+          <button type="button" class="ku-tb" onclick="kuInsertImage()" title="插入图片">图片</button>
+          <button type="button" class="ku-tb" onclick="kuInsertHr()" title="分隔线">―</button>
+          <span class="ku-tsep"></span>
+          <button type="button" class="ku-tb" id="rpKuTocBtn" onclick="toggleKuToc()" title="显示/隐藏标题大纲">大纲</button>
+          <button type="button" class="ku-tb" id="rpKuFindBtn" onclick="toggleKuFindBar()" title="查找与替换 (Ctrl/Cmd+F)">查找</button>
+        </div>
+        <div class="rp-ku-findbar" id="rpKuFindBar" style="display:none">
+          <input class="input" id="rpKuFindInp" placeholder="查找文本..." oninput="kuUpdateFind(true)" onkeydown="kuOnFindKey(event)">
+          <span class="rp-ku-findcnt" id="rpKuFindCnt">0/0</span>
+          <button type="button" class="btn btn-sm" onclick="kuStepFind(-1)" title="上一个">↑</button>
+          <button type="button" class="btn btn-sm" onclick="kuStepFind(1)" title="下一个">↓</button>
+          <input class="input" id="rpKuRepInp" placeholder="替换为..." onkeydown="if(event.key==='Enter'){event.preventDefault();kuReplaceOne();}">
+          <button type="button" class="btn btn-sm" onclick="kuReplaceOne()">替换</button>
+          <button type="button" class="btn btn-sm" onclick="kuReplaceAll()">全替</button>
+          <button type="button" class="btn btn-sm btn-ghost" onclick="toggleKuFindBar(false)" title="关闭查找">✕</button>
+        </div>
         <div class="rp-ku-notice" id="rpKuEditNotice" style="display:none"></div>
-        <textarea class="input rp-ku-ta" id="rpKuTextarea" placeholder="输入 Markdown 内容（Ctrl/Cmd+S 保存草稿）..." oninput="onKuEditorInput()" onkeydown="onKuEditorKeydown(event)"></textarea>
-        <div class="rp-ku-prev md-view" id="rpKuPreview" style="display:none"></div>
+        <div class="rp-ku-workspace" id="rpKuWorkspace" data-view="edit">
+          <div class="rp-ku-toc" id="rpKuTocPanel" style="display:none"></div>
+          <div class="rp-ku-panes">
+            <textarea class="input rp-ku-ta" id="rpKuTextarea" spellcheck="false" placeholder="输入 Markdown 内容（Ctrl/Cmd+S 保存草稿 · Ctrl/Cmd+Shift+S 保存并发布 · Tab 缩进 · Enter 自动续写列表）..." oninput="onKuEditorInput()" onkeydown="onKuEditorKeydown(event)" onscroll="kuSyncScroll('ta')"></textarea>
+            <div class="rp-ku-prev md-view" id="rpKuPreview" style="display:none" onscroll="kuSyncScroll('pv')"></div>
+            <div class="rp-ku-diff" id="rpKuDiff" style="display:none"></div>
+          </div>
+        </div>
         <div class="rp-ku-efoot">
-          <span class="rp-ku-status" id="rpKuEditStatus">就绪</span>
+          <div class="row" style="gap:8px;min-width:0;flex-wrap:wrap">
+            <span class="rp-ku-status" id="rpKuEditStatus">就绪</span>
+            <span class="rp-ku-stats" id="rpKuEditStats">0 字 · 1 行</span>
+          </div>
           <div class="row" style="gap:6px;flex:0 0 auto">
             <button type="button" class="btn btn-sm" onclick="closeKuEditor(false)">取消</button>
             <button type="button" class="btn btn-sm" id="rpKuSaveDraftBtn" onclick="saveKuDoc(false)" title="仅写入编辑态草稿，读者暂不可见 (Ctrl/Cmd+S)">保存草稿</button>
-            <button type="button" class="btn btn-sm btn-primary" id="rpKuPublishBtn" onclick="saveKuDoc(true)" title="保存草稿并立即发布，回读校验">保存并发布</button>
+            <button type="button" class="btn btn-sm btn-primary" id="rpKuPublishBtn" onclick="saveKuDoc(true)" title="保存草稿并立即发布，回读校验 (Ctrl/Cmd+Shift+S)">保存并发布</button>
           </div>
         </div>
       </div>

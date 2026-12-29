@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,14 +53,25 @@ def run(tmp):
                AI_PANEL_NODE="probe", AI_PANEL_TOKEN=web.agent_token,
                AI_PANEL_HUB="http://%s:%s" % web._server.server_address)
     try:
-        echo = shutil.copy(shutil.which("cat"), str(folder / "codex"))
+        # Renaming cat breaks multicall binaries that dispatch on argv[0].
+        # Run a real echo loop and use the same process hint as a Codex CLI.
+        echo = folder / "openai-codex-echo.py"
+        echo.write_text("import sys\nfor line in sys.stdin:\n    sys.stdout.write(line)\n", encoding="utf-8")
+        command = "stty -echo; exec {} -u {}".format(shlex.quote(sys.executable), shlex.quote(str(echo)))
         subprocess.check_call(["tmux", "-f", "/dev/null", "new-session", "-d", "-s", "probe",
-                               "stty -echo; exec " + shlex.quote(echo)], env=env, timeout=10)
+                               command], env=env, timeout=10)
         try:
             agent = subprocess.Popen([sys.executable, os.path.abspath("scripts/ai_panel_agent.py")],
                                      env=env, cwd=str(folder))
             try:
-                wait(lambda: web.hub.remote_pane("probe", "%0"), "first heartbeat")
+                def detected():
+                    if agent.poll() is not None:
+                        raise AssertionError("Standalone Agent exited before first heartbeat")
+                    subprocess.check_call(["tmux", "has-session", "-t", "probe"], env=env, timeout=5)
+                    pane = web.hub.remote_pane("probe", "%0")
+                    return pane and pane["tracked"] and pane["tool"] == "codex"
+
+                wait(detected, "tracked echo pane in first heartbeats")
                 with sync_playwright() as pw:
                     browser = pw.chromium.launch()
                     try:

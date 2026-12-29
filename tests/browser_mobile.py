@@ -96,10 +96,14 @@ def exercise(page, scenario=None):
     tap("#sessionList .card[data-key='local::%8']")
     layer("detail")
     cards(24)
-    for width, height in screens:
+    page.wait_for_function("() => isViewerNearBottom()")
+    # Let the initial bottom settle finish before a width-only reflow.
+    page.evaluate("() => new Promise(done => { let n=12; function frame(){ if (--n) requestAnimationFrame(frame); else done(); } frame(); })")
+    for width, height in ((430, 844), (320, 844)) + screens:
         page.set_viewport_size(dict(width=width, height=height))
         page.evaluate("h => resizeKeyboard(h)", height)
         page.wait_for_function("h => document.body.clientHeight === h", arg=height)
+        page.wait_for_function("() => isViewerNearBottom()")
         touch_size(".mobile-back-btn, #rightPanelToggleBtn, .mob-nav-btn, #sendPromptBtn, #mobQuickBtn")
         assert page.evaluate("document.getElementById('sendPromptBtn').getBoundingClientRect().right <= innerWidth")
     assert requests["/static/overview.js"] == 0

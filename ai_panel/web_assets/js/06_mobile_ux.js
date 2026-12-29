@@ -67,17 +67,20 @@ window.addEventListener('pageshow', scheduleMobileViewport);
 (function followViewport() {
   const v = document.getElementById('viewerArea');
   if (!v || typeof ResizeObserver === 'undefined') return;
-  let height = 0, follow = false;
+  // Width may reflow the text a frame before visualViewport reports a
+  // different height. A scroll caused by that reflow is not a user swipe.
+  let height = 0, width = 0, follow = false;
   v.addEventListener('scroll', () => {
-    if (isMobileUI() && v.clientHeight === height) follow = isViewerNearBottom();
+    if (isMobileUI() && v.clientHeight === height && v.clientWidth === width) follow = isViewerNearBottom();
   }, {passive:true});
   new ResizeObserver(() => {
-    const next = v.clientHeight;
-    if (isMobileUI() && height && next && height !== next && follow &&
+    const next = v.clientHeight, nextWidth = v.clientWidth;
+    if (isMobileUI() && height && next && (height !== next || width !== nextWidth) && follow &&
         ['transcript','tail'].includes(activeTab) && document.getElementById('autoScroll').checked) {
       v.scrollTop = v.scrollHeight;
     }
     height = next;
+    width = nextWidth;
     follow = !!next && isViewerNearBottom();
   }).observe(v);
 })();

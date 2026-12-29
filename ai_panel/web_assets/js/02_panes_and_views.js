@@ -2633,18 +2633,25 @@ let kuMetaCache = (function(){
 const _kuMetaPending = new Set();
 const _kuMetaFailedTs = {};
 function _kuCanonInfo(it) {
-  const rawU = String((it && it.url) || '').trim().replace(/[.,;!?]+$/, '');
+  const rawU = String((it && it.url) || '').trim().replace(/[.,;!?\\]+$/, '');
   let did = String((it && it.doc_id) || '').trim();
   if (rawU) {
+    const kIdx = rawU.indexOf('/knowledge/');
+    if (kIdx >= 0 && rawU.slice(0, kIdx).includes('...')) return { key: '', docId: '', url: '', kind: 'doc' };
     if (/[?&]type=dst\b/i.test(rawU) && /[?&]tb=/i.test(rawU)) {
       const mTb = rawU.match(/[?&]tb=([^&#]+)/);
       const dist = mTb ? mTb[1].split('_')[0] : rawU.split('#')[0].replace(/\/+$/, '');
       return { key: 'dst:' + dist, docId: '', url: rawU, kind: 'datasheet' };
     }
-    const mDoc = rawU.match(/\/knowledge\/[^/?#]+\/[^/?#]+\/([A-Za-z0-9_-]{6,64})(?:[/?#]|$)/);
-    if (mDoc) {
-      if (!did) did = mDoc[1];
-      return { key: 'doc:' + did, docId: did, url: rawU, kind: (it && it.kind) || 'doc' };
+    if (kIdx >= 0) {
+      const after = rawU.slice(kIdx + 11).split('?')[0].split('#')[0].replace(/^\/+|\/+$/g, '');
+      if (!after) return { key: '', docId: '', url: '', kind: 'doc' };
+      const segs = after.split('/').filter(Boolean);
+      const last = segs[segs.length - 1] || '';
+      if (segs.length >= 3 && /^[A-Za-z0-9_-]{6,64}$/.test(last)) {
+        if (!did) did = last;
+        return { key: 'doc:' + did, docId: did, url: rawU, kind: (it && it.kind) || 'doc' };
+      }
     }
     return { key: 'url:' + rawU.split('#')[0].replace(/\/+$/, ''), docId: did, url: rawU, kind: (it && it.kind) || 'doc' };
   }

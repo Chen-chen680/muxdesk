@@ -125,9 +125,9 @@ _KU_SRC_PRIO = {"user": 1, "assistant": 2, "agent_read": 3}
 
 
 def _ku_trim_url(raw_url: str) -> str:
-    u = str(raw_url or "").strip().rstrip(".,;!?\"'")
+    u = str(raw_url or "").strip().rstrip(".,;!?\"'\\")
     while u.endswith(")") and u.count(")") > u.count("("):
-        u = u[:-1]
+        u = u[:-1].rstrip(".,;!?\"'\\")
     return u.strip()
 
 
@@ -136,13 +136,18 @@ def _ku_parse_key_and_meta(url: str = "", doc_id: str = "") -> Tuple[str, str, s
     did = str(doc_id or "").strip()
     u = _ku_trim_url(url)
     if u:
+        if "..." in u.split("/knowledge/", 1)[0]:
+            return "", "", "doc"
         if re.search(r"[?&]type=dst\b", u, re.IGNORECASE) and re.search(r"[?&]tb=", u, re.IGNORECASE):
             m_tb = re.search(r"[?&]tb=([^&#]+)", u)
             dist = m_tb.group(1).split("_", 1)[0] if m_tb else u.split("#", 1)[0].rstrip("/")
             return "dst:" + dist, "", "datasheet"
-        m_doc = re.search(r"/knowledge/[^/?#]+/[^/?#]+/([A-Za-z0-9_-]{6,64})(?:[/?#]|$)", u)
-        if m_doc:
-            did = did or m_doc.group(1)
+        after = u.split("/knowledge/", 1)[1].split("?", 1)[0].split("#", 1)[0].strip("/") if "/knowledge/" in u else ""
+        if "/knowledge/" in u and not after:
+            return "", "", "doc"
+        segs = [sg for sg in after.split("/") if sg] if after else []
+        if len(segs) >= 3 and re.match(r"^[A-Za-z0-9_-]{6,64}$", segs[-1]):
+            did = did or segs[-1]
             return "doc:" + did, did, "doc"
         return "url:" + u.split("#", 1)[0].rstrip("/"), did, "doc"
     if did:

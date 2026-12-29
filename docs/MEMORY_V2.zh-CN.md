@@ -51,7 +51,7 @@ node tests/memory.js
 
 | 验收内容 | 本地结果 |
 | --- | --- |
-| [Python 回归](../tests/test_memory_v2.py)与 [HTTP 联调](../tests/test_delivery.py) | Python 3.7 全量 118 项通过。覆盖并发提议、双版本冲突回滚、历史删除、过期边界、MCP 权限和离线读取 |
+| [Python 回归](../tests/test_memory_v2.py)与 [HTTP 联调](../tests/test_delivery.py) | Python 3.7 全量 119 项通过。覆盖并发提议、双版本冲突回滚、历史删除、过期边界、MCP 权限和离线读取 |
 | [检索样本](../scripts/bench_memory.py) | 10 组双项目同名经验，20 个问题全部在前三条命中，4 个负例均未召回。跨项目误召回 0 条，24 次线上逻辑与离线结果的 ID 及顺序一致。样本为合成数据，无法推算真实采纳率 |
-| [前端交互](../tests/memory.js) | 记忆、输入框和事件流 3 组 Node 测试通过。新增 [Chromium 用例](../tests/browser_smoke.py) 由 CI 运行，本地缺少 Playwright 和 Chromium，未执行 |
+| [前端交互](../tests/memory.js) | 记忆、输入框和事件流 3 组 Node 测试通过。新增 [Chromium 用例](../tests/browser_smoke.py) 已在 [CI](https://github.com/Chen-chen680/muxdesk/actions/runs/52513550326) 通过，覆盖推荐、显式插入与旧回包保护 |
 | 兼容与安装 | 在临时库用 v0.3.40 源码创建生效、待审、归档三种记录，升级到 schema v5 后重开两次，完整性检查通过，旧代码可读回三条记录。临时 wheel 安装、服务启动、独立 Agent 及五项 MCP 工具检查通过 |

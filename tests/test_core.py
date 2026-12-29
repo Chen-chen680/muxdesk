@@ -4973,7 +4973,7 @@ class TestAnsiSkillsHub(unittest.TestCase):
             with open(fp, "w", encoding="utf-8") as f:
                 for r in rows:
                     f.write(json.dumps(r, ensure_ascii=False) + "\n")
-            with mock.patch.object(transcript, "_find_claude_transcript", return_value=fp):
+            with mock.patch.object(transcript, "_find_claude_jsonl", return_value=fp):
                 res = transcript._parse_claude_transcript(td, limit=20)
             self.assertTrue(res.get("ok"))
             ids = {x["doc_id"]: x for x in (res.get("ku_refs") or [])}

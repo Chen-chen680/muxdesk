@@ -1741,7 +1741,8 @@ async function fetchTranscript(manual) {
     const longUser = isUser && (typeof isLongUserMessage === 'function' ? isLongUserMessage(m.text || '') : (m.text || '').length > 260);
     const rawText = m.text || '';
     const lineCount = rawText ? rawText.split('\n').length : 0;
-    const longAsst = !isUser && (rawText.length > 3600 || lineCount > 90);
+    // Auto-folding of agent/assistant replies is disabled so long responses always display in full.
+    const longAsst = false;
     const bodyHtml = rawText ? renderMarkdownRich(rawText, true, p) : '';
     let ufKey = '';
     if (longUser) {

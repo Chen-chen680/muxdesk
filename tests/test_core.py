@@ -4983,6 +4983,13 @@ class TestAnsiSkillsHub(unittest.TestCase):
             self.assertEqual(ids["DOC_CLD2"]["source"], "agent_read")
             self.assertEqual(ids["DOC_CLD2"]["title"], "Claude读取文档")
 
+    def test_v0339_disable_asst_auto_fold(self):
+        from ai_panel import web_static
+
+        js = web_static.APP_JS
+        self.assertIn("const longAsst = false;", js)
+        self.assertNotIn("rawText.length > 3600 || lineCount > 90", js)
+
 
 if __name__ == "__main__":
     unittest.main()

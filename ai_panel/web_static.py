@@ -12,6 +12,7 @@ _ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_asse
 _JS_MODULES = (
     "01_core.js",
     "18_view_state.js",
+    "19_history.js",
     "02_panes_and_views.js",
     "03_controls.js",
     "04_prefs_and_features.js",

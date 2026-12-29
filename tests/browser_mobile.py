@@ -42,7 +42,7 @@ def exercise(page, scenario=None):
     page.route("**/*", serve)
     # A touch browser has no OS keyboard in headless mode. Exercise the same
     # resize/scroll callbacks with a controllable visual viewport.
-    page.add_init_script("""window.EventSource = class {
+    page.add_init_script("""localStorage.clear(); window.EventSource = class {
       constructor(){this.readyState=1;} addEventListener(){} removeEventListener(){} close(){}
     };
     Object.defineProperty(window,'visualViewport',{value:Object.assign(new EventTarget(),

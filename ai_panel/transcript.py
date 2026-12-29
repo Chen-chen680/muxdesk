@@ -14,7 +14,7 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from .sanitizer import redact_secrets, strip_ansi
-from .agent_shared import supports_transcript
+from .agent_shared import supports_transcript, transcript_rows, transcript_page
 
 _MAX_TAIL_BYTES = 16 * 1024 * 1024  # cap read for giant rollout files
 _MAX_MSG_CHARS = 32000
@@ -504,11 +504,11 @@ def _sig_token(sig: Optional[Tuple[Any, ...]], source_file: str) -> str:
     return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
-def _parse_codex_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig: str = "") -> Dict[str, Any]:
+def _parse_codex_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig: str = "", history: bool = False) -> Dict[str, Any]:
     fp = _find_codex_rollout(cwd, pane_pid=pane_pid) if pane_pid else _find_codex_rollout(cwd)
     if not fp:
         return {"ok": True, "available": False, "tool": "codex", "messages": [], "message": "未找到匹配的 Codex 会话记录文件"}
-    cap = max(10, min(limit, 200))
+    cap = 1000 if history else max(10, min(limit, 200))
     sig, cached = _cache_get("codex", fp, cap)
     tok = _sig_token(sig, os.path.basename(fp)) if sig else ""
     if if_sig and tok and if_sig == tok:
@@ -665,7 +665,7 @@ def _parse_codex_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig
             "started_at": (last_msg.get("ts") if last_msg and last_msg["role"] == "user" else ""),
             "last_update_at": last_ts,
         }
-    messages = messages[-cap:]
+    messages = transcript_rows(messages, os.path.basename(fp)) if history else messages[-cap:]
     res = {
         "ok": True,
         "available": True,
@@ -872,11 +872,11 @@ def _find_claude_jsonl(cwd: str, pane_pid: int = 0) -> Optional[str]:
     return None
 
 
-def _parse_claude_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig: str = "") -> Dict[str, Any]:
+def _parse_claude_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig: str = "", history: bool = False) -> Dict[str, Any]:
     fp = _find_claude_jsonl(cwd, pane_pid=pane_pid) if pane_pid else _find_claude_jsonl(cwd)
     if not fp:
         return {"ok": True, "available": False, "tool": "claude", "messages": [], "message": "未找到匹配的 Claude Code 会话记录文件"}
-    cap = max(10, min(limit, 200))
+    cap = 1000 if history else max(10, min(limit, 200))
     sig, cached = _cache_get("claude", fp, cap)
     tok = _sig_token(sig, os.path.basename(fp)) if sig else ""
     if if_sig and tok and if_sig == tok:
@@ -1002,7 +1002,7 @@ def _parse_claude_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_si
             "last_update_at": last_ts,
             "thinking": last_thinking,
         }
-    messages = messages[-cap:]
+    messages = transcript_rows(messages, os.path.basename(fp)) if history else messages[-cap:]
     res = {
         "ok": True,
         "available": True,
@@ -1120,7 +1120,7 @@ def _clean_agy_user_content(raw: str) -> str:
     return cleaned.strip()
 
 
-def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: str = "") -> Dict[str, Any]:
+def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: str = "", history: bool = False) -> Dict[str, Any]:
     fp = _find_agy_transcript(cwd, pane_pid=pane_pid)
     if not fp:
         return {
@@ -1130,7 +1130,7 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: 
             "messages": [],
             "message": "未找到匹配的 agy 会话记录文件（请切到「终端」视图查看）",
         }
-    cap = max(10, min(limit, 200))
+    cap = 1000 if history else max(10, min(limit, 200))
     sig, cached = _cache_get("agy", fp, cap)
     tok = _sig_token(sig, fp) if sig else ""
     if if_sig and tok and if_sig == tok:
@@ -1242,7 +1242,7 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: 
         }
 
     conv_id = fp.split("/brain/")[1].split("/")[0] if "/brain/" in fp else os.path.basename(fp)
-    messages = messages[-cap:]
+    messages = transcript_rows(messages, os.path.basename(fp)) if history else messages[-cap:]
     res = {
         "ok": True,
         "available": True,
@@ -1263,14 +1263,14 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: 
     return res
 
 
-def read_transcript(tool: str, cwd: str, limit: int = 80, pane_pid: int = 0, if_sig: str = "") -> Dict[str, Any]:
+def read_transcript(tool: str, cwd: str, limit: int = 80, pane_pid: int = 0, if_sig: str = "", history: bool = False) -> Dict[str, Any]:
     t = (tool or "").strip().lower()
     if t == "codex":
-        return _parse_codex_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig)
+        return _parse_codex_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig, history=history)
     if t == "claude":
-        return _parse_claude_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig)
+        return _parse_claude_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig, history=history)
     if t == "agy":
-        return _parse_agy_transcript(cwd, pane_pid=pane_pid, limit=limit, if_sig=if_sig)
+        return _parse_agy_transcript(cwd, pane_pid=pane_pid, limit=limit, if_sig=if_sig, history=history)
     return {
         "ok": True,
         "available": False,

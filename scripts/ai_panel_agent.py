@@ -402,6 +402,38 @@ def tail_signature(lines, result):
               "scrolled_hint", "text", "raw_ansi", "html")
     state = [int(lines)] + [result.get(k) for k in fields]
     return hashlib.sha1(repr(state).encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def transcript_rows(messages, source):
+    """Identify normalized rows before slicing pages. Timestamps may repeat."""
+    import hashlib
+    counts = {}
+    for row in messages:
+        identity = (source, row.get("role"), row.get("ts") or row.get("text", ""))
+        token = hashlib.blake2s(repr(identity).encode("utf-8", "replace"), digest_size=12).hexdigest()
+        counts[token] = counts.get(token, 0) + 1
+        row["mid"] = token + "-" + str(counts[token])
+    return messages[-1000:]
+
+
+def transcript_page(data, size, before="", anchor=""):
+    """Page backwards relative to a message, even if new answers arrived."""
+    if not data.get("available") or data.get("unchanged") or not data.get("ok"):
+        return data
+    rows = data.get("messages") or []
+    size = min(80, max(1, int(size)))
+    end = len(rows)
+    if before:
+        end = next((i for i, m in enumerate(rows) if m["mid"] == before), -1)
+        if end < 0:
+            return dict(ok=False, cursor_expired=True, error="历史记录已变化，请刷新会话")
+    start = max(0, end - size)
+    if anchor and not before:
+        # A return to an older unread message or saved paragraph can include
+        # intervening rows. Normal first loads remain limited to one page.
+        start = next((i for i in range(start) if rows[i]["mid"] == anchor), start)
+    return dict(data, messages=rows[start:end], message_count=len(rows), paged=True,
+                before=rows[start]["mid"] if start and start < end else "")
 # END GENERATED INPUT
 
 
@@ -842,11 +874,11 @@ def _find_codex_rollout(cwd, pane_pid=0):
     return side_fallback
 
 
-def _parse_codex_transcript(cwd, limit=80, pane_pid=0, if_sig=""):
+def _parse_codex_transcript(cwd, limit=80, pane_pid=0, if_sig="", history=False):
     fp = _find_codex_rollout(cwd, pane_pid=pane_pid) if pane_pid else _find_codex_rollout(cwd)
     if not fp:
         return {"ok": True, "available": False, "tool": "codex", "messages": [], "message": "远端未找到匹配的 Codex 会话记录文件"}
-    cap = max(10, min(int(limit or 80), 200))
+    cap = 1000 if history else max(10, min(int(limit or 80), 200))
     sig, cached = _tr_cache_get("codex", fp, cap)
     tok = _tr_sig_token(sig, os.path.basename(fp)) if sig else ""
     if if_sig and tok and if_sig == tok:
@@ -973,7 +1005,7 @@ def _parse_codex_transcript(cwd, limit=80, pane_pid=0, if_sig=""):
             "started_at": (last_msg.get("ts") if last_msg and last_msg["role"] == "user" else ""),
             "last_update_at": last_ts,
         }
-    messages = messages[-cap:]
+    messages = transcript_rows(messages, os.path.basename(fp)) if history else messages[-cap:]
     res = {
         "ok": True, "available": True, "tool": "codex", "source_file": os.path.basename(fp), "sig": tok,
         "message_count": len(messages), "messages": messages, "live_activity": live_activity,
@@ -1016,11 +1048,11 @@ def _find_claude_jsonl(cwd, pane_pid=0):
     return None
 
 
-def _parse_claude_transcript(cwd, limit=80, pane_pid=0, if_sig=""):
+def _parse_claude_transcript(cwd, limit=80, pane_pid=0, if_sig="", history=False):
     fp = _find_claude_jsonl(cwd, pane_pid=pane_pid) if pane_pid else _find_claude_jsonl(cwd)
     if not fp:
         return {"ok": True, "available": False, "tool": "claude", "messages": [], "message": "远端未找到匹配的 Claude Code 会话记录文件"}
-    cap = max(10, min(int(limit or 80), 200))
+    cap = 1000 if history else max(10, min(int(limit or 80), 200))
     sig, cached = _tr_cache_get("claude", fp, cap)
     tok = _tr_sig_token(sig, os.path.basename(fp)) if sig else ""
     if if_sig and tok and if_sig == tok:
@@ -1119,7 +1151,7 @@ def _parse_claude_transcript(cwd, limit=80, pane_pid=0, if_sig=""):
             "started_at": (last_msg.get("ts") if last_msg and last_msg["role"] == "user" else ""),
             "last_update_at": last_ts, "thinking": last_thinking,
         }
-    messages = messages[-cap:]
+    messages = transcript_rows(messages, os.path.basename(fp)) if history else messages[-cap:]
     res = {
         "ok": True, "available": True, "tool": "claude", "source_file": os.path.basename(fp), "sig": tok,
         "message_count": len(messages), "messages": messages, "live_activity": live_activity,
@@ -1193,11 +1225,11 @@ def _find_agy_transcript(cwd, pane_pid=0):
     return None
 
 
-def _parse_agy_transcript(cwd, pane_pid=0, limit=80, if_sig=""):
+def _parse_agy_transcript(cwd, pane_pid=0, limit=80, if_sig="", history=False):
     fp = _find_agy_transcript(cwd, pane_pid=pane_pid)
     if not fp:
         return {"ok": True, "available": False, "tool": "agy", "messages": [], "message": "远端未找到匹配的 agy 对话记录"}
-    cap = max(10, min(int(limit or 80), 200))
+    cap = 1000 if history else max(10, min(int(limit or 80), 200))
     sig, cached = _tr_cache_get("agy", fp, cap)
     tok = _tr_sig_token(sig, fp) if sig else ""
     if if_sig and tok and if_sig == tok:
@@ -1278,7 +1310,7 @@ def _parse_agy_transcript(cwd, pane_pid=0, limit=80, if_sig=""):
             "last_update_at": last_step_ts, "last_model": last_model, "last_tokens": last_tokens,
         }
     conv_id = fp.split("/brain/")[1].split("/")[0] if "/brain/" in fp else os.path.basename(fp)
-    messages = messages[-cap:]
+    messages = transcript_rows(messages, os.path.basename(fp)) if history else messages[-cap:]
     res = {
         "ok": True, "available": True, "tool": "agy", "source_file": conv_id[:8] + "/transcript", "sig": tok,
         "message_count": len(messages), "messages": messages, "live_activity": live_activity,
@@ -1509,14 +1541,14 @@ def extract_live_pane_status(pane_id, pane_status="idle"):
     return out
 
 
-def read_remote_transcript(tool, cwd, limit=80, pane_pid=0, if_sig=""):
+def read_remote_transcript(tool, cwd, limit=80, pane_pid=0, if_sig="", history=False):
     t = (tool or "").strip().lower()
     if t == "codex":
-        return _parse_codex_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig)
+        return _parse_codex_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig, history=history)
     if t == "claude":
-        return _parse_claude_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig)
+        return _parse_claude_transcript(cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig, history=history)
     if t == "agy":
-        return _parse_agy_transcript(cwd, pane_pid=pane_pid, limit=limit, if_sig=if_sig)
+        return _parse_agy_transcript(cwd, pane_pid=pane_pid, limit=limit, if_sig=if_sig, history=history)
     return {"ok": True, "available": False, "tool": t, "messages": [], "message": "该工具暂无结构化对话记录，请切换到「终端」视图查看。"}
 
 
@@ -2558,7 +2590,12 @@ class RemoteAgent:
                     st_rec = self.state.get(resolved_pane_id)
                     if st_rec:
                         pane_status_q = str(st_rec.get("status") or "idle")
-            res = read_remote_transcript(tool_q, cwd_q, limit=lim_q, pane_pid=pane_pid_q, if_sig=str(args.get("if_sig", "") or "").strip())
+            size = args.get("page_size")
+            opts = {"history": True} if size else {}
+            res = read_remote_transcript(tool_q, cwd_q, limit=lim_q, pane_pid=pane_pid_q, if_sig=str(args.get("if_sig", "") or "").strip(), **opts)
+            if size:
+                res = transcript_page(res, size, args.get("before"), args.get("anchor"))
+            res = dict(res)
             if resolved_pane_id and not res.get("unchanged"):
                 res["live_status"] = extract_live_pane_status(resolved_pane_id, pane_status=pane_status_q)
             return res

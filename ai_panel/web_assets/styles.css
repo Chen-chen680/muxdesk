@@ -3110,7 +3110,7 @@
   .img-chip-btn:hover { background: rgba(0, 0, 0, .92); }
   .msg-imgs-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
   .msg-img-thumb {
-    width: 110px; max-height: 110px; border-radius: 8px; object-fit: cover;
+    width: 110px; height: 110px; max-height: 110px; border-radius: 8px; object-fit: cover;
     border: 1px solid var(--border-strong); cursor: zoom-in; background: var(--term-bg);
   }
   .img-lightbox-wrap {
@@ -3144,6 +3144,8 @@
     border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in;
     background: var(--panel2);
   }
+  #transcriptBox .md-inline-img-wrap { display: inline-flex; align-items: center; justify-content: center; width: min(100%, 420px); height: clamp(120px, 42vw, 260px); vertical-align: middle; }
+  #transcriptBox .md-inline-img { width: 100%; height: 100%; object-fit: contain; }
   .md-inline-img:hover { border-color: var(--accent); }
   .img-lightbox-path {
     margin-top: 8px; font-size: 11.5px; color: var(--muted);

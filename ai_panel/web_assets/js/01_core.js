@@ -553,7 +553,7 @@ function onMdImgError(imgEl, rawPath, label) {
     a.rel = 'noopener noreferrer';
     a.textContent = '🖼 ' + (label || rp || 'image');
     a.title = '图片加载失败，点击在新标签页打开: ' + rp;
-    imgEl.parentElement.replaceWith(a);
+    imgEl.replaceWith(a);
     return;
   }
   const btn = document.createElement('button');
@@ -562,7 +562,7 @@ function onMdImgError(imgEl, rawPath, label) {
   btn.textContent = '🖼 ' + (label || rp || 'image');
   btn.title = '点击在右侧尝试查看: ' + rp;
   btn.onclick = () => { if (typeof openWorkspaceFile === 'function') openWorkspaceFile(rp); };
-  imgEl.parentElement.replaceWith(btn);
+  imgEl.replaceWith(btn);
 }
 
 function buildWorkspaceImgUrl(rawPath, paneObj, download) {

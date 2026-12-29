@@ -914,7 +914,12 @@ class CommandRouter:
                 tool = tool or str(pane.get("tool", ""))
                 cwd = cwd or str(pane.get("cwd", ""))
                 pane_pid = int(pane.get("pane_pid") or 0)
-        res = transcript.read_transcript(tool=tool, cwd=cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig)
+        size = args.get("page_size")
+        opts = {"history": True} if size else {}
+        res = transcript.read_transcript(tool=tool, cwd=cwd, limit=limit, pane_pid=pane_pid, if_sig=if_sig, **opts)
+        if size:
+            res = transcript.transcript_page(res, size, args.get("before"), args.get("anchor"))
+        res = dict(res)
         if pane and isinstance(res, dict) and not res.get("unchanged"):
             res["live_status"] = self._extract_live_pane_status(pane)
         return res

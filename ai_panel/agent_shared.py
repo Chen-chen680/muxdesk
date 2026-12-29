@@ -128,3 +128,35 @@ def tail_signature(lines, result):
               "scrolled_hint", "text", "raw_ansi", "html")
     state = [int(lines)] + [result.get(k) for k in fields]
     return hashlib.sha1(repr(state).encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def transcript_rows(messages, source):
+    """Identify normalized rows before slicing pages. Timestamps may repeat."""
+    import hashlib
+    counts = {}
+    for row in messages:
+        identity = (source, row.get("role"), row.get("ts") or row.get("text", ""))
+        token = hashlib.blake2s(repr(identity).encode("utf-8", "replace"), digest_size=12).hexdigest()
+        counts[token] = counts.get(token, 0) + 1
+        row["mid"] = token + "-" + str(counts[token])
+    return messages[-1000:]
+
+
+def transcript_page(data, size, before="", anchor=""):
+    """Page backwards relative to a message, even if new answers arrived."""
+    if not data.get("available") or data.get("unchanged") or not data.get("ok"):
+        return data
+    rows = data.get("messages") or []
+    size = min(80, max(1, int(size)))
+    end = len(rows)
+    if before:
+        end = next((i for i, m in enumerate(rows) if m["mid"] == before), -1)
+        if end < 0:
+            return dict(ok=False, cursor_expired=True, error="历史记录已变化，请刷新会话")
+    start = max(0, end - size)
+    if anchor and not before:
+        # A return to an older unread message or saved paragraph can include
+        # intervening rows. Normal first loads remain limited to one page.
+        start = next((i for i in range(start) if rows[i]["mid"] == anchor), start)
+    return dict(data, messages=rows[start:end], message_count=len(rows), paged=True,
+                before=rows[start]["mid"] if start and start < end else "")

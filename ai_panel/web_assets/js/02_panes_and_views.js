@@ -329,6 +329,10 @@ function _txMsgSig(m) {
 }
 function _resolveUnreadAnchorIndex(msgs, curSigs, prevState, totalCount) {
   if (!prevState || !Array.isArray(msgs) || msgs.length === 0) return -1;
+  if (prevState.mid) {
+    const pos = msgs.findIndex(m => m.mid === prevState.mid);
+    if (pos >= 0) return pos + 1 < msgs.length ? pos + 1 : -1;
+  }
   const sig = prevState.lastMsgSig || '';
   if (sig) {
     for (let i = curSigs.length - 1; i >= 0; i--) {
@@ -373,6 +377,7 @@ function markCurrentTranscriptRead() {
     readPosMap[selectedKey] = {
       msgCount: lastTranscriptMsgCount,
       totalCount: nextTot,
+      mid: lastTranscriptTailInfo?.mid,
       lastMsgSig: nextSig,
       lastMsgTs: (lastTranscriptTailInfo && lastTranscriptTailInfo.ts) || '',
       ts: Date.now(),
@@ -419,7 +424,7 @@ function applyPaneDelta(d) {
   for (const p of patch.upsert) {
     if (filter === 'all' || p.node_id === filter) rows.set(p.remote_key, p);
   }
-  applyPaneList({panes: Array.from(rows.values()), counts:d.counts});
+  applyPaneList({panes: Array.from(rows.values()), counts:d.counts},patch.removed.length ? null : patch.upsert);
   paneBaseSig = d.sig;
   return true;
 }
@@ -451,7 +456,24 @@ async function refreshPaneList() {
   if (lastSseSig && lastSseSig !== base && paneBaseSig !== lastSseSig && paneLoad) paneLoad.again = true;
 }
 let paneFrame = 0, pendingPaneCounts;
-function applyPaneList(fullData) {
+let pendingCards = null;
+const visibleCards = new Map();
+let lastListMinute = 0;
+function collectChangedCards(upserts) {
+  if (!upserts || lastListMinute !== Math.floor(Date.now()/60000) ||
+      document.getElementById('searchInput').value.trim()) return null;
+  const changes = new Map();
+  for (const p of upserts) {
+    const card = visibleCards.get(p.remote_key);
+    const old = card?.pane;
+    if (!old || ['status','tracked','session','node_id','tool','window_index','pane_index'].some(k => old[k] !== p[k]) ||
+        Math.floor(_paneActivityTs(old)/60) !== Math.floor(_paneActivityTs(p)/60) ||
+        card.unread !== isPaneUnread(p)) return null;
+    changes.set(p.remote_key,p);
+  }
+  return changes;
+}
+function applyPaneList(fullData, upserts) {
   const all = document.getElementById('includeAll').checked ? '1' : '0';
   allSessionPanes = (fullData.panes || []).map(p => { p.node_id = p.node_id || 'local'; p.remote_key = p.remote_key || `${p.node_id}::${p.pane_id}`; return p; });
   const incoming = all === '1' ? allSessionPanes : allSessionPanes.filter(p => p.tracked !== false && p.status !== 'shell');
@@ -491,6 +513,9 @@ function applyPaneList(fullData) {
   }
   // Keep every status transition for notifications, paint only the latest snapshot.
   pendingPaneCounts = fullData.counts || {};
+  const delta = collectChangedCards(upserts);
+  if (!paneFrame || !delta) pendingCards = delta;
+  else if (pendingCards) for (const [k,p] of delta) pendingCards.set(k,p);
   if (isMobileUI()) {
     if (!paneFrame) paneFrame = requestAnimationFrame(paintPaneList);
   } else {
@@ -509,7 +534,15 @@ function paintPaneList() {
   if (wc + ec > 0) { ib.style.display = 'inline-block'; ib.textContent = wc + ec; } else ib.style.display = 'none';
   const mwp = document.getElementById('mobWaitPill'), mwc = document.getElementById('mobWaitCnt');
   if (mwp && mwc) { mwc.textContent = wc + ec; mwp.style.display = (wc + ec > 0) ? 'inline-flex' : 'none'; }
-  renderList();
+  if (pendingCards && (!isMobileUI() || detailHidden())) {
+    for (const [key,pane] of pendingCards) {
+      const slot = visibleCards.get(key);
+      if (!slot) { renderList(); break; }
+      _updateCardEl(slot.el,pane,slot.count);
+      slot.pane = pane;
+    }
+  } else renderList();
+  pendingCards = null;
   if (!detailHidden()) {
     const pane = currentPane();
     if (pane && activeVisit && activeVisit.id !== previewKey(pane,activeVisit.kind)) {
@@ -1043,6 +1076,8 @@ function detailHidden() {
 function renderList() {
   // Pane data and badges stay current. Reconcile hidden cards once on return.
   if (isMobileUI() && document.body.classList.contains('mobile-detail')) return;
+  visibleCards.clear();
+  lastListMinute = Math.floor(Date.now()/60000);
   syncQuickChipUI();
   syncSortModeUI();
   const box = document.getElementById('sessionList');
@@ -1084,7 +1119,9 @@ function renderList() {
       let cEl = existingCards.get(rk);
       if (!cEl) cEl = _createCardEl(rk);
       const sk = (p.node_id || 'local') + '::' + (p.session || '');
-      _updateCardEl(cEl, p, sibCounts.get(sk) || 1);
+      const count = sibCounts.get(sk) || 1;
+      visibleCards.set(rk,{el:cEl,pane:p,count,unread:isPaneUnread(p)});
+      _updateCardEl(cEl, p, count);
       desired.push(cEl);
       keepSet.add(cEl);
     });
@@ -1165,6 +1202,7 @@ function selectPane(key) {
     skillCache = {commands:[],skills:[],tool:p.tool};
     for (const id of ['toolShortcuts','toolInfoBox','quickCmds']) document.getElementById(id).replaceChildren();
     document.getElementById('skillBadgeCount').textContent = '0';
+    resetHistoryWindow();
     // Invalidate all in-flight requests from the previous session so zero stale data bleeds across panes.
     if (typeof cancelViewerScrollSettle === 'function') cancelViewerScrollSettle();
     for (const ctrl of viewReads.values()) ctrl.abort();
@@ -1271,6 +1309,7 @@ function switchTab(tab, fromSelect) {
     rememberPosition();
     beginView(currentPane(),tab,performance.now());
     pendingMobileTranscript = null;
+    viewReads.get('history')?.abort();
     viewReads.get(prevTab)?.abort();
     cancelViewerScrollSettle();
   }
@@ -1456,6 +1495,11 @@ function applyTermSearch(shouldScroll) {
     const box = document.getElementById('transcriptBox');
     const cnt = document.getElementById('termSearchCnt');
     if (!box) return;
+    if (q && historyWindow?.before) {
+      const target = selectedKey;
+      loadEarlier(true).then(ok => { if (ok && target === selectedKey && inp.value === termSearchQuery) applyTermSearch(shouldScroll); });
+      return;
+    }
     if (q && expandEarlierMessages) expandEarlierMessages();
     box.querySelectorAll('.msg-card.chat-hit').forEach(el => el.classList.remove('chat-hit', 'chat-hit-cur'));
     chatSearchHits = [];
@@ -1681,6 +1725,11 @@ function jumpToQuotedSource(needle) {
   if (!q || q.length < 4) return;
   const box = document.getElementById('transcriptBox');
   if (!box) return;
+  if (historyWindow?.before) {
+    const target = selectedKey;
+    loadEarlier(true).then(ok => { if (ok && target === selectedKey) jumpToQuotedSource(needle); });
+    return;
+  }
   if (expandEarlierMessages) expandEarlierMessages();
   const cards = box.querySelectorAll('.msg-card:not(.user)');
   for (let i = cards.length - 1; i >= 0; i--) {
@@ -1707,7 +1756,7 @@ function resumeMobileTranscript(jump) {
   const p = currentPane();
   if (!p || next.key !== selectedKey || next.instance !== p.instance || detailHidden() || activeTab !== 'transcript') return false;
   if (jump) forceTranscriptBottom = true;
-  drawTranscript(next.data, p, next.key, true, false,
+  drawTranscript(mergeHistory(next.data), p, next.key, true, false,
     document.getElementById('transcriptBox'), document.getElementById('viewerArea'), false);
   return true;
 }
@@ -1732,13 +1781,15 @@ async function fetchTranscript(manual) {
   transcriptBusy = true;
   const box = document.getElementById('transcriptBox'), v = document.getElementById('viewerArea');
   const isNew = key !== lastTranscriptKey;
-  if (isNew) { expandEarlierMessages = null; actDetailsOpen = false; lastTranscriptUserMsgs = []; lastTranscriptPrompts = []; activePromptIdx = -1; lastPromptsSig = ''; renderPromptOutline(); box.innerHTML = `<div class="msg-card"><div class="skel" style="width:28%"></div><div class="skel" style="width:92%"></div><div class="skel" style="width:84%"></div><div class="skel" style="width:65%"></div></div>`; }
+  if (isNew) { resetHistoryWindow(); expandEarlierMessages = null; actDetailsOpen = false; lastTranscriptUserMsgs = []; lastTranscriptPrompts = []; activePromptIdx = -1; lastPromptsSig = ''; renderPromptOutline(); box.innerHTML = `<div class="msg-card"><div class="skel" style="width:28%"></div><div class="skel" style="width:92%"></div><div class="skel" style="width:84%"></div><div class="skel" style="width:65%"></div></div>`; }
   if (isNew) showViewPreview(p, 'transcript', box);
   let data = null;
   try {
     const prevSig = (!manual && !isNew && p.status !== 'running' && lastTranscriptServerSigMap[key]) ? lastTranscriptServerSigMap[key] : '';
-    const sigParam = prevSig ? `&if_sig=${encodeURIComponent(prevSig)}` : '';
-    const url = `/api/transcript?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}&limit=80${sigParam}`;
+    const saved = isNew && savedPosition(p, 'transcript');
+    const anchor = isNew ? (saved?.mid || pendingReadState?.mid || '') : '';
+    const size = isMobileUI() && !(isNew && pendingReadState && !anchor) ? 24 : 80;
+    const url = transcriptUrl(p,size,'',anchor,prevSig);
     data = await readView('transcript', url);
   } finally {
     if (seq === transcriptReqSeq) transcriptBusy = false;
@@ -1778,7 +1829,16 @@ async function fetchTranscript(manual) {
     return;
   }
   pendingMobileTranscript = null;
-  drawTranscript(data, p, key, manual, isNew, box, v, false);
+  if (!manual && !isNew) {
+    await new Promise(requestAnimationFrame);
+    if (seq !== transcriptReqSeq || !sameView(p) || detailHidden() || activeTab !== 'transcript') return;
+    if (isMobileUI() && !isViewerNearBottom()) {
+      pendingMobileTranscript = {key,instance:p.instance,data,changed:true};
+      updateJumpPill();
+      return;
+    }
+  }
+  drawTranscript(mergeHistory(data), p, key, manual, isNew, box, v, false);
   finishView(p,'transcript',true);
 }
 
@@ -1798,7 +1858,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
   lastTranscriptMsgCount = msgs.length;
   lastTranscriptTotalCount = Number(data.message_count || msgs.length);
   const _tailMsgObj = msgs.length ? msgs[msgs.length - 1] : null;
-  lastTranscriptTailInfo = _tailMsgObj ? { sig: _txMsgSig(_tailMsgObj), ts: _tailMsgObj.ts || '' } : null;
+  lastTranscriptTailInfo = _tailMsgObj ? { mid:_tailMsgObj.mid, sig: _txMsgSig(_tailMsgObj), ts: _tailMsgObj.ts || '' } : null;
   const _lastAsst = msgs.slice().reverse().find(m => m.role === 'assistant' && (m.text || '').trim());
   lastTranscriptAssistant = _lastAsst ? _lastAsst.text.trim() : '';
   // Collect relative, file://, and bare/inline-code report/artifact paths mentioned in assistant replies.
@@ -1815,18 +1875,20 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
   const _refRe = /\[([^\]]{1,80})\]\((?!https?:\/\/|mailto:|#|data:|javascript:)([^\s)]+)\)/gi;
   const _bareRefRe = /(?:^|[\s(:：,;'"`=（【])((?:\.\.?\/|\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-\u4e00-\u9fa5%]+)+\.(?:md|markdown|html|htm|svg|png|jpe?g|webp|gif|bmp|ico|avif|csv|tsv|json|jsonl|xlsx|xlsm|xls|txt|log)(?:#L?\d+(?:-L?\d+)?)?)(?![A-Za-z0-9_])/gi;
   msgs.forEach(m => {
-    if (m.role !== 'assistant' || !m.text) return;
-    let rm;
-    _refRe.lastIndex = 0;
-    while ((rm = _refRe.exec(m.text)) !== null) _pushRef(rm[1], rm[2]);
-    // Strip markdown links & URLs before scanning bare doc/data paths.
-    const stripped = m.text
-      .replace(/```[\s\S]*?```/g, ' ')
-      .replace(/https?:\/\/[^\s)>"']+/gi, ' ')
-      .replace(/\[[^\]]+\]\([^)]+\)/g, ' ');
-    let bm;
-    _bareRefRe.lastIndex = 0;
-    while ((bm = _bareRefRe.exec(stripped)) !== null) _pushRef('', bm[1]);
+    visitReferences(m, 'refs', _pushRef, collect => {
+      if (m.role !== 'assistant' || !m.text) return;
+      let rm;
+      _refRe.lastIndex = 0;
+      while ((rm = _refRe.exec(m.text)) !== null) collect(rm[1], rm[2]);
+      // Strip markdown links & URLs before scanning bare doc/data paths.
+      const stripped = m.text
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/https?:\/\/[^\s)>"']+/gi, ' ')
+        .replace(/\[[^\]]+\]\([^)]+\)/g, ' ');
+      let bm;
+      _bareRefRe.lastIndex = 0;
+      while ((bm = _bareRefRe.exec(stripped)) !== null) collect('', bm[1]);
+    });
   });
   sessionFileRefs = _refs.reverse().slice(0, 40);
   // Auto-extract wiki / ku-doc links across user prompts, assistant replies, and tool calls (plus backend untruncated ku_refs).
@@ -1866,27 +1928,29 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     if ((prio[src] || 0) > (prio[prev.source] || 0)) prev.source = src;
   };
   msgs.forEach(m => {
-    const src = m.role === 'user' ? 'user' : 'assistant';
-    if (m.text) {
-      let km;
-      _kuMdRe.lastIndex = 0;
-      while ((km = _kuMdRe.exec(m.text)) !== null) _pushKu(km[2], km[1], src, '');
-      _kuBareRe.lastIndex = 0;
-      while ((km = _kuBareRe.exec(m.text)) !== null) _pushKu(km[1], '', src, '');
-    }
-    if (Array.isArray(m.tools)) {
-      m.tools.forEach(ts => {
-        const s = String(ts || '');
-        if (!s) return;
+    visitReferences(m, 'ku', _pushKu, collect => {
+      const src = m.role === 'user' ? 'user' : 'assistant';
+      if (m.text) {
         let km;
+        _kuMdRe.lastIndex = 0;
+        while ((km = _kuMdRe.exec(m.text)) !== null) collect(km[2], km[1], src, '');
         _kuBareRe.lastIndex = 0;
-        while ((km = _kuBareRe.exec(s)) !== null) _pushKu(km[1], '', 'agent_read', '');
-        if (/ku|query-content|edit-mdsl|publish-doc/i.test(s)) {
-          _kuDidRe.lastIndex = 0;
-          while ((km = _kuDidRe.exec(s)) !== null) _pushKu('', '', 'agent_read', km[1]);
-        }
-      });
-    }
+        while ((km = _kuBareRe.exec(m.text)) !== null) collect(km[1], '', src, '');
+      }
+      if (Array.isArray(m.tools)) {
+        m.tools.forEach(ts => {
+          const s = String(ts || '');
+          if (!s) return;
+          let km;
+          _kuBareRe.lastIndex = 0;
+          while ((km = _kuBareRe.exec(s)) !== null) collect(km[1], '', 'agent_read', '');
+          if (/ku|query-content|edit-mdsl|publish-doc/i.test(s)) {
+            _kuDidRe.lastIndex = 0;
+            while ((km = _kuDidRe.exec(s)) !== null) collect('', '', 'agent_read', km[1]);
+          }
+        });
+      }
+    });
   });
   sessionKuDocs = Array.from(_seenKuMap.values()).sort((a, b) => (b.order || 0) - (a.order || 0)).slice(0, 24);
   if (rightPanelOpen && rightPanelTab === 'overview') renderRightOverview();
@@ -1945,13 +2009,14 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     else expandedToolFolds.delete(tk);
   });
   const wasNearBottom = isViewerNearBottom(), prevScrollTop = v.scrollTop;
-  let anchorSig = '', anchorDelta = 0, anchorIndex = -1;
+  let anchorMid = '', anchorSig = '', anchorDelta = 0, anchorIndex = -1;
   if (!isNew && !forceTranscriptBottom && (!wasNearBottom || expand)) {
     const _cardsEl = box.querySelectorAll(':scope > .msg-card[data-msig]');
     for (let _ai = 0; _ai < _cardsEl.length; _ai++) {
       const _el = _cardsEl[_ai];
       if (_el.offsetTop + _el.offsetHeight > prevScrollTop + 2) {
         anchorIndex = (_txPatchState.start || 0) + _ai;
+        anchorMid = _el.dataset.mid;
         anchorSig = _el.getAttribute('data-msig') || '';
         anchorDelta = _el.offsetTop - prevScrollTop;
         break;
@@ -1959,11 +2024,17 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     }
   }
   const curMsgSigs = msgs.map(_txMsgSig);
+  const horizontal = [];
+  if (expand) for (const el of box.querySelectorAll('pre, .md-table-wrap')) {
+    const card = el.closest('[data-mid]');
+    if (card?.dataset.mid && el.scrollLeft) horizontal.push([card.dataset.mid,
+      Array.from(card.querySelectorAll('pre, .md-table-wrap')).indexOf(el), el.scrollLeft]);
+  }
   const unreadIdx = isNew ? _resolveUnreadAnchorIndex(msgs, curMsgSigs, pendingReadState, lastTranscriptTotalCount) : -1;
   const unreadCnt = (unreadIdx > 0 && unreadIdx < msgs.length) ? (msgs.length - unreadIdx) : 0;
   // Keep the full response for search, copy and navigation. Only build
   // recent cards until history is requested or an older unread item needs it.
-  const compact = isMobileUI() && !expand && (isNew || !_txPatchState.expanded);
+  const compact = !data.paged && isMobileUI() && !expand && (isNew || !_txPatchState.expanded);
   const sameHead = !isNew && _txPatchState.firstSig === curMsgSigs[0];
   const start = compact ? Math.min(Math.max(0, msgs.length - 24),
     sameHead ? (_txPatchState.start ?? msgs.length) : msgs.length,
@@ -1973,7 +2044,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     if (selectedKey !== key || currentPane()?.instance !== p.instance) return;
     drawTranscript(data, currentPane(), key, true, false, box, v, true);
   } : null;
-  const canPatch = !isNew && _txPatchState.start === start
+  const canPatch = !isNew && !!data.before === !!_txPatchState.before && _txPatchState.start === start
     && _txPatchState.key === key
     && !box.querySelector('#unreadDivider')
     && !!box.querySelector(':scope > .chat-meta-bar');
@@ -1981,7 +2052,8 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
   let prefixLen = 0;
   if (canPatch && existingCards.length > 0) {
     const maxP = Math.min(msgs.length - start, _txPatchState.sigs.length, existingCards.length);
-    while (prefixLen < maxP && _txPatchState.sigs[prefixLen] === curMsgSigs[start + prefixLen]) {
+    while (prefixLen < maxP && _txPatchState.sigs[prefixLen] === curMsgSigs[start + prefixLen] &&
+           (!data.paged || _txPatchState.rows[prefixLen] === msgs[start + prefixLen])) {
       prefixLen++;
     }
   }
@@ -2005,7 +2077,8 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
   }
   const metaInnerHtml = metaParts.join('<span class="meta-sep">·</span>');
   const older = start ? '<button type="button" class="chat-older btn" onclick="expandEarlierMessages?.()">查看更早的 ' + start + ' 条消息</button>' : '';
-  const hdr = older + `<div class="chat-meta-bar"><div class="meta-line">${metaInnerHtml}</div><button class="meta-link" onclick="switchTab('tail')">终端</button></div>`;
+  const pageBtn = data.before ? '<button type="button" class="chat-older btn" onclick="loadEarlier()">查看更早消息</button>' : '';
+  const hdr = pageBtn + older + `<div class="chat-meta-bar"><div class="meta-line">${metaInnerHtml}</div><button class="meta-link" onclick="switchTab('tail')">终端</button></div>`;
   const cardsArr = [];
   for (let idx = start + prefixLen; idx < msgs.length; idx++) {
     const m = msgs[idx];
@@ -2015,7 +2088,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     let toolHtml = '';
     if (m.tools && m.tools.length) {
       const tcnt = m.tool_count || m.tools.length;
-      const tfKey = `${m.ts || idx}|${tcnt}|${String(m.tools[0] || '').slice(0, 40)}`;
+      const tfKey = `${m.mid || m.ts || idx}|${tcnt}|${String(m.tools[0] || '').slice(0, 40)}`;
       const tfOpen = expandedToolFolds.has(tfKey) ? ' open' : '';
       toolHtml = `<details class="tool-fold" data-tf-key="${esc(tfKey)}" ontoggle="onToolFoldToggle(this)"${tfOpen}><summary>已调用 ${tcnt} 个工具</summary><div class="tool-list">${m.tools.map(t => `<div title="${esc(t)}">${esc(t)}</div>`).join('')}</div></details>`;
     }
@@ -2024,16 +2097,16 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     const lineCount = rawText ? rawText.split('\n').length : 0;
     // Auto-folding of agent/assistant replies is disabled so long responses always display in full.
     const longAsst = false;
-    const bodyHtml = rawText ? renderMarkdownRich(rawText, true, p) : '';
+    const bodyHtml = rawText ? cachedMarkdown(m,p) : '';
     let ufKey = '';
     if (longUser) {
-      ufKey = `${m.ts || idx}|${rawText.length}|${rawText.slice(0, 40)}`;
+      ufKey = `${m.mid || m.ts || idx}|${rawText.length}|${rawText.slice(0, 40)}`;
     }
     let wrappedBody = '';
     if (longUser) {
       wrappedBody = buildUserFoldHtml(rawText, ufKey, `um_${idx}`, expandedUserFolds, false);
     } else if (longAsst) {
-      const afKey = `${m.ts || idx}|${rawText.length}|${rawText.slice(0, 32)}`;
+      const afKey = `${m.mid || m.ts || idx}|${rawText.length}|${rawText.slice(0, 32)}`;
       const afOpen = expandedAsstFolds.has(afKey) || idx === msgs.length - 1;
       let aPrev = rawText.split('\n').slice(0, 36).join('\n').slice(0, 1400);
       if (((aPrev.match(/```/g) || []).length) % 2 === 1) aPrev += '\n```';
@@ -2085,7 +2158,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     nextCodeEnds.push(codeCopyStore.length);
   }
   const cards = cardsArr.join('');
-  _txPatchState = { key, start, expanded: !compact, firstSig: curMsgSigs[0], sigs: nextSigs, msgEnds: nextMsgEnds, codeEnds: nextCodeEnds };
+  _txPatchState = { key, rows:data.paged ? msgs : [], before:data.before, start, expanded: !compact, firstSig: curMsgSigs[0], sigs: nextSigs, msgEnds: nextMsgEnds, codeEnds: nextCodeEnds };
 
   let optHtml = '';
   if (optActive) {
@@ -2164,6 +2237,11 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
   } else {
     box.innerHTML = hdr + cards + optHtml + actHtml + qHtml;
   }
+  for (const [id,idx,x] of horizontal) {
+    const card = Array.from(box.querySelectorAll('[data-mid]')).find(el => el.dataset.mid === id);
+    const scroller = card?.querySelectorAll('pre, .md-table-wrap')[idx];
+    if (scroller) scroller.scrollLeft = x;
+  }
   lastTranscriptKey = key; lastTranscriptSig = sig;
   if (typeof renderRightOverview === 'function') renderRightOverview();
   if (pendingJumpIdx !== null) {
@@ -2186,7 +2264,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
   } else if (isNew && restorePosition(p,'transcript',v)) {
     pendingReadState = null;
     forceTranscriptBottom = false;
-  } else if (isNew || forceTranscriptBottom || (optActive && optimisticMsg.ts !== window._lastScrolledOptTs) || (document.getElementById('autoScroll').checked && wasNearBottom)) {
+  } else if (!expand && (isNew || forceTranscriptBottom || (optActive && optimisticMsg.ts !== window._lastScrolledOptTs) || (document.getElementById('autoScroll').checked && wasNearBottom))) {
     if (optActive) window._lastScrolledOptTs = optimisticMsg.ts;
     pendingReadAnchor = 0;
     pendingReadState = null;
@@ -2197,8 +2275,8 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
   } else if (anchorSig) {
     // Repeated prompts can have identical signatures. Prefer the original row.
     const after = box.querySelectorAll(':scope > .msg-card[data-msig]');
-    let anchor = after[anchorIndex - start];
-    if (anchor?.dataset.msig !== anchorSig) anchor = Array.from(after).find(el => el.dataset.msig === anchorSig);
+    let anchor = anchorMid ? Array.from(after).find(el => el.dataset.mid === anchorMid) : after[anchorIndex - start];
+    if (!anchor || (!anchorMid && anchor.dataset.msig !== anchorSig)) anchor = Array.from(after).find(el => el.dataset.msig === anchorSig);
     v.scrollTop = anchor ? Math.max(0, anchor.offsetTop - anchorDelta) : prevScrollTop;
   } else {
     v.scrollTop = prevScrollTop;
@@ -2212,6 +2290,7 @@ function togglePromptsPanel() {
   else openRightPanel('prompts');
 }
 function renderPromptOutline(fromSearch) {
+  if (rightPanelOpen && rightPanelTab === 'prompts' && historyWindow?.before && !historyRequest) loadEarlier(true);
   if (isMobileUI() && (!rightPanelOpen || rightPanelTab !== 'prompts')) return;
   const list = document.getElementById('promptList');
   const cnt = document.getElementById('promptCount');

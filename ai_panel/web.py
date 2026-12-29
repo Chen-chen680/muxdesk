@@ -868,6 +868,13 @@ class WebConsoleServer:
                     except ValueError:
                         limit = 80
                     args = dict(tool=tool, target=target, cwd=cwd, limit=limit, if_sig=if_sig)
+                    if qs.get("paged") == ["1"]:
+                        # Older Agents ignore the new options and still receive their usual 80 rows.
+                        args.update(page_size=max(1, min(80, limit)), limit=80,
+                                    before=qs.get("before", [""])[0][:64],
+                                    anchor=qs.get("anchor", [""])[0][:64])
+                        if args["before"] or args["anchor"]:
+                            args["if_sig"] = ""
                     res = app.read_view(user, node_id, "transcript", args)
                     if node_id != "local":
                         if isinstance(res, dict) and res.get("ok") and not res.get("unchanged") and isinstance(res.get("messages"), list):

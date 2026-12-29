@@ -55,6 +55,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/browser"
           source "$RUNNER_TEMP/browser/bin/activate"
           python -m pip install playwright
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/playwright-browsers"
           python -m playwright install --with-deps chromium
           PYTHONPATH=. python tests/browser_smoke.py
 

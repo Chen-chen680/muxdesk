@@ -324,8 +324,7 @@ class TestWebConsole(unittest.TestCase):
         self.assertFalse(verify_password("", h))
 
     def test_web_auth_csrf_and_session_validation(self):
-        import urllib.error
-        import urllib.request
+        import http.client
 
         tmpdir = tempfile.TemporaryDirectory()
         store = StateStore(os.path.join(tmpdir.name, "state.db"))
@@ -342,94 +341,44 @@ class TestWebConsole(unittest.TestCase):
         )
         srv.start()
         port = srv._server.server_address[1]
-        base = "http://127.0.0.1:{}".format(port)
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+
+        def request(path, status, payload=None, cookie="", csrf=False):
+            headers = {"Content-Type": "application/json"}
+            if cookie:
+                headers["Cookie"] = cookie
+            if csrf:
+                headers["X-Requested-With"] = "ai-panel"
+            if payload is None:
+                client.request("GET", path, headers=headers)
+            else:
+                client.request("POST", path, body=json.dumps(payload).encode(), headers=headers)
+            with client.getresponse() as response:
+                body = json.loads(response.read())
+                self.assertEqual(response.status, status, path)
+                self.assertEqual(body["ok"], status == 200)
+                return response.headers
+
         try:
-            # Health ok without auth
-            with opener.open(base + "/health", timeout=5) as r:
-                self.assertEqual(r.status, 200)
+            request("/health", 200)
+            request("/api/panes", 401)
+            request("/api/auth/login", 401, {"username": "alice", "password": "bad"})
+            headers = request("/api/auth/login", 200, {"username": "alice", "password": "testpass123"})
+            cookie = headers.get("Set-Cookie", "").split(";", 1)[0]
+            self.assertIn("ai_panel_session=", cookie)
+            request("/api/panes", 200, cookie=cookie)
 
-            # Unauthenticated API => 401
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                opener.open(base + "/api/panes", timeout=5)
-            self.assertEqual(ctx.exception.code, 401)
-
-            # Bad password => 401
-            req_bad = urllib.request.Request(
-                base + "/api/auth/login",
-                data=json.dumps({"username": "alice", "password": "bad"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                opener.open(req_bad, timeout=5)
-            self.assertEqual(ctx.exception.code, 401)
-
-            # Good login => cookie issued
-            req_ok = urllib.request.Request(
-                base + "/api/auth/login",
-                data=json.dumps({"username": "alice", "password": "testpass123"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with opener.open(req_ok, timeout=5) as r:
-                self.assertEqual(r.status, 200)
-                cookie = r.headers.get("Set-Cookie", "").split(";", 1)[0]
-                self.assertIn("ai_panel_session=", cookie)
-
-            # Authenticated GET /api/panes => 200
-            req_list = urllib.request.Request(base + "/api/panes", headers={"Cookie": cookie})
-            with opener.open(req_list, timeout=5) as r:
-                body = json.loads(r.read().decode("utf-8"))
-                self.assertTrue(body["ok"])
-
-            # Missing CSRF header => 403
-            req_nocsrf = urllib.request.Request(
-                base + "/api/command",
-                data=json.dumps({"cmd": "new_session", "args": {"name": "bad name!"}}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Cookie": cookie},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                opener.open(req_nocsrf, timeout=5)
-            self.assertEqual(ctx.exception.code, 403)
-
-            # Validation rejects unsafe session name
-            req_badname = urllib.request.Request(
-                base + "/api/command",
-                data=json.dumps({"cmd": "new_session", "args": {"name": "a;rm -rf /"}}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Cookie": cookie, "X-Requested-With": "ai-panel"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                opener.open(req_badname, timeout=5)
-            self.assertEqual(ctx.exception.code, 400)
-
-            # Disallowed command via web => 403
-            req_hook = urllib.request.Request(
-                base + "/api/command",
-                data=json.dumps({"cmd": "hook", "args": {}}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Cookie": cookie, "X-Requested-With": "ai-panel"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                opener.open(req_hook, timeout=5)
-            self.assertEqual(ctx.exception.code, 403)
-
-            # Logout invalidates cookie
-            req_out = urllib.request.Request(
-                base + "/api/auth/logout",
-                data=b"{}",
-                headers={"Cookie": cookie},
-                method="POST",
-            )
-            with opener.open(req_out, timeout=5) as r:
-                self.assertEqual(r.status, 200)
-            req_after = urllib.request.Request(base + "/api/panes", headers={"Cookie": cookie})
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                opener.open(req_after, timeout=5)
-            self.assertEqual(ctx.exception.code, 401)
+            # Rejected before the body was read. Close the stream and allow the
+            # HTTP client to reconnect for the next request with the same cookie.
+            rejected = request("/api/command", 403, {"cmd": "new_session", "args": {"name": "bad name!"}}, cookie)
+            self.assertEqual(rejected.get("Connection"), "close")
+            self.assertIsNone(client.sock)
+            request("/api/command", 400, {"cmd": "new_session", "args": {"name": "a;rm -rf /"}}, cookie, True)
+            request("/api/command", 403, {"cmd": "hook", "args": {}}, cookie, True)
+            request("/api/auth/logout", 200, {}, cookie)
+            request("/api/panes", 401, cookie=cookie)
         finally:
+            client.close()
             srv.stop()
             store.close()
             tmpdir.cleanup()
@@ -3107,7 +3056,7 @@ class TestAnsiSkillsHub(unittest.TestCase):
             db_p = os.path.join(td, "state.db")
             st1 = StateStore(db_p)
             uv = st1._conn.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(int(uv), 3)
+            self.assertEqual(int(uv), 4)
             cfg = json.loads(json.dumps(DEFAULT_CONFIG))
             cfg["notifiers"]["tmux_message"]["enabled"] = False
             cfg["notifiers"]["log_file"]["enabled"] = False

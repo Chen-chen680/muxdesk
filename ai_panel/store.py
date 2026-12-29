@@ -4,9 +4,16 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY, username TEXT NOT NULL, updated REAL NOT NULL,
+    state TEXT NOT NULL, revision INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(username, updated);
+
 CREATE TABLE IF NOT EXISTS panes (
     pane_id TEXT PRIMARY KEY,
     session TEXT NOT NULL,
@@ -168,7 +175,11 @@ CREATE INDEX IF NOT EXISTS idx_sidx_proj ON session_index(project_key, file_mtim
 CREATE INDEX IF NOT EXISTS idx_sidx_mtime ON session_index(file_mtime DESC);
 """
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+
+
+def pane_instance(pane):
+    return json.dumps([pane.get(k) for k in ("session", "pane_pid", "tool", "instance")])
 
 
 class StateStore:
@@ -187,6 +198,7 @@ class StateStore:
                 pass
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.executescript(SCHEMA_SQL)
+            self._conn.execute("BEGIN IMMEDIATE")
             self._migrate_schema()
             self._conn.commit()
 
@@ -218,6 +230,22 @@ class StateStore:
                     self._conn.execute(
                         "ALTER TABLE memories ADD COLUMN {} {}".format(col_name, col_def)
                     )
+        additions = {
+            "panes": {"revision": "INTEGER NOT NULL DEFAULT 0", "instance": "TEXT NOT NULL DEFAULT ''",
+                      "stale": "INTEGER NOT NULL DEFAULT 0"},
+            "command_queue": {"instance": "TEXT NOT NULL DEFAULT ''", "claim": "TEXT NOT NULL DEFAULT ''",
+                              "node": "TEXT NOT NULL DEFAULT 'local'", "enter_key": "INTEGER NOT NULL DEFAULT 1"},
+        }
+        for table, fields in additions.items():
+            existing = self._table_columns(table)
+            for name, decl in fields.items():
+                if name not in existing:
+                    self._conn.execute("ALTER TABLE {} ADD COLUMN {} {}".format(table, name, decl))
+        if cur_ver < 4:
+            # v3 stored both browser drafts and scheduled sends as pending.
+            self._conn.execute("UPDATE command_queue SET status='review', result='升级前的消息，请核对后手动提交' "
+                               "WHERE status='pending'")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_queue_target ON command_queue(status,node,target,id)")
         if cur_ver < SCHEMA_VERSION:
             self._conn.execute("PRAGMA user_version={}".format(int(SCHEMA_VERSION)))
 
@@ -269,76 +297,49 @@ class StateStore:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-    def upsert_pane(self, rec: Dict[str, Any]) -> None:
-        cols = [
-            "pane_id",
-            "session",
-            "window_index",
-            "pane_index",
-            "target",
-            "tool",
-            "status",
-            "prev_status",
-            "source",
-            "title",
-            "cwd",
-            "pane_pid",
-            "status_since",
-            "last_change_at",
-            "last_output_hash",
-            "last_hook_at",
-            "last_seen_at",
-            "last_summary",
-            "last_error",
-            "stuck_notified_at",
-            "alive",
-        ]
-        values = [rec.get(c) for c in cols]
-        placeholders = ",".join("?" for _ in cols)
-        sql = "INSERT OR REPLACE INTO panes ({cols}) VALUES ({ph})".format(
-            cols=",".join(cols), ph=placeholders
-        )
-        with self._lock:
-            self._conn.execute(sql, values)
-            self._conn.commit()
+    _PANE_COLS = (
+        "pane_id", "session", "window_index", "pane_index", "target", "tool", "status",
+        "prev_status", "source", "title", "cwd", "pane_pid", "status_since", "last_change_at",
+        "last_output_hash", "last_hook_at", "last_seen_at", "last_summary", "last_error",
+        "stuck_notified_at", "alive", "instance", "stale",
+    )
 
-    def upsert_panes_batch(self, records: List[Dict[str, Any]]) -> None:
-        """Persist multiple pane updates inside a single SQLite transaction."""
-        if not records:
-            return
-        cols = [
-            "pane_id",
-            "session",
-            "window_index",
-            "pane_index",
-            "target",
-            "tool",
-            "status",
-            "prev_status",
-            "source",
-            "title",
-            "cwd",
-            "pane_pid",
-            "status_since",
-            "last_change_at",
-            "last_output_hash",
-            "last_hook_at",
-            "last_seen_at",
-            "last_summary",
-            "last_error",
-            "stuck_notified_at",
-            "alive",
-        ]
-        placeholders = ",".join("?" for _ in cols)
-        sql = "INSERT OR REPLACE INTO panes ({cols}) VALUES ({ph})".format(
-            cols=",".join(cols), ph=placeholders
-        )
-        rows = [[rec.get(c) for c in cols] for rec in records]
-        with self._lock:
-            self._conn.executemany(sql, rows)
-            self._conn.commit()
+    def upsert_pane(self, rec: Dict[str, Any], event=None) -> bool:
+        return bool(self.upsert_panes_batch([rec], {rec["pane_id"]: event} if event else {}))
 
-    def add_event(
+    def upsert_panes_batch(self, records, events=None):
+        """Atomically accept only current snapshots, including their associated events."""
+        cols = self._PANE_COLS
+        applied = set()
+        with self._lock, self._conn:
+            for rec in records:
+                key = rec["pane_id"]
+                version = rec.get("revision")
+                if version is None:
+                    # Unversioned seed/import or a newly discovered pane.
+                    current = self.get_pane(key)
+                    version = current["revision"] if current else -1
+                row = dict({"instance": "", "stale": 0}, **rec)
+                if version == -1:
+                    cur = self._conn.execute(
+                        "INSERT OR IGNORE INTO panes ({}) VALUES ({})".format(
+                            ",".join(cols), ",".join("?" for _ in cols)), [row[c] for c in cols])
+                else:
+                    cur = self._conn.execute(
+                        "UPDATE panes SET {},revision=revision+1 WHERE pane_id=? AND revision=?".format(
+                            ",".join(c + "=?" for c in cols[1:])),
+                        [row[c] for c in cols[1:]] + [key, version])
+                if cur.rowcount:
+                    applied.add(key)
+                    if events and events.get(key):
+                        self._insert_event(**events[key])
+        return applied
+
+    def add_event(self, *args, **kwargs) -> int:
+        with self._lock, self._conn:
+            return self._insert_event(*args, **kwargs)
+
+    def _insert_event(
         self,
         kind: str,
         session: str = "",
@@ -369,7 +370,6 @@ class StateStore:
                     json.dumps(meta or {}, ensure_ascii=False),
                 ),
             )
-            self._conn.commit()
             return int(cur.lastrowid)
 
     def list_events(self, limit: int = 30, pane_id: str = "") -> List[Dict[str, Any]]:
@@ -467,6 +467,17 @@ class StateStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def active_mutes(self):
+        with self._lock:
+            return {row[0] for row in self._conn.execute(
+                "SELECT target_key FROM mutes WHERE until_ts IS NULL OR until_ts > ?", (time.time(),))}
+
+    def set_stale_flags(self, mem_id, username, status, ref, actor, now):
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE memories SET status=?,source_ref_json=?,updated_by=?,updated_at=? WHERE id=? AND username=?",
+                (status, json.dumps(ref, ensure_ascii=False), actor, now, mem_id, username))
+
     def is_muted(self, session: str, pane_id: str = "") -> bool:
         now = time.time()
         keys = [k for k in (session, pane_id) if k]
@@ -524,38 +535,84 @@ class StateStore:
             self._conn.commit()
             return True
 
-    def enqueue_command(
-        self, target: str, text: str, force: bool = False, source: str = "cli"
-    ) -> int:
-        with self._lock:
+    def enqueue_command(self, target, text, force=False, source="cli", instance=None, node="local", enter=True):
+        with self._lock, self._conn:
+            if instance is None:
+                instance = pane_instance(self.get_pane(target) or {})
             cur = self._conn.execute(
-                "INSERT INTO command_queue (target, text, force, source, status, created_at) "
-                "VALUES (?, ?, ?, ?, 'pending', ?)",
-                (target, text, 1 if force else 0, source, time.time()),
-            )
-            self._conn.commit()
+                "INSERT INTO command_queue (target,text,force,source,status,created_at,instance,node,enter_key) "
+                "VALUES (?,?,?,?,'pending',?,?,?,?)",
+                (target, text, int(force), source, time.time(), instance, node, int(enter)))
             return int(cur.lastrowid)
 
-    def list_queue(self, status: str = "pending", limit: int = 50) -> List[Dict[str, Any]]:
+    def list_queue(self, status="pending", limit=50, target="", node=""):
+        where, params = [], []
+        for field, value in (("status", status), ("target", target), ("node", node)):
+            if value:
+                where.append(field + "=?")
+                params.append(value)
+        order = "id" if status else "CASE WHEN status IN ('sent','failed','cancelled') THEN 1 ELSE 0 END,id DESC"
+        sql = "SELECT * FROM command_queue" + (" WHERE " + " AND ".join(where) if where else "")
+        if not status and limit:
+            # Keep every actionable row visible, bound only terminal history.
+            sql += (" AND " if where else " WHERE ") + (
+                "(status NOT IN ('sent','failed','cancelled') OR id IN "
+                "(SELECT id FROM command_queue WHERE status IN ('sent','failed','cancelled')" +
+                (" AND " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT ?))")
+            params = params + params + [limit]
+            limit = 0
+        if limit:
+            params.append(limit)
         with self._lock:
-            if status:
-                rows = self._conn.execute(
-                    "SELECT * FROM command_queue WHERE status = ? ORDER BY created_at ASC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM command_queue ORDER BY id DESC LIMIT ?", (limit,)
-                ).fetchall()
-            return [dict(r) for r in rows]
+            return [dict(row) for row in self._conn.execute(
+                sql + " ORDER BY " + order + (" LIMIT ?" if limit else ""), params)]
 
-    def update_queue_item(self, item_id: int, status: str, result: str = "") -> None:
+    def queue_heads(self):
         with self._lock:
-            self._conn.execute(
-                "UPDATE command_queue SET status = ?, sent_at = ?, result = ? WHERE id = ?",
-                (status, time.time(), result, item_id),
-            )
-            self._conn.commit()
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM command_queue WHERE id IN (SELECT MIN(id) FROM command_queue "
+                "WHERE status='pending' GROUP BY node,target) ORDER BY id")]
+
+    def get_queue_item(self, qid):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM command_queue WHERE id=?", (qid,)).fetchone()
+            return dict(row) if row else None
+
+    def claim_queue(self, qid):
+        token = uuid.uuid4().hex
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE command_queue SET status='dispatching', claim=? WHERE id=? AND status='pending' "
+                "AND NOT EXISTS (SELECT 1 FROM command_queue busy WHERE busy.status='dispatching' "
+                "AND busy.node=command_queue.node AND busy.target=command_queue.target)",
+                (token, qid))
+            return self.get_queue_item(qid) if cur.rowcount else None
+
+    def finish_queue(self, item, status, result, event=None):
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE command_queue SET status=?,result=?,sent_at=?,claim='' "
+                "WHERE id=? AND claim=? AND status='dispatching'",
+                (status, result, None if status == "pending" else time.time(), item["id"], item["claim"]))
+            if cur.rowcount and event:
+                self._insert_event(**event)
+            return bool(cur.rowcount)
+
+    def cancel_queue(self, qid):
+        with self._lock, self._conn:
+            return bool(self._conn.execute(
+                "UPDATE command_queue SET status='cancelled' WHERE id=? AND status IN ('pending','review','unknown')",
+                (qid,)).rowcount)
+
+    def recover_queue(self):
+        # Only the owning daemon calls this on startup. CLI readers must not recover live claims.
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE command_queue SET status='unknown',claim='',result='进程中断，请核对终端' "
+                               "WHERE status='dispatching'")
+
+    def clear_queue_history(self):
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM command_queue WHERE status IN ('sent','failed','cancelled')")
 
     def update_queue_text(self, item_id: int, text: str) -> bool:
         with self._lock:
@@ -737,6 +794,40 @@ class StateStore:
             self._conn.commit()
 
     # --- Internal app metadata (never exposed to browser) ---
+    def list_tasks(self, username=None, state=None):
+        where, params = [], []
+        if username is not None:
+            where.append("username=?")
+            params.append(username)
+        if state:
+            where.append("state=?")
+            params.append(state)
+        sql = "SELECT data FROM tasks" + (" WHERE " + " AND ".join(where) if where else "")
+        with self._lock:
+            return [json.loads(r[0]) for r in self._conn.execute(sql + " ORDER BY updated DESC", params)]
+
+    def get_task(self, username, task_id):
+        with self._lock:
+            row = self._conn.execute("SELECT data FROM tasks WHERE id=? AND username=?",
+                                     (task_id, username)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def save_task(self, task):
+        old = task.get("revision", 0)
+        new = dict(task, revision=old + 1, updated=time.time())
+        params = (new["updated"], new["state"], new["revision"], json.dumps(new, ensure_ascii=False),
+                  new["id"], new["username"])
+        with self._lock, self._conn:
+            if old:
+                cur = self._conn.execute("UPDATE tasks SET updated=?,state=?,revision=?,data=? "
+                                         "WHERE id=? AND username=? AND revision=?", params + (old,))
+                if not cur.rowcount:
+                    raise ValueError("任务已变化，请刷新后重试")
+            else:
+                self._conn.execute("INSERT INTO tasks(updated,state,revision,data,id,username) VALUES(?,?,?,?,?,?)",
+                                   params)
+        task.update(new)
+
     def get_meta(self, key: str, default: str = "") -> str:
         with self._lock:
             row = self._conn.execute(

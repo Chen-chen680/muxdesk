@@ -6,6 +6,7 @@ Usage:
 """
 
 import ast
+from pathlib import Path
 import os
 import sys
 
@@ -25,6 +26,18 @@ def _compare_list(label, hub_items, ag_items, errors):
 
 def main() -> int:
     errors = []
+    root = Path(ROOT)
+    shared = (root / "ai_panel/agent_shared.py").read_text(encoding="utf-8")
+    target = root / "scripts/ai_panel_agent.py"
+    source = target.read_text(encoding="utf-8")
+    start = source.index("# BEGIN GENERATED INPUT") + len("# BEGIN GENERATED INPUT")
+    end = source.index("# END GENERATED INPUT", start)
+    expected = source[:start] + "\n" + shared[shared.index("def inject_input("):] + source[end:]
+    if source != expected:
+        if "--write" in sys.argv:
+            target.write_text(expected, encoding="utf-8")
+        else:
+            errors.append("Agent input drift: run python3 scripts/sync_agent_shared.py --write")
 
     _compare_list(
         "WAITING_PATTERNS",

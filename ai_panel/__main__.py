@@ -9,7 +9,7 @@ import time
 from typing import Any, Dict
 
 from . import a2a, tmux_ctl, updater
-from .config import PROJECT_ROOT, ensure_common_paths, get_config_path, get_db_path, load_config
+from .config import resource_path, ensure_common_paths, get_config_path, get_db_path, load_config
 from .daemon import (
     MonitorDaemon,
     call_daemon,
@@ -108,6 +108,22 @@ def _format_badge(counts: Dict[str, int], plain: bool = False) -> str:
     return " ".join(parts) if parts else "#[fg=colour244]AI:0#[default]"
 
 
+def hub_credentials(args, cfg):
+    web = cfg.get("web") or {}
+    default = "http://127.0.0.1:{}".format(int(web.get("port", 8455)))
+    url = (args.hub or os.getenv("AI_PANEL_HUB") or default).rstrip("/")
+    token = (args.token or os.getenv("AI_PANEL_TOKEN") or "").strip()
+    if not token and url == default:
+        token = str(web.get("agent_token") or "").strip()
+        if not token and os.path.isfile(get_db_path()):
+            store = StateStore(get_db_path())
+            try:
+                token = store.get_meta("agent_token", "").strip()
+            finally:
+                store.close()
+    return url, token
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="ai-panel",
@@ -192,7 +208,7 @@ def main(argv=None) -> int:
 
     p_a2a = sub.add_parser("a2a", help="Cross-node Agent-to-Agent (A2A) calls across local & remote machines")
     p_a2a.add_argument("--hub", default="", help="Hub URL (default: env AI_PANEL_HUB or local web port)")
-    p_a2a.add_argument("--token", default="", help="Bearer agent_token (default: env AI_PANEL_TOKEN or config.json)")
+    p_a2a.add_argument("--token", default="", help="Bearer agent_token (default: env or local Hub credentials)")
     a2a_sub = p_a2a.add_subparsers(dest="a2a_cmd")
 
     pa_ls = a2a_sub.add_parser("list", aliases=["ls"], help="List all reachable agents across nodes")
@@ -317,7 +333,7 @@ def main(argv=None) -> int:
             with open(dst, "r", encoding="utf-8") as f:
                 user_cfg = json.load(f)
         else:
-            src = os.path.join(PROJECT_ROOT, "config.example.json")
+            src = resource_path("config.example.json")
             if os.path.isfile(src):
                 with open(src, "r", encoding="utf-8") as f:
                     user_cfg = json.load(f)
@@ -411,12 +427,14 @@ def main(argv=None) -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
     if cmd == "init-config":
-        dst = get_config_path()
-        src = os.path.join(PROJECT_ROOT, "config.example.json")
+        dst = cfg_path or get_config_path()
+        src = resource_path("config.example.json")
         if os.path.exists(dst):
             print("Config already exists: {}".format(dst))
             return 0
+        os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
         shutil.copyfile(src, dst)
+        os.chmod(dst, 0o600)
         print("Created config: {}".format(dst))
         return 0
     if cmd == "scan":
@@ -444,7 +462,7 @@ def main(argv=None) -> int:
             with open(dst, "r", encoding="utf-8") as f:
                 user_cfg = json.load(f)
         else:
-            src = os.path.join(PROJECT_ROOT, "config.example.json")
+            src = resource_path("config.example.json")
             if os.path.isfile(src):
                 with open(src, "r", encoding="utf-8") as f:
                     user_cfg = json.load(f)
@@ -608,20 +626,18 @@ def main(argv=None) -> int:
     if cmd == "a2a":
         import urllib.parse
 
-        web_cfg = cfg.get("web") or {}
-        hub_url = (args.hub or os.environ.get("AI_PANEL_HUB") or "http://127.0.0.1:{}".format(int(web_cfg.get("port", 8455)))).rstrip("/")
-        token = (args.token or os.environ.get("AI_PANEL_TOKEN") or str(web_cfg.get("agent_token", ""))).strip()
+        hub_url, token = hub_credentials(args, cfg)
         if not token:
             print("Error: missing agent token (pass --token or set AI_PANEL_TOKEN)", file=sys.stderr)
             return 1
         ac = args.a2a_cmd or "list"
         if ac in ("list", "ls"):
-            qs = urllib.parse.urlencode({"node": args.node, "include_all": "1" if args.all else "0"})
+            qs = urllib.parse.urlencode({"node": getattr(args, "node", "all"), "include_all": "1" if getattr(args, "all", False) else "0"})
             res = a2a.a2a_http_call(hub_url, token, "GET", "/api/a2a/agents?" + qs, timeout=15.0)
             if not res.get("ok"):
                 print("Error: {}".format(res.get("error")), file=sys.stderr)
                 return 1
-            if args.json:
+            if getattr(args, "json", False):
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0
             print(pad_width("CALL_REF", 28) + " " + pad_width("TOOL", 8) + " " + pad_width("STATUS", 13) + " " + pad_width("PANE", 6) + " CWD")
@@ -662,6 +678,8 @@ def main(argv=None) -> int:
             )
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif res.get("queued"):
+                print("Queued #{}".format(res["queue_id"]))
             elif res.get("ok"):
                 print("Sent to {}::{} ({})".format(res.get("node_id"), res.get("session"), res.get("tool")))
             else:
@@ -680,7 +698,11 @@ def main(argv=None) -> int:
                 print(res.get("reply", ""))
             else:
                 print("Error: {}".format(res.get("error")), file=sys.stderr)
-            return 0 if res.get("ok") else 1
+            if res.get("timed_out"):
+                return 124
+            if res.get("waiting_approval"):
+                return 2
+            return 0 if res.get("ok") and res.get("status") not in ("error", "exited") else 1
         if ac == "spawn":
             res = a2a.a2a_http_call(
                 hub_url, token, "POST", "/api/a2a/spawn",
@@ -801,17 +823,7 @@ def main(argv=None) -> int:
                 print("Error: {}".format(res.get("error")), file=sys.stderr)
             return 0 if code == 200 else 1
 
-        web_cfg = cfg.get("web") or {}
-        hub_url = (args.hub or os.environ.get("AI_PANEL_HUB") or "http://127.0.0.1:{}".format(int(web_cfg.get("port", 8455)))).rstrip("/")
-        token = (args.token or os.environ.get("AI_PANEL_TOKEN") or str(web_cfg.get("agent_token", ""))).strip()
-        if not token:
-            db_p = get_db_path()
-            if os.path.isfile(db_p):
-                st_tmp = StateStore(db_p)
-                try:
-                    token = st_tmp.get_meta("agent_token", "").strip()
-                finally:
-                    st_tmp.close()
+        hub_url, token = hub_credentials(args, cfg)
         if not token:
             print("Error: missing agent token (pass --token, set AI_PANEL_TOKEN, or start Hub once)", file=sys.stderr)
             return 1

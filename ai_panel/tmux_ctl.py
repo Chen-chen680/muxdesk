@@ -2,8 +2,7 @@
 
 import os
 import subprocess
-import time
-import uuid
+from .agent_shared import inject_input
 from typing import Dict, List, Optional, Tuple
 
 _SEP = "<<<AIP>>>"
@@ -27,6 +26,16 @@ def _run(args: List[str], input_text: Optional[str] = None, timeout: float = 5.0
         return 127, "", "command not found: {}".format(args[0])
 
 
+class PaneScanError(RuntimeError):
+    pass
+
+
+def verify_instance(pane):
+    rc, out, _ = _run(["tmux", "display-message", "-p", "-t", pane["pane_id"],
+                       "#{pid}:#{session_created}:#{pane_pid}:#{pane_current_command}"])
+    return rc == 0 and out.strip() == pane["instance"]
+
+
 def list_panes() -> List[Dict[str, object]]:
     fmt = _SEP.join(
         [
@@ -40,16 +49,20 @@ def list_panes() -> List[Dict[str, object]]:
             "#{pane_title}",
             "#{pane_dead}",
             "#{pane_activity}",
+            "#{pid}:#{session_created}:#{pane_pid}:#{pane_current_command}",
         ]
     )
-    rc, out, _ = _run(["tmux", "list-panes", "-a", "-F", fmt])
-    if rc != 0 or not out:
-        return []
+    rc, out, err = _run(["tmux", "list-panes", "-a", "-F", fmt])
+    if rc != 0:
+        if rc == 1 and ("no server running" in err or "no sessions" in err or
+                        ("error connecting to" in err and "No such file or directory" in err)):
+            return []
+        raise PaneScanError(err or "tmux list-panes failed")
     panes: List[Dict[str, object]] = []
     for line in out.splitlines():
         parts = line.split(_SEP)
         if len(parts) < 9:
-            continue
+            raise PaneScanError("incomplete pane metadata")
         pane_id, session, win_idx, pane_idx, pid_str, cmd, cwd, title, dead = parts[:9]
         act_str = parts[9] if len(parts) >= 10 else "0"
         try:
@@ -81,6 +94,7 @@ def list_panes() -> List[Dict[str, object]]:
                 "title": title,
                 "dead": dead == "1",
                 "activity": act_ts,
+                "instance": parts[10] if len(parts) > 10 else "",
             }
         )
     return panes
@@ -211,26 +225,7 @@ def capture_pane_ansi(target: str, lines: int = 120) -> Tuple[bool, str, int, in
 
 def send_text_safe(target: str, text: str, enter: bool = True) -> Tuple[bool, str]:
     """Inject text via tmux load-buffer + paste-buffer -d -p (safe for CJK/multiline)."""
-    buf_name = "aipanel_{}".format(uuid.uuid4().hex[:10])
-    rc, _, err = _run(["tmux", "load-buffer", "-b", buf_name, "-"], input_text=text)
-    if rc != 0:
-        return False, "load-buffer failed: {}".format(err.strip())
-
-    # Try bracketed paste (-p) first; fall back without -p if rejected.
-    rc, _, err = _run(["tmux", "paste-buffer", "-d", "-p", "-b", buf_name, "-t", target])
-    if rc != 0:
-        _run(["tmux", "load-buffer", "-b", buf_name, "-"], input_text=text)
-        rc, _, err = _run(["tmux", "paste-buffer", "-d", "-b", buf_name, "-t", target])
-        if rc != 0:
-            _run(["tmux", "delete-buffer", "-b", buf_name])
-            return False, "paste-buffer failed: {}".format(err.strip())
-
-    if enter:
-        time.sleep(0.15)
-        rc, _, err = _run(["tmux", "send-keys", "-t", target, "Enter"])
-        if rc != 0:
-            return False, "send-keys Enter failed: {}".format(err.strip())
-    return True, "ok"
+    return inject_input(_run, target, text, enter)
 
 
 def send_key(target: str, key: str) -> Tuple[bool, str]:

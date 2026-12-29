@@ -162,6 +162,7 @@ def send_to_agent(
     caller: str = "",
     tag_sender: bool = True,
     queue: bool = False,
+    expected_instance: str = "",
 ) -> Dict[str, Any]:
     if not (text or "").strip():
         return {"ok": False, "error": "text is required"}
@@ -176,14 +177,12 @@ def send_to_agent(
     payload_text = _format_a2a_text(text, caller=caller, tag_sender=tag_sender)
     src = "a2a:{}".format(caller.strip()[:40] if caller else "agent")
 
+    args = {"target": pid, "text": payload_text, "force": not queue, "queue": bool(queue),
+            "instance": expected_instance or agent.get("instance", ""), "require_idle": bool(expected_instance)}
     if nid == "local":
-        res = router.execute(
-            "send",
-            {"target": pid, "text": payload_text, "force": not queue, "queue": bool(queue)},
-            source=src,
-        )
+        res = router.execute("send", args, source=src)
     else:
-        res = hub.call_node(nid, "send", {"target": pid, "text": payload_text, "force": True})
+        res = router.commands.remote_send(nid, args, src)
 
     router.store.add_event(
         kind="a2a_send",
@@ -219,7 +218,7 @@ def _extract_tail_delta(before_text: str, after_text: str) -> str:
     for tag, _, _, j1, j2 in sm.get_opcodes():
         if tag in ("insert", "replace"):
             added.extend(a_lines[j1:j2])
-    result_lines = added[-40:] if added else a_lines[-20:]
+    result_lines = added[-40:]
     return redact_secrets("\n".join(result_lines))
 
 
@@ -233,6 +232,8 @@ def call_and_wait(
     tag_sender: bool = True,
     timeout_sec: float = 120.0,
     poll_sec: float = 1.5,
+    expected_instance: str = "",
+    stop=None,
 ) -> Dict[str, Any]:
     """Send prompt to local/remote agent and wait until it completes the turn."""
     t0 = time.time()
@@ -248,21 +249,30 @@ def call_and_wait(
     sess = str(agent.get("session", pid))
     tool = str(agent.get("tool", ""))
 
+    instance = expected_instance or agent.get("instance")
+    if instance and agent.get("instance") != instance:
+        return {"ok": False, "error": "目标会话已变化"}
     # 1. Snapshot baseline before sending.
-    base_assistant_sig = ""
-    if nid == "local":
+    base_assistant_sig = None
+    baseline_known = False
+    structured = nid == "local" or bool(agent.get("transcript_v1"))
+    if structured:
         tr0 = get_agent_transcript(hub, router, nid, pid, limit=10)
-        if tr0.get("ok") and tr0.get("available"):
+        baseline_known = bool(tr0.get("ok") and tr0.get("available"))
+        if baseline_known:
             amsgs = [m for m in (tr0.get("messages") or []) if m.get("role") == "assistant" and (m.get("text") or "").strip()]
             if amsgs:
                 last_a = amsgs[-1]
-                base_assistant_sig = "{}|{}|{}".format(len(amsgs), last_a.get("ts", ""), str(last_a.get("text", ""))[:80])
+                base_assistant_sig = (last_a.get("ts"), last_a.get("text"))
     tl0 = get_agent_tail(hub, router, nid, pid, lines=80)
     before_tail = str(tl0.get("text") or "") if tl0.get("ok") else ""
 
     # 2. Send prompt directly.
+    if stop is not None and stop.is_set():
+        return {"ok": False, "error": "Hub 正在关闭"}
     send_res = send_to_agent(
-        hub, router, nid, pid, text, caller=caller, tag_sender=tag_sender, queue=False
+        hub, router, nid, pid, text, caller=caller, tag_sender=tag_sender, queue=False,
+        expected_instance=expected_instance
     )
     if not send_res.get("ok"):
         return send_res
@@ -275,15 +285,21 @@ def call_and_wait(
     reply_text = ""
     timed_out = False
     waiting_approval = False
+    structured_reply = False
 
     # 3. Poll until turn completes / waiting_input / error / timeout.
     while time.time() < deadline:
-        time.sleep(poll_sec)
+        if stop is None:
+            time.sleep(poll_sec)
+        elif stop.wait(poll_sec):
+            return {"ok": False, "unknown": True, "error": "Hub 正在关闭"}
         elapsed = time.time() - t0
         cur_agent, _ = resolve_agent(hub, router, nid, pid)
-        if not cur_agent:
+        if not cur_agent or (instance and cur_agent.get("instance") != instance):
             last_status = "exited"
             break
+        if cur_agent.get("stale"):
+            continue
         last_status = str(cur_agent.get("status") or "idle")
         if last_status == "running":
             saw_running = True
@@ -301,35 +317,39 @@ def call_and_wait(
             reply_text = _extract_tail_delta(before_tail, last_tail)
             break
 
-        # Prefer structured transcript reply on local nodes.
-        if nid == "local":
+        # Prefer a new reply in the structured transcript when available.
+        if structured:
             tr = get_agent_transcript(hub, router, nid, pid, limit=10)
             if tr.get("ok") and tr.get("available"):
                 amsgs = [m for m in (tr.get("messages") or []) if m.get("role") == "assistant" and (m.get("text") or "").strip()]
                 act = tr.get("live_activity") or {}
                 if amsgs:
                     la = amsgs[-1]
-                    cur_sig = "{}|{}|{}".format(len(amsgs), la.get("ts", ""), str(la.get("text", ""))[:80])
-                    if cur_sig != base_assistant_sig and last_status in ("done", "idle") and not act.get("active"):
+                    cur_sig = (la.get("ts"), la.get("text"))
+                    if (cur_sig != base_assistant_sig and last_status in ("done", "idle")
+                            and not act.get("active") and (baseline_known or saw_running)):
                         reply_text = str(la.get("text") or "")
+                        structured_reply = baseline_known
                         break
-                    if cur_sig != base_assistant_sig and elapsed >= 3.0 and not act.get("active"):
-                        reply_text = str(la.get("text") or "")
-                        break
+                if act.get("active"):
+                    continue
 
         # Remote / tail-based completion check.
         tl = get_agent_tail(hub, router, nid, pid, lines=80)
         cur_tail = str(tl.get("text") or "") if tl.get("ok") else last_tail
-        tail_changed = cur_tail != before_tail
+        tail_changed = tl0.get("ok") and tl.get("ok") and cur_tail != before_tail
         if cur_tail == last_tail and tail_changed:
             stable_ticks += 1
         else:
             stable_ticks = 0
         last_tail = cur_tail
 
-        if nid != "local" and last_status in ("done", "idle") and (saw_running or (tail_changed and elapsed >= 4.0) or stable_ticks >= 2):
-            reply_text = _extract_tail_delta(before_tail, last_tail)
-            break
+        if (tail_changed and last_status in ("done", "idle")
+                and (saw_running or elapsed >= 4.0 or stable_ticks >= 2)):
+            delta = _extract_tail_delta(before_tail, last_tail)
+            if delta.strip() and delta.strip() != text.strip():
+                reply_text = delta
+                break
     else:
         timed_out = True
         reply_text = _extract_tail_delta(before_tail, last_tail)
@@ -353,9 +373,11 @@ def call_and_wait(
         "tool": tool,
         "status": last_status,
         "elapsed_sec": elapsed_sec,
+        "outcome": "timeout" if timed_out else last_status,
         "timed_out": timed_out,
         "waiting_approval": waiting_approval,
         "reply": redact_secrets(reply_text),
+        "structured_reply": structured_reply,
     }
 
 

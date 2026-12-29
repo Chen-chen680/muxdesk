@@ -1,0 +1,2 @@
+include config.example.json
+include scripts/ai_panel_agent.py

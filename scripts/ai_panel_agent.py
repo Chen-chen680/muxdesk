@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.39"
+AGENT_VERSION = "0.3.40"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -277,6 +277,54 @@ def contains_private_key(text):
     return bool(text and _PRIVATE_KEY_RE.search(text))
 
 
+# BEGIN GENERATED INPUT
+def inject_input(run, target, text, enter=True):
+    buf_name = "aipanel_{}".format(uuid.uuid4().hex[:10])
+    rc, _, err = run(["tmux", "load-buffer", "-b", buf_name, "-"], input_text=text)
+    if rc != 0:
+        return False, "load-buffer failed: {}".format(err.strip())
+
+    # Try bracketed paste (-p) first; fall back without -p if rejected.
+    rc, _, err = run(["tmux", "paste-buffer", "-d", "-p", "-b", buf_name, "-t", target])
+    if rc != 0 and rc != 124 and any(hint in err.lower() for hint in ("unknown flag", "invalid option", "usage:")):
+        rc, _, err = run(["tmux", "paste-buffer", "-d", "-b", buf_name, "-t", target])
+    if rc != 0:
+        run(["tmux", "delete-buffer", "-b", buf_name])
+        return False, ("unknown: " if rc == 124 else "") + "paste-buffer failed: {}".format(err.strip())
+
+    if enter:
+        time.sleep(0.15)
+        rc, _, err = run(["tmux", "send-keys", "-t", target, "Enter"])
+        if rc != 0:
+            return False, "unknown: send-keys Enter failed: {}".format(err.strip())
+    return True, "ok"
+
+# name -> (command aliases, process hints, structured conversation support)
+CLI_PROFILES = {
+    "claude": (("claude", "claude.exe", "claude-go", "ducc"), ("claude-code/bin/claude",), True),
+    "codex": (("codex",), ("openai-codex-", "codex-code-mode"), True),
+    "agy": (("agy",), ("antigravity-cli/agy",), True),
+    "agent": (("cursor-agent", "agent"), ("cursor-agent/versions/",), False),
+}
+
+
+def identify_cli(command, title, processes):
+    for comm, args in processes:
+        cmd, line = (comm or "").lower(), (args or "").lower()
+        for name, (aliases, hints, _) in CLI_PROFILES.items():
+            if cmd in aliases or any(hint in line for hint in hints):
+                return name
+    for name, (aliases, _, _) in CLI_PROFILES.items():
+        if (command or "").lower() in aliases or (name == "claude" and "claude code" in (title or "").lower()):
+            return name
+    return None
+
+
+def supports_transcript(tool):
+    return tool in CLI_PROFILES and CLI_PROFILES[tool][2]
+# END GENERATED INPUT
+
+
 def run_cmd(args, input_text=None, timeout=6.0):
     try:
         proc = subprocess.run(
@@ -284,6 +332,8 @@ def run_cmd(args, input_text=None, timeout=6.0):
             universal_newlines=True, timeout=timeout, errors="replace",
         )
         return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
     except Exception as exc:
         return 1, "", str(exc)
 
@@ -303,14 +353,19 @@ def redact_preserving_ansi(text):
 
 
 def list_tmux_panes():
-    fmt = SEP.join(["#{pane_id}", "#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_pid}", "#{pane_current_command}", "#{pane_current_path}", "#{pane_title}", "#{pane_dead}"])
-    rc, out, _ = run_cmd(["tmux", "list-panes", "-a", "-F", fmt])
-    if rc != 0 or not out:
-        return []
+    fmt = SEP.join(["#{pane_id}", "#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_pid}", "#{pane_current_command}", "#{pane_current_path}", "#{pane_title}", "#{pane_dead}", "#{pid}:#{session_created}:#{pane_pid}:#{pane_current_command}"])
+    rc, out, err = run_cmd(["tmux", "list-panes", "-a", "-F", fmt])
+    if rc == 124:
+        raise RuntimeError("tmux list timeout")
+    if rc and not (rc == 1 and ("no server running" in err or "no sessions" in err or
+                                ("error connecting to" in err and "No such file or directory" in err))):
+        raise RuntimeError(err or "tmux list failed")
     res = []
     for ln in out.splitlines():
         p = ln.split(SEP)
-        if len(p) < 9 or p[8] == "1":
+        if len(p) < 9:
+            raise RuntimeError("incomplete pane metadata")
+        if p[8] == "1":
             continue
         try:
             wi, pi, pid = int(p[2]), int(p[3]), int(p[4])
@@ -319,6 +374,7 @@ def list_tmux_panes():
         res.append({
             "pane_id": p[0], "session": p[1], "window_index": wi, "pane_index": pi,
             "target": "{}:{}.{}".format(p[1], wi, pi), "pane_pid": pid,
+            "instance": p[9] if len(p) > 9 else "",
             "current_command": p[5], "cwd": p[6], "title": p[7],
         })
     return res
@@ -327,8 +383,8 @@ def list_tmux_panes():
 def proc_tree():
     rc, out, _ = run_cmd(["ps", "-eo", "pid,ppid,comm,args"])
     procs, children = {}, {}
-    if rc != 0:
-        return procs, children
+    if rc != 0 or not out:
+        raise RuntimeError("process scan failed")
     for ln in out.splitlines():
         parts = ln.strip().split(None, 3)
         if len(parts) < 3:
@@ -357,22 +413,7 @@ def detect_tool(root_pid, current_cmd, title, procs, children):
                 if cpid not in seen:
                     seen.add(cpid)
                     q.append((cpid, d + 1))
-    for comm, args in desc:
-        c, a = comm.lower(), args.lower()
-        if c in ("claude", "claude.exe", "claude-go", "ducc") or "claude-code/bin/claude" in a:
-            return "claude"
-        if c == "codex" or "openai-codex-" in a or "codex-code-mode" in a:
-            return "codex"
-        if c == "agy" or "antigravity-cli/agy" in a:
-            return "agy"
-        if c in ("cursor-agent", "agent") or "cursor-agent/versions/" in a:
-            return "agent"
-    cl, tl = current_cmd.lower(), title.lower()
-    if cl in ("claude", "claude.exe", "claude-go", "ducc") or "claude code" in tl:
-        return "claude"
-    if cl in ("codex", "agy", "agent", "cursor-agent"):
-        return "agent" if cl == "cursor-agent" else cl
-    return None
+    return identify_cli(current_cmd, title, desc)
 
 
 def discover_skills(tool="", cwd=""):
@@ -1914,6 +1955,8 @@ class RemoteAgent:
         except OSError:
             self.ip = ""
         self.state = {}
+        self.send_locks = collections.defaultdict(threading.Lock)
+        self.receipts = collections.OrderedDict()
         self.lock = threading.Lock()
         self.stop_flag = False
         self._mem_rev = ""
@@ -1955,6 +1998,8 @@ class RemoteAgent:
             h = hashlib.sha1(tail.encode("utf-8", errors="replace")).hexdigest()[:16]
             with self.lock:
                 prev = self.state.get(pid)
+                if prev and prev.get("instance") != p.get("instance"):
+                    prev = None
                 changed = bool(prev and prev["hash"] != h)
                 last_change = now if (not prev or changed) else prev["last_change"]
                 old_status = prev["status"] if prev else "idle"
@@ -1989,20 +2034,69 @@ class RemoteAgent:
             else:
                 last_summary = redact_preserving_ansi(tail)[:600]
             with self.lock:
+                current = self.state.get(pid)
+                if current and current.get("instance") == p.get("instance") and (
+                        rc != 0 or current["last_change"] > now):
+                    st, status_since = current["status"], current["status_since"]
+                    last_summary = current["summary"]
+                    h, last_change = current["hash"], current["last_change"]
                 self.state[pid] = {
+                    "instance": p.get("instance"), "stale": rc != 0, "tool": tool,
                     "hash": h, "last_change": last_change, "status": st,
                     "status_since": status_since, "summary": last_summary,
                 }
             result.append({
                 "pane_id": pid, "session": p["session"], "window_index": p["window_index"],
+                "instance": p.get("instance", ""), "pane_pid": p["pane_pid"], "stale": rc != 0,
+                "transcript_v1": supports_transcript(tool), "last_output_hash": h,
                 "pane_index": p["pane_index"], "target": p["target"], "tool": tool,
                 "status": st, "title": p["title"], "cwd": p["cwd"], "status_since": status_since,
                 "last_change_at": last_change, "tracked": True, "last_summary": last_summary,
             })
+        with self.lock:
+            tracked = {p["pane_id"] for p in result if p["tracked"]}
+            self.state = {pid: rec for pid, rec in self.state.items() if pid in tracked}
+        return result
+
+    def _deliver(self, target, args, scheduled):
+        cid = args.get("command_id") if scheduled else None
+        if scheduled:
+            if not cid or not args.get("instance"):
+                return {"ok": False, "error": "missing delivery identity", "not_sent": True}
+            with self.lock:
+                if cid in self.receipts:
+                    return self.receipts[cid]
+        with self.lock:
+            observed = self.state.get(target, {})
+            state = observed.get("status")
+            if observed.get("stale") or state == "waiting_input" or (
+                    (args.get("auto") or args.get("require_idle")) and state not in ("idle", "done")):
+                return {"ok": False, "error": "目标状态已变化", "not_sent": True, "busy": True}
+        if args.get("instance"):
+            rc, out, _ = run_cmd(["tmux", "display-message", "-p", "-t", target,
+                                  "#{pid}:#{session_created}:#{pane_pid}:#{pane_current_command}"])
+            if rc or out.strip() != args["instance"]:
+                return {"ok": False, "error": "目标会话已变化", "not_sent": True}
+        ok, msg = inject_input(run_cmd, target, args["text"], args.get("enter", True))
+        result = {"ok": ok, "message": msg if ok else "", "error": "" if ok else msg,
+                  "not_sent": not ok and not msg.startswith("unknown:")}
+        with self.lock:
+            if ok and target in self.state:
+                self.state[target].update(status="running", last_change=time.time())
+            if cid:
+                self.receipts[cid] = result
+                if len(self.receipts) > 1024:
+                    self.receipts.popitem(last=False)
         return result
 
     def exec_command(self, cmd, args):
         args = args or {}
+        if cmd in ("send", "deliver", "approve", "cancel", "send_key", "switch_model", "switch_effort"):
+            with self.send_locks[str(args.get("target", ""))]:
+                return self._execute(cmd, args)
+        return self._execute(cmd, args)
+
+    def _execute(self, cmd, args):
         if cmd == "tail":
             target = str(args.get("target", ""))
             lines = max(5, min(int(args.get("lines", 120)), 500))
@@ -2031,22 +2125,11 @@ class RemoteAgent:
             scrolled_hint = "back to bottom" in "\n".join(plain.splitlines()[-8:]).lower()
             return {"ok": True, "target": target, "pane_width": w, "pane_height": h, "alternate_on": alt_on, "mouse_on": mouse_on, "history_size": hist, "scrolled_hint": scrolled_hint, "raw_ansi": redacted, "text": plain}
 
-        if cmd == "send":
-            target = str(args.get("target", ""))
-            text = str(args.get("text", ""))
-            buf = "aip_" + uuid.uuid4().hex[:8]
-            rc, _, err = run_cmd(["tmux", "load-buffer", "-b", buf, "-"], input_text=text)
-            if rc != 0:
-                return {"ok": False, "error": err.strip()}
-            rc, _, err = run_cmd(["tmux", "paste-buffer", "-d", "-p", "-b", buf, "-t", target])
-            if rc != 0:
-                run_cmd(["tmux", "load-buffer", "-b", buf, "-"], input_text=text)
-                rc, _, err = run_cmd(["tmux", "paste-buffer", "-d", "-b", buf, "-t", target])
-                if rc != 0:
-                    return {"ok": False, "error": err.strip()}
-            time.sleep(0.15)
-            run_cmd(["tmux", "send-keys", "-t", target, "Enter"])
-            return {"ok": True, "message": "sent to {}@{}".format(target, self.node_id)}
+        if cmd in ("send", "deliver"):
+            target = str(args.get("target") or "")
+            if not target or not args.get("text") or args.get("queue"):
+                return {"ok": False, "error": "排队由 Hub 调度，请升级 Hub", "not_sent": True}
+            return self._deliver(target, args, cmd == "deliver")
 
         if cmd == "approve":
             target = str(args.get("target", ""))
@@ -3051,6 +3134,7 @@ class RemoteAgent:
                     "hostname": self.hostname,
                     "ip": self.ip,
                     "version": AGENT_VERSION,
+                    "capabilities": ["deliver_v1"],
                     "panes": panes,
                 }, timeout=8.0)
                 if isinstance(resp, dict) and resp.get("memories_rev"):
@@ -3064,6 +3148,9 @@ class RemoteAgent:
                     if should_sync:
                         threading.Thread(target=self._sync_memory_snapshot_bg, args=(rev,), daemon=True).start()
             except Exception as exc:
+                with self.lock:
+                    for record in self.state.values():
+                        record["stale"] = True
                 sys.stderr.write("[agent] heartbeat error: {}\n".format(exc))
             time.sleep(self.poll_sec)
 

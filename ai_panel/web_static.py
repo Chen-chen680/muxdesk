@@ -1,12 +1,11 @@
 """Self-contained offline HTML/CSS/JS templates for the MuxDesk Web console.
 
-Templates and frontend assets live under ``ai_panel/web_assets/`` with zero
-build step and zero external runtime dependencies. They are assembled once at
-import time into ``LOGIN_HTML`` and ``APP_HTML`` so responses are served from
-memory in a single HTML payload.
+The standalone document embeds every feature. Normal Web requests use a
+versioned shell and locally served, on-demand feature scripts.
 """
 
 import hashlib
+import json
 import os
 
 _ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_assets")
@@ -20,6 +19,11 @@ _JS_MODULES = (
     "07_multi_layout.js",
     "08_memory.js",
     "09_ku_studio.js",
+    "10_ku_editor.js",
+    "11_tasks.js",
+    "12_git_diff.js",
+    "13_memory_audit.js",
+    "14_usage.js",
 )
 
 
@@ -68,6 +72,20 @@ LOGIN_HTML = load_login_html()
 APP_CSS = load_styles_css()
 APP_JS = load_app_js()
 CSS_HASH = hashlib.sha1(APP_CSS.encode("utf-8")).hexdigest()[:12]
-JS_HASH = hashlib.sha1(APP_JS.encode("utf-8")).hexdigest()[:12]
+_FEATURES = {
+    "viewer": ("05_data_viewer.js",),
+    "editor": ("09_ku_studio.js", "10_ku_editor.js"),
+    "tasks": ("11_tasks.js",),
+    "diff": ("12_git_diff.js",),
+    "audit": ("13_memory_audit.js",),
+    "usage": ("14_usage.js",),
+}
+FEATURE_JS = {name: "\n".join(_read_asset("js", f) for f in files).encode("utf-8")
+              for name, files in _FEATURES.items()}
+FEATURE_VERSIONS = {key: hashlib.sha1(data).hexdigest()[:12] for key, data in FEATURE_JS.items()}
+_lazy_files = {f for files in _FEATURES.values() for f in files}
+BOOT_JS = ("const featureVersions = " + json.dumps(FEATURE_VERSIONS) + ";\n" +
+           "\n".join(_read_asset("js", name) for name in _JS_MODULES if name not in _lazy_files))
+JS_HASH = hashlib.sha1(BOOT_JS.encode("utf-8")).hexdigest()[:12]
 APP_HTML = load_app_html()
 APP_HTML_SPLIT = load_app_html_split(CSS_HASH, JS_HASH)

@@ -1,0 +1,83 @@
+"""CI-only Playwright test. Never address a real tmux session."""
+import copy
+import os
+import tempfile
+from unittest.mock import patch
+
+from playwright.sync_api import sync_playwright
+
+from ai_panel import tmux_ctl
+from ai_panel.config import DEFAULT_CONFIG
+from ai_panel.daemon import MonitorDaemon
+from ai_panel.web import hash_password
+
+
+def exercise(web, daemon, inject):
+    base = "http://127.0.0.1:%d" % web._server.server_address[1]
+    errors, sends = [], []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        page.context.add_cookies([dict(name="ai_panel_session", value=web.sessions.create(web.username), url=base)])
+        page.route("**/api/update*", lambda route: route.fulfill(json={"ok": False}))
+        page.on("request", lambda r: sends.append(r.post_data) if r.url.endswith("/api/command") else None)
+        page.goto(base)
+        ready = "() => allSessionPanes.length === 2 && typeof sseSource !== 'undefined' && sseSource"
+        page.wait_for_function(ready)
+        for key in ("local::%1", "remote::%1"):
+            page.evaluate("k => selectPane(k)", key)
+            page.evaluate("() => {const el = document.querySelector('#queueSend');el.checked=true;changeSendMode(el)}")
+            page.locator("#sendText").fill("draft " + key)
+            page.locator("#sendPromptBtn").click()
+            daemon.poll_once()
+        page.reload()
+        page.wait_for_function(ready)
+        for key in ("remote::%1", "local::%1"):
+            page.evaluate("k => selectPane(k)", key)
+            assert page.locator("#sendText").input_value() == "draft " + key
+        assert not sends and not daemon.store.list_queue()
+        inject.assert_not_called()
+        assert page.evaluate("typeof startKuEditor") == "undefined"
+        page.evaluate("openTasks()")
+        page.locator("#taskNew summary").click()
+        page.locator('#taskForm [name="project"]').fill("Example")
+        page.locator('#taskForm [name="title"]').fill("Smoke")
+        page.locator("#taskSteps select").select_option(index=1)
+        page.locator("#taskSteps textarea").fill("No execution")
+        page.locator('#taskForm [type="submit"]').click()
+        page.locator("#taskList h4").wait_for()
+        assert "Smoke" in page.locator("#taskList h4").inner_text()
+        page.evaluate("closeModals()")
+        assert page.evaluate("Promise.all(Object.keys(featureVersions).map(loadFeature)).then(a=>a.every(Boolean))")
+        assert page.evaluate("typeof startKuEditor === 'function' && typeof mountDataViewer === 'function'")
+        assert not errors, errors
+        browser.close()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ.update(AI_PANEL_HOME=tmp, HOME=tmp, TMUX_TMPDIR=tmp)
+        for k in ("TMUX", "TMUX_PANE", "AI_PANEL_TOKEN", "AI_PANEL_CONFIG"):
+            os.environ.pop(k, None)
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["web"].update(enabled=True, host="127.0.0.1", port=0, password_hash=hash_password("test"))
+        cfg["notifiers"] = {}
+        d = MonitorDaemon(cfg)
+        web = d.web_server
+        pane = dict(pane_id="%1", session="test", pane_pid=123, instance="test", current_command="claude",
+                    window_index=0, pane_index=0, target="test:0.0", title="", cwd=tmp)
+        with patch.object(tmux_ctl, "list_panes", return_value=[pane]), \
+             patch.object(tmux_ctl, "list_process_tree", return_value=({}, {})), \
+             patch.object(tmux_ctl, "capture_pane", return_value=(True, "ready")), \
+             patch.object(tmux_ctl, "send_text_safe") as inject, \
+             patch.object(web.hub, "call_node", return_value={"ok": True, "available": False}):
+            d.poll_once()
+            web.hub.heartbeat(dict(node_id="remote", capabilities=["deliver_v1"],
+                                   panes=[dict(pane, tool="claude", tracked=True, status="idle")]))
+            web.start()
+            try:
+                exercise(web, d, inject)
+            finally:
+                web.stop()
+                d.store.close()

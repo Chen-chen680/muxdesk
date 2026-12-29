@@ -35,10 +35,12 @@ class NodeHub:
         store: Any = None,
         on_change: Any = None,
         memories_rev_fn: Any = None,
+        on_panes_changed: Any = None,
     ):
         self.offline_after_sec = offline_after_sec
         self.store = store
         self._on_change = on_change
+        self._on_panes_changed = on_panes_changed
         self._memories_rev_fn = memories_rev_fn
         self._lock = threading.RLock()
         self._nodes: Dict[str, Dict[str, Any]] = {}
@@ -117,6 +119,7 @@ class NodeHub:
                 "ip": str(payload.get("ip", "") or remote_ip),
                 "remote_ip": remote_ip,
                 "version": in_ver,
+                "capabilities": payload.get("capabilities") or [],
                 "panes": norm_panes,
                 "counts": counts,
                 "last_seen": now,
@@ -129,15 +132,17 @@ class NodeHub:
             if prev_sig is None or prev_sig[0] != meta_key or (now - prev_sig[1]) >= 30.0:
                 self._node_persist_meta[node_id] = (meta_key, now)
                 should_persist = True
-            if prev_node is None:
-                changed_for_sse = True
-            else:
-                old_ps = tuple((x.get("remote_key", ""), x.get("status", ""), str(x.get("last_summary", ""))[-24:]) for x in (prev_node.get("panes") or []))
-                new_ps = tuple((x.get("remote_key", ""), x.get("status", ""), str(x.get("last_summary", ""))[-24:]) for x in norm_panes)
-                if old_ps != new_ps or prev_node.get("counts") != counts:
-                    changed_for_sse = True
+            def signatures(node):
+                return {p["remote_key"]: (p.get("status"), p.get("last_output_hash"), p.get("last_summary"),
+                                          p.get("stale"), p.get("instance"), p.get("session"))
+                        for p in (node or {}).get("panes", [])}
+            old, new = signatures(prev_node), signatures(node_rec)
+            changed_keys = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+            changed_for_sse = not prev_node or bool(changed_keys) or prev_node.get("counts") != counts
         if self.store is not None and should_persist:
             self.store.upsert_node(node_rec)
+        if changed_for_sse and self._on_panes_changed is not None:
+            self._on_panes_changed(changed_keys)
         if changed_for_sse and self._on_change is not None:
             try:
                 self._on_change()
@@ -187,6 +192,14 @@ class NodeHub:
             rpc.result = result
             rpc.event.set()
             return True
+
+    def remote_pane(self, node_id, target):
+        with self._lock:
+            node = self._nodes.get(node_id) or {}
+            for pane in node.get("panes", []):
+                if pane.get("pane_id") == target:
+                    return dict(pane, can_deliver="deliver_v1" in node.get("capabilities", []))
+        return None
 
     def is_online(self, node_id: str) -> bool:
         with self._lock:

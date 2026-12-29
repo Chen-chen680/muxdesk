@@ -44,3 +44,37 @@ jobs:
           assert s.count("{") == s.count("}"), (s.count("{"), s.count("}"))
           print("CSS BRACES OK:", s.count("{"))
           '
+      - name: Check bundled scripts and composer behavior
+        run: |
+          python3 -c 'from ai_panel.web_static import APP_JS;print(APP_JS)' | node --check
+          python3 -c 'from ai_panel.web_static import BOOT_JS;print(BOOT_JS)' | node --check
+          node tests/composer.js
+          node tests/stream.js
+      - name: Browser interactions
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser"
+          source "$RUNNER_TEMP/browser/bin/activate"
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+          PYTHONPATH=. python tests/browser_smoke.py
+
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Minimum supported Python
+        run: |
+          docker run --rm -e AI_PANEL_HOME=/tmp/muxdesk -v "$PWD:/src:ro" -w /src python:3.7 \
+            python -B -m unittest discover -s tests -q
+      - name: Install wheel and exercise a new Hub
+        run: |
+          python3 -m venv "$RUNNER_TEMP/md-venv"
+          source "$RUNNER_TEMP/md-venv/bin/activate"
+          python -m pip wheel --no-deps -w "$RUNNER_TEMP/wheels" .
+          python -m pip install "$RUNNER_TEMP"/wheels/muxdesk-*.whl
+          cd "$RUNNER_TEMP"
+          python "$GITHUB_WORKSPACE/tests/smoke_install.py"
+      - name: Container startup, CLI and Agent download
+        run: |
+          docker build -t muxdesk-ci .
+          docker run --rm -i muxdesk-ci python - < tests/smoke_install.py

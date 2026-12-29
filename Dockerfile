@@ -6,7 +6,7 @@ WORKDIR /app
 COPY ai_panel ./ai_panel
 COPY scripts ./scripts
 COPY bin ./bin
-COPY pyproject.toml config.example.json README.md README_zh.md LICENSE ./
+COPY pyproject.toml config.example.json README.md README.zh-CN.md LICENSE ./
 
 RUN chmod +x bin/ai-panel bin/muxdesk
 ENV AI_PANEL_HOME=/data

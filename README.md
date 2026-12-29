@@ -158,7 +158,18 @@ nohup python3 ai_panel_agent.py \
 
 Once connected, remote machines enjoy the **same** Chat transcript view, terminal tail, skills discovery, directory browsing, session spawning, and one-click `self_update` from the Hub.
 
+### Drafts, delivery and tasks
+
+Choose **Save draft** for browser-only storage per node and pane. **Send when idle** adds the prompt to the Hub queue. Delivery pauses for approval prompts. Old remote agents need an upgrade for queued delivery.
+
+The **Tasks** panel stores project steps and run history. Select the target, earlier step numbers, optional approval gates and a concurrency limit of 1–4. Save, then explicitly start the workflow. Review interrupted runs in the terminal before confirming, handing off or retrying. Dependencies control order. Use shared artifact paths when a later session needs earlier results.
+
+**Upgrading to 0.3.40** — Stop the old Hub and back up its SQLite database before opening it. Schema v4 moves legacy pending rows to `review`. Interrupted sends become `unknown`. Neither state replays automatically. Refresh open browsers and reconcile these rows before reissuing a prompt. Quarantine pending rows before downgrading. See the [upgrade notes in Chinese](docs/UPGRADE-0.3.40.zh-CN.md).
+
 ### Cross-node Agent-to-Agent (A2A) calls
+
+The default local Hub can use its generated token from SQLite. Supply `--token` or `AI_PANEL_TOKEN` for an external Hub. The `ask` exit codes are 0 for success, 2 for approval required, 124 for timeout and 1 for error or exit.
+
 
 Any CLI agent (or script) on the Hub or a connected node can talk to agents on *any* other machine using Bearer `agent_token` auth:
 
@@ -172,6 +183,9 @@ Any CLI agent (or script) on the Hub or a connected node can talk to agents on *
 
 # Send a prompt (fire-and-forget)
 ./bin/ai-panel a2a send gpu-node::reviewer "Check the failed shard logs"
+
+# Queue until the target is idle
+./bin/ai-panel a2a send gpu-node::reviewer "Check the failed shard logs" --queue
 
 # Send a prompt and wait for the agent's reply
 ./bin/ai-panel a2a ask gpu-node::reviewer "Summarize the root cause in 3 bullets" --timeout 180
@@ -275,6 +289,8 @@ python3 -m unittest discover -s tests -q
 ---
 
 ## Roadmap
+
+The [development plan (in Chinese)](docs/DEVELOPMENT_PLAN.zh-CN.md) outlines milestones and acceptance tests for command delivery, multi-node coordination, and task orchestration.
 
 - [ ] Multi-agent visual workflow orchestration (DAG / parallel hand-offs built on A2A)
 - [x] Optional CLI binary alias (`bin/muxdesk`) alongside `bin/ai-panel`

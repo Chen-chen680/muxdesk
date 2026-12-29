@@ -1273,12 +1273,7 @@ class MemoryService:
             sref["quarantined_at"] = now
             quarantined = True
 
-        with self.store._lock:
-            self.store._conn.execute(
-                "UPDATE memories SET status = ?, source_ref_json = ?, updated_by = ?, updated_at = ? WHERE id = ? AND username = ?",
-                (new_status, json.dumps(sref, ensure_ascii=False), actor_s, now, cur["id"], username),
-            )
-            self.store._conn.commit()
+        self.store.set_stale_flags(cur["id"], username, new_status, sref, actor_s, now)
         if cur.get("status") == "active":
             self._bump_rev()
         return 200, {

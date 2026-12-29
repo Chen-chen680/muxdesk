@@ -12,7 +12,8 @@ from .ansi_html import ansi_to_html
 from .config import which_tool
 from .notifier import Notifier, should_notify_transition
 from .sanitizer import clean_lines, extract_summary, redact_secrets
-from .store import StateStore
+from .store import StateStore, pane_instance
+from .delivery import CommandService
 
 _DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)([smhd]?)$", re.IGNORECASE)
 _SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,40}$")
@@ -115,6 +116,8 @@ class CommandRouter:
         self.cfg = cfg
         self.store = store
         self.notifier = notifier
+        self.commands = CommandService(cfg, store)
+        self.queue = self.commands.queue
 
     def _resolve_alias(self, target: str) -> str:
         aliases = self.cfg.get("session_aliases") or {}
@@ -177,6 +180,14 @@ class CommandRouter:
         fn = handlers.get(c)
         if not fn:
             return {"ok": False, "error": "unknown command: {}".format(c)}
+        if c in ("approve", "cancel", "send_key", "switch_model", "switch_effort"):
+            target = str(args.get("target", ""))
+            pane = self._resolve_pane(target)
+            pid = pane["pane_id"] if pane else target
+            with self.commands.locks[("local", pid)]:
+                if pane and pane.get("instance") and not tmux_ctl.verify_instance(pane):
+                    return {"ok": False, "error": "目标会话已变化，请刷新"}
+                return fn(args, source)
         return fn(args, source)
 
     def _cmd_help(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
@@ -193,8 +204,9 @@ class CommandRouter:
     def _cmd_list(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
         include_dead = bool(args.get("include_dead", False))
         panes = self.store.list_panes(include_dead=include_dead)
+        muted = self.store.active_mutes()
         for p in panes:
-            p["muted"] = self.store.is_muted(p["session"], p["pane_id"])
+            p["muted"] = p["session"] in muted or p["pane_id"] in muted
         return {"ok": True, "panes": panes, "counts": self.store.status_counts()}
 
     def _cmd_status(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
@@ -204,7 +216,7 @@ class CommandRouter:
                 "ok": True,
                 "counts": self.store.status_counts(),
                 "mutes": self.store.list_mutes(),
-                "pending_queue": len(self.store.list_queue("pending")),
+                "pending_queue": len(self.store.list_queue("pending", limit=0)),
             }
         pane = self._resolve_pane(target)
         if not pane:
@@ -271,12 +283,15 @@ class CommandRouter:
         if not pane.get("alive", 1):
             return {"ok": False, "error": "pane is no longer alive: {}".format(pane["target"])}
 
+        if args.get("instance") and pane.get("instance") != args["instance"]:
+            return {"ok": False, "error": "目标会话已变化，请刷新"}
         require_ready = bool(safety.get("require_idle_or_waiting_for_send", False))
         cur_status = pane["status"]
-        ready = cur_status in ("idle", "done", "waiting_input")
+        ready = cur_status in ("idle", "done")
 
         if queue or (require_ready and not ready and not force):
-            qid = self.store.enqueue_command(pane["pane_id"], text, force=force, source=source)
+            qid = self.store.enqueue_command(pane["pane_id"], text, source=source,
+                                             instance=pane_instance(pane), enter=enter)
             self.store.add_event(
                 kind="queue",
                 session=pane["session"],
@@ -293,39 +308,10 @@ class CommandRouter:
                 "queue_id": qid,
                 "target": pane["target"],
                 "status": cur_status,
-                "message": "pane is {} (not ready); queued as #{} (use --force to send immediately)".format(
-                    cur_status, qid
-                ),
+                "message": "已排队 #{}，空闲时发送".format(qid),
             }
 
-        ok, msg = tmux_ctl.send_text_safe(pane["pane_id"], text, enter=enter)
-        self.store.add_event(
-            kind="command",
-            session=pane["session"],
-            pane_id=pane["pane_id"],
-            tool=pane["tool"],
-            old_status=cur_status,
-            new_status="running" if ok else cur_status,
-            source=source,
-            message="send({}): {}".format("ok" if ok else msg, text[:120]),
-        )
-        if not ok:
-            return {"ok": False, "error": msg}
-
-        now = time.time()
-        pane["prev_status"] = cur_status
-        pane["status"] = "running"
-        pane["status_since"] = now
-        pane["last_change_at"] = now
-        pane["stuck_notified_at"] = 0.0
-        self.store.upsert_pane(pane)
-        return {
-            "ok": True,
-            "queued": False,
-            "target": pane["target"],
-            "session": pane["session"],
-            "message": "sent to {}".format(pane["target"]),
-        }
+        return self.commands.direct(pane, text, enter, source, args.get("require_idle", False))
 
     def _cmd_approve(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
         target = str(args.get("target", "")).strip()
@@ -418,17 +404,17 @@ class CommandRouter:
         if status == "all":
             status = ""
         target = str(args.get("target", "")).strip()
-        items = self.store.list_queue(status=status, limit=60)
-        if target:
+        node = str(args.get("node", ""))
+        if target and node in ("", "local"):
             pane = self._resolve_pane(target)
-            match_keys = {target}
             if pane:
-                match_keys.add(pane["pane_id"])
-                match_keys.add(pane["session"])
-            items = [it for it in items if str(it.get("target", "")) in match_keys]
+                target = pane["pane_id"]
+        items = self.store.list_queue(status, limit=0 if status == "pending" else 100, target=target, node=node)
         # Attach readable session name for each item.
         for it in items:
-            p = self.store.find_pane(str(it.get("target", "")))
+            p = (self.store.get_pane(it["target"]) if it["node"] == "local" else
+                 self.commands.hub.remote_pane(it["node"], it["target"]) if self.commands.hub else None)
+            it.pop("claim", None)
             it["session"] = p["session"] if p else str(it.get("target", ""))
             it["tool"] = p["tool"] if p else ""
             it["pane_status"] = p["status"] if p else "unknown"
@@ -461,6 +447,7 @@ class CommandRouter:
             pid_key = pane_id or "hook:{}:{}".format(tool, session or "unknown")
             pane = {
                 "pane_id": pid_key,
+                "revision": -1,
                 "session": session or pid_key,
                 "window_index": 0,
                 "pane_index": 0,
@@ -483,14 +470,6 @@ class CommandRouter:
                 "alive": 0 if new_status == "exited" else 1,
             }
 
-        old_status = str(pane.get("status", "idle"))
-        old_since = float(pane.get("status_since") or now)
-        pane["tool"] = tool or pane["tool"]
-        pane["source"] = "hook"
-        pane["last_hook_at"] = now
-        pane["last_seen_at"] = now
-        pane["alive"] = 0 if new_status == "exited" else 1
-
         summary = ""
         if pane_id and new_status in ("done", "waiting_input", "error"):
             ok, raw = tmux_ctl.capture_pane(pane_id, lines=int(self.cfg.get("capture_lines", 120)))
@@ -501,28 +480,10 @@ class CommandRouter:
             if msg_hint:
                 summary = extract_summary(msg_hint, max_lines=int(self.cfg.get("summary_lines", 12)))
 
-        if summary:
-            pane["last_summary"] = summary
-
-        if new_status != old_status:
-            pane["prev_status"] = old_status
-            pane["status"] = new_status
-            pane["status_since"] = now
-            pane["last_change_at"] = now
-            pane["stuck_notified_at"] = 0.0
-
-        self.store.upsert_pane(pane)
-        self.store.add_event(
-            kind="hook",
-            session=pane["session"],
-            pane_id=pane["pane_id"],
-            tool=pane["tool"],
-            old_status=old_status,
-            new_status=new_status,
-            source="hook:{}".format(event_name),
-            message=summary[:500] if summary else event_name,
-        )
-
+        applied = self.commands.states.commit_hook(pane, new_status, tool, now, summary, event_name)
+        if not applied:
+            return {"ok": False, "error": "pane changed during hook"}
+        pane, old_status, old_since = applied
         if should_notify_transition(old_status, new_status):
             self.notifier.notify(
                 pane,
@@ -565,7 +526,8 @@ class CommandRouter:
             return {"ok": False, "error": "invalid queue id"}
         if qid <= 0:
             return {"ok": False, "error": "queue id required"}
-        self.store.update_queue_item(qid, "cancelled", "cancelled by {}".format(source))
+        if not self.store.cancel_queue(qid):
+            return {"ok": False, "error": "消息已被领取或处理"}
         return {"ok": True, "id": qid, "message": "cancelled queue #{}".format(qid)}
 
     def _cmd_send_queue_now(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
@@ -573,48 +535,21 @@ class CommandRouter:
             qid = int(args.get("id", 0))
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid queue id"}
-        pending = self.store.list_queue(status="pending", limit=100)
-        item = next((it for it in pending if int(it["id"]) == qid), None)
-        if not item:
-            return {"ok": False, "error": "queue item not found or already processed: #{}".format(qid)}
-        pane = self._resolve_pane(str(item["target"]))
-        if not pane or not pane.get("alive", 1):
-            self.store.update_queue_item(qid, "failed", "pane gone")
-            return {"ok": False, "error": "target pane no longer alive"}
-        if self._is_blocked(pane["session"]):
-            return {"ok": False, "error": "session is blocked by safety policy: {}".format(pane["session"])}
-        old_status = str(pane["status"])
-        ok, msg = tmux_ctl.send_text_safe(pane["pane_id"], str(item["text"]), enter=True)
-        self.store.update_queue_item(qid, "sent" if ok else "failed", msg)
-        if ok:
-            now = time.time()
-            pane["prev_status"] = old_status
-            pane["status"] = "running"
-            pane["status_since"] = now
-            pane["last_change_at"] = now
-            self.store.upsert_pane(pane)
-        self.store.add_event(
-            kind="queue_sent" if ok else "queue_failed",
-            session=pane["session"],
-            pane_id=pane["pane_id"],
-            tool=pane["tool"],
-            old_status=old_status,
-            new_status="running" if ok else old_status,
-            source=source,
-            message="force-sent #{}: {}".format(qid, str(item["text"])[:120]),
-        )
-        return {"ok": ok, "id": qid, "message": "已立即插队发送 #{}".format(qid) if ok else "", "error": "" if ok else msg}
+        return self.queue.deliver(self.store.get_queue_item(qid))
 
     def _cmd_clear_queue_history(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
-        with self.store._lock:
-            self.store._conn.execute("DELETE FROM command_queue WHERE status != 'pending'")
-            self.store._conn.commit()
+        self.store.clear_queue_history()
         return {"ok": True, "message": "已清空历史队列记录"}
 
     def _cmd_all_sessions(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
         tracked = {p["pane_id"]: p for p in self.store.list_panes(include_dead=False)}
-        raw_panes = tmux_ctl.list_panes()
+        try:
+            raw_panes = tmux_ctl.list_panes()
+        except tmux_ctl.PaneScanError:
+            return {"ok": True, "panes": [dict(p, stale=1) for p in tracked.values()],
+                    "counts": self.store.status_counts(), "stale": True}
         sessions: List[Dict[str, Any]] = []
+        muted = self.store.active_mutes()
         for rp in raw_panes:
             pid = str(rp["pane_id"])
             t = tracked.get(pid)
@@ -622,7 +557,7 @@ class CommandRouter:
             if t:
                 item = dict(t)
                 item["tracked"] = True
-                item["muted"] = self.store.is_muted(sess_name, pid)
+                item["muted"] = sess_name in muted or pid in muted
             else:
                 item = {
                     "pane_id": pid,
@@ -640,7 +575,7 @@ class CommandRouter:
                     "last_change_at": 0.0,
                     "last_summary": "",
                     "tracked": False,
-                    "muted": self.store.is_muted(sess_name, pid),
+                    "muted": sess_name in muted or pid in muted,
                     "alive": 1,
                 }
             sessions.append(item)
@@ -1067,7 +1002,10 @@ class CommandRouter:
         if self._is_blocked(pane["session"]):
             return {"ok": False, "error": "session is blocked: {}".format(pane["session"])}
         cmd_text = "/model {}".format(model_id)
-        ok, msg = tmux_ctl.send_text_safe(pane["pane_id"], cmd_text, enter=True)
+        error = self.commands.check(pane)
+        if error:
+            return {"ok": False, "error": error}
+        ok, msg = self.commands._send(pane, cmd_text, enter=True)
         self.store.add_event(
             kind="model",
             session=pane["session"],
@@ -1116,7 +1054,10 @@ class CommandRouter:
             open_terminal = True
             hint_msg = "已打开 {} 原生 /model 菜单，选中模型回车后选择 {}".format(tool or "CLI", eff)
 
-        ok, msg = tmux_ctl.send_text_safe(pane["pane_id"], cmd_text, enter=True)
+        error = self.commands.check(pane)
+        if error:
+            return {"ok": False, "error": error}
+        ok, msg = self.commands._send(pane, cmd_text, enter=True)
         self.store.add_event(
             kind="effort",
             session=pane["session"],

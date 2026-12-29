@@ -34,6 +34,7 @@
       <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
       <span class="lbl-md cmd-k-tag">⌘K</span>
     </button>
+    <button class="btn" onclick="openTasks()" title="任务与执行记录">任务</button>
     <button class="btn" onclick="openInboxModal()" title="待审批">
       <svg class="ico" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
       <span class="lbl-md">待审批</span> <span class="unread-badge" id="inboxBadge" style="display:none">0</span>
@@ -375,7 +376,7 @@
               <textarea id="sendText" placeholder="支持 Markdown 实时着色、粘贴/拖入图片（/、$ 调用命令）" title="Enter 发送，Shift+Enter 换行（自动续写列表），粘贴或拖入截图自动上传，Ctrl/Cmd+B/I/E/K 快捷排版，↑/↓ 召回历史"></textarea>
             </div>
             <div class="composer-preview md-view" id="sendPreview" style="display:none" onclick="setMdPreview(false)" title="点击返回编辑"></div>
-            <button class="btn btn-primary" onclick="sendPrompt()">发送</button>
+            <button class="btn btn-primary" id="sendPromptBtn" onclick="sendPrompt()">发送</button>
           </div>
           <div class="composer-bar">
             <div class="composer-bar-left">
@@ -399,11 +400,12 @@
               </div>
             </div>
             <div class="composer-bar-right">
-              <button class="composer-q-pill" id="composerQueuePill" style="display:none" onclick="switchTab('queue')" title="待发送草稿">暂存 0</button>
+              <button class="composer-q-pill" id="composerQueuePill" style="display:none" onclick="switchTab('queue')" title="待发送队列">排队 0</button>
               <div class="menu-wrap pop-up pop-right" id="compOptsWrap">
                 <button type="button" class="btn btn-sm btn-ghost" id="compOptsBtn" onclick="togglePopMenu('compOptsPop',event)" title="发送选项（暂存 / 贴底）">选项 ▾</button>
                 <div class="menu-pop compact-pop" id="compOptsPop" role="menu">
-                  <label class="pop-chk-row" title="勾选后暂存在本地，不直接发送给 Agent"><input type="checkbox" id="queueSend"> <span>暂存草稿</span></label>
+                  <label class="pop-chk-row" title="勾选后暂存在本地，不直接发送给 Agent"><input type="checkbox" id="queueSend" onchange="changeSendMode(this)"> <span>暂存草稿</span></label>
+                  <label class="pop-chk-row"><input type="checkbox" id="whenIdle" onchange="changeSendMode(this)"> <span>空闲时发送</span></label>
                   <label class="pop-chk-row" title="新输出自动滚动到底部"><input type="checkbox" id="autoScroll" checked> <span>自动贴底</span></label>
                 </div>
               </div>
@@ -733,9 +735,29 @@
 </main>
 
 <!-- Modals -->
+<div class="modal-bg" id="tasksModal"><div class="modal wide" style="max-width:780px">
+  <h3>任务与执行记录 <span class="row"><button class="btn" data-action="refresh">刷新</button><button class="btn" onclick="closeModals()">关闭</button></span></h3>
+  <div style="max-height:68vh;overflow:auto">
+    <details id="taskNew"><summary>＋ 新建任务</summary>
+      <form id="taskForm">
+        <div class="row"><input class="input" name="project" required maxlength="160" placeholder="项目">
+          <input class="input" name="title" required maxlength="160" placeholder="任务名称">
+          <label>并发 <input name="parallel" type="number" min="1" max="4" required value="1" style="width:3em"></label></div>
+        <p>仅向所选会话发送各步指令。依赖决定执行顺序，跨会话传递结果请在指令中约定产物位置。</p>
+        <div id="taskSteps"></div>
+        <button class="btn" type="button" data-action="add">＋ 添加步骤</button>
+        <button class="btn" type="button" data-action="remove">删除末步</button>
+        <button class="btn btn-primary" type="submit">保存草稿</button>
+      </form>
+    </details>
+    <label><input type="checkbox" id="taskArchived"> 显示归档</label>
+    <div id="taskList"></div>
+  </div>
+</div></div>
 <div class="modal-bg" id="inboxModal"><div class="modal wide" style="max-width:780px">
   <h3><span>收件箱 · 待处理与已完工</span><div class="row"><button class="btn btn-sm" onclick="markAllDoneRead()" id="inboxMarkAllBtn" style="display:none">全部已读</button><button class="btn" onclick="openInboxModal()">刷新</button><button class="btn" onclick="closeModals()">关闭</button></div></h3>
   <div class="row" style="gap:6px;margin-bottom:10px">
+    <button type="button" class="btn btn-sm" onclick="openTasks()">任务待办</button>
     <button type="button" class="btn btn-sm btn-active" id="inboxTabUrgent" onclick="switchInboxTab('urgent')">待审批/异常 <span id="inboxUrgentCnt">0</span></button>
     <button type="button" class="btn btn-sm" id="inboxTabDone" onclick="switchInboxTab('done')">已完工未读 <span id="inboxDoneCnt">0</span></button>
   </div>
@@ -942,7 +964,7 @@
 </div></div>
 
 <div class="modal-bg" id="editQueueModal"><div class="modal">
-  <h3>编辑暂存消息 <span id="editQueueIdTag" style="color:var(--muted);font-size:12px;font-weight:400"></span></h3>
+  <h3>编辑排队消息 <span id="editQueueIdTag" style="color:var(--muted);font-size:12px;font-weight:400"></span></h3>
   <textarea class="input" id="editQueueText" style="min-height:110px;height:120px;padding:10px;resize:vertical;line-height:1.5" placeholder="修改消息内容..."></textarea>
   <div class="modal-foot">
     <button class="btn" onclick="closeModals()">取消</button>

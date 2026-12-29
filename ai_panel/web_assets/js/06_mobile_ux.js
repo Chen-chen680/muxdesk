@@ -277,9 +277,7 @@ async function runMobQuickCmd(cmd) {
   if (cmd === '/image') { pickImageFiles(); return; }
   if (cmd === '/skills') { openSkillsModal(); return; }
   if (cmd === '/artifact') { openArtifactBrowser(); return; }
-  const res = await apiCmd('send', { target: p.pane_id, text: cmd, force: true }, p.node_id);
-  if (res && res.ok) toast('已发送 ' + cmd);
-  else toast((res && res.error) || '发送失败', true);
+  await sendDirectCommand(cmd);
 }
 async function runMobQuickKey(key, act) {
   haptic(10);

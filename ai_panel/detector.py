@@ -5,6 +5,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from .sanitizer import clean_lines
+from .agent_shared import identify_cli
 
 BRAILLE_SPINNER_RE = re.compile(r"[\u2800-\u28ff]")
 
@@ -81,38 +82,10 @@ def detect_tool(
     include_plain_shells: bool = False,
 ) -> Optional[str]:
     """Identify which AI coding CLI runs in a tmux pane."""
-    cmd_l = (current_command or "").lower()
-    title_l = (title or "").lower()
-
-    # Check descendant process tree first (catches wrapped sh -> wrapper -> claude).
-    for _, comm, args in descendants:
-        c = (comm or "").lower()
-        a = (args or "").lower()
-        if (
-            c in ("claude", "claude.exe", "claude-go", "ducc")
-            or "claude-code/bin/claude" in a
-        ):
-            return "claude"
-        if c == "codex" or "openai-codex-" in a or "codex-code-mode" in a:
-            return "codex"
-        if c == "agy" or "antigravity-cli/agy" in a:
-            return "agy"
-        if c in ("cursor-agent",) or "cursor-agent/versions/" in a or c == "agent":
-            return "agent"
-
-    # Fallback to pane current_command / title hints.
-    if cmd_l in ("claude", "claude.exe", "claude-go", "ducc") or "claude code" in title_l:
-        return "claude"
-    if cmd_l == "codex":
-        return "codex"
-    if cmd_l == "agy":
-        return "agy"
-    if cmd_l in ("cursor-agent", "agent"):
-        return "agent"
-
-    if include_plain_shells:
-        return cmd_l or "shell"
-    return None
+    found = identify_cli(current_command, title, ((comm, args) for _, comm, args in descendants))
+    if not found and include_plain_shells:
+        return (current_command or "shell").lower()
+    return found
 
 
 def output_hash(raw_text: str) -> str:

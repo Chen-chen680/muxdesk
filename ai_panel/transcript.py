@@ -14,6 +14,7 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from .sanitizer import redact_secrets, strip_ansi
+from .agent_shared import supports_transcript
 
 _MAX_TAIL_BYTES = 16 * 1024 * 1024  # cap read for giant rollout files
 _MAX_MSG_CHARS = 32000
@@ -1287,7 +1288,7 @@ def search_transcripts(panes: List[Dict[str, Any]], query: str, limit: int = 24)
     hits: List[Dict[str, Any]] = []
     for p in panes[:40]:
         tool = str(p.get("tool") or "").lower()
-        if tool not in ("claude", "codex", "agy"):
+        if not supports_transcript(tool):
             continue
         cwd = str(p.get("cwd") or "")
         pid = int(p.get("pane_pid") or 0)

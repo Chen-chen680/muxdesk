@@ -802,11 +802,13 @@ function connectEventStream() {
     const es = new EventSource('/api/events_stream');
     sseSource = es;
     es.onopen = () => {
+      if (sseSource !== es) return;
       setSseState('live');
       clearTimeout(sseReconnectTimer);
       scheduleNextPoll();
     };
     es.addEventListener('state', (ev) => {
+      if (sseSource !== es) return;
       let sigChanged = true;
       let changedKeys = null;
       try {
@@ -833,7 +835,7 @@ function connectEventStream() {
           lastSseSig = d.sig;
         }
       } catch (_) {}
-      if (document.hidden || !sigChanged) return;
+      if (document.hidden || (!sigChanged && !changedKeys?.length)) return;
       fetchPanes();
       const isWild = !changedKeys || !changedKeys.length || changedKeys.includes('*');
       if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof refreshMultiLayoutSlots === 'function') {
@@ -853,6 +855,7 @@ function connectEventStream() {
       } else if (activeTab === 'events') fetchEvents();
     });
     es.onerror = () => {
+      if (sseSource !== es) return;
       setSseState('warn');
       try { es.close(); } catch (_) {}
       if (sseSource === es) sseSource = null;
@@ -880,7 +883,7 @@ function currentPollInterval() {
     const p = currentPane();
     hot = !!(p && (p.status === 'running' || p.status === 'waiting_input'));
   }
-  if (sseLive) return hot ? 2400 : 6000;
+  if (sseLive) return hot ? 3600 : 8000;
   return hot ? 1000 : 2200;
 }
 function scheduleNextPoll() {

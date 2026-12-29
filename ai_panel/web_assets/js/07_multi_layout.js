@@ -589,6 +589,9 @@ function _mlBuildTileInner(idx, slot) {
              <div class="md-inline-hl ml-md-hl" id="mlMdHl_${idx}" aria-hidden="true"></div>
              <textarea class="ml-input" id="mlInput_${idx}" rows="1" placeholder="支持 Markdown 实时着色、粘贴图片（Enter 发送 · Shift+Enter 换行）" onkeydown="mlOnInputKey(event,${idx})" oninput="mlOnInputDraft(${idx},this.value,this)" onpaste="mlOnPaste(event,${idx})">${esc(draftVal)}</textarea>
            </div>
+           <select id="mlMode_${idx}" class="btn btn-sm" aria-label="发送方式">
+             <option value="direct">立即</option><option value="draft">暂存草稿</option><option value="when_idle">空闲时</option>
+           </select>
            <button type="button" class="btn btn-sm btn-primary ml-send-btn" onclick="mlSendFromSlot(${idx})">发送</button>
          </div>
        </div>`
@@ -1465,7 +1468,15 @@ async function mlSendFromSlot(idx) {
   if (curImgs.some(im => im.status === 'uploading')) { toast('图片上传中，请稍候…', true); return; }
   if (curImgs.some(im => im.status === 'error')) { toast('存在上传失败的图片，请先移除', true); return; }
   if (!txt.trim() && !curImgs.length) return;
-  const trimmed = txt.trim();
+  const mode = (document.getElementById('mlMode_' + idx) || {}).value || 'direct';
+  if (mode === 'draft') {
+    stageDraft(p.remote_key, inp, curImgs.map(im => im.path).filter(Boolean).concat([txt]).join('\n'));
+    clearPasteChips(p.remote_key, 'mlPasteStrip_' + idx);
+    clearPendingImgs(p.remote_key);
+    mlRenderAllImgStripsForKey(p.remote_key);
+    return;
+  }
+  const trimmed = mode === 'direct' ? txt.trim() : '';
   if (!curImgs.length && trimmed.startsWith('/')) {
     const sp = trimmed.indexOf(' ');
     const scmd = (sp === -1 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
@@ -1497,6 +1508,8 @@ async function mlSendFromSlot(idx) {
       : `请查看以下图片并回复：\n${imgLines}`;
   }
   const snapImgs = readyImgs.map(im => ({ url: im.url || im.previewUrl || '', name: im.name || 'image', path: im.path || '', mime: im.mime || 'image/png' }));
+  const submit = beginSubmission(p.remote_key, rawTxt, readyImgs);
+  if (!submit) return;
   const optId = 'mopt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
   const optItem = {
     id: optId,
@@ -1504,22 +1517,22 @@ async function mlSendFromSlot(idx) {
     payloadText,
     images: snapImgs,
     ts: Date.now(),
-    state: p.status === 'running' ? '发送中（排队）…' : '发送中…',
+    state: mode === 'when_idle' ? '排队中…' : '发送中…',
     errMsg: '',
   };
   const optList = _mlOptList(p.remote_key);
   optList.push(optItem);
   if (optList.length > 8) optList.splice(0, optList.length - 8);
   _saveMlOptMap();
-  if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
-  if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(document.getElementById('mlMdHl_' + idx));
-  if (typeof clearPasteChips === 'function') clearPasteChips(p.remote_key, 'mlPasteStrip_' + idx);
-  if (mlRuntime[idx]) { mlRuntime[idx].lastDraft = ''; mlRuntime[idx].hIdx = -1; }
-  if (typeof clearComposerDraft === 'function') clearComposerDraft(p.remote_key);
-  clearPendingImgs(p.remote_key);
-  mlRenderAllImgStripsForKey(p.remote_key);
   _mlSyncOptDom(idx, p);
-  const res = await apiCmd('send', { target: p.pane_id, text: payloadText, force: true }, p.node_id, true);
+  let res;
+  try {
+    res = await apiCmd('send', {target:p.pane_id, text:payloadText, mode, queue:mode === 'when_idle', instance:p.instance}, p.node_id, true);
+  } catch (_) {
+    res = { ok: false, error: '发送结果未知，请先核对终端' };
+  } finally {
+    pendingSubmissions.delete(p.remote_key);
+  }
   if (!res || !res.ok) {
     optItem.state = 'error';
     optItem.errMsg = (res && res.error) || '发送失败';
@@ -1528,10 +1541,11 @@ async function mlSendFromSlot(idx) {
     _mlSyncOptDom(idx, p);
     return;
   }
+  completeSubmission(submit, inp, 'mlPasteStrip_' + idx);
   if (typeof pushPromptHistory === 'function') pushPromptHistory(p.remote_key, txt || payloadText);
   optItem.state = res.queued
     ? '已加入服务端队列'
-    : (p.status === 'running' ? '已送达 · 排队等待当前轮完成…' : '已送达，等待响应…');
+    : '已送达，等待响应…';
   _saveMlOptMap();
   _mlSyncOptDom(idx, p);
   fastPollUntil = Date.now() + 6000;

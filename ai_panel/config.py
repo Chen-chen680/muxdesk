@@ -142,8 +142,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+def resource_path(*parts):
+    packaged = os.path.join(os.path.dirname(__file__), "resources", *parts)
+    return packaged if os.path.isfile(packaged) else os.path.join(PROJECT_ROOT, *parts)
+
+
 def get_runtime_dir() -> str:
-    base = os.environ.get("AI_PANEL_HOME") or os.path.join(PROJECT_ROOT, "runtime")
+    installed = os.path.isfile(os.path.join(os.path.dirname(__file__), "resources", "config.example.json"))
+    default = os.path.expanduser("~/.muxdesk") if installed else os.path.join(PROJECT_ROOT, "runtime")
+    base = os.environ.get("AI_PANEL_HOME") or default
     os.makedirs(base, exist_ok=True)
     return base
 

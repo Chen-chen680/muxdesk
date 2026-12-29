@@ -14,6 +14,7 @@ from .config import get_db_path, get_log_path, get_pid_path, get_socket_path, lo
 from .notifier import Notifier, should_notify_transition
 from .remote import HttpControlServer, UnixControlServer, send_unix_request
 from .router import CommandRouter
+from .delivery import CommandService
 from .sanitizer import extract_summary
 from .store import StateStore
 from .web import WebConsoleServer
@@ -60,8 +61,11 @@ def call_daemon(cfg: Dict[str, Any], cmd: str, args: Optional[Dict[str, Any]] = 
         return None
     try:
         return send_unix_request(sock, {"cmd": cmd, "args": args or {}, "source": source}, timeout=5.0)
-    except OSError:
+    except (ConnectionRefusedError, FileNotFoundError):
         return None
+    except OSError as exc:
+        # A timeout after sendall does not mean the daemon did not execute it.
+        return {"ok": False, "unknown": True, "error": "daemon result unknown: {}".format(exc)}
 
 
 class MonitorDaemon:
@@ -145,7 +149,20 @@ class MonitorDaemon:
 
     def poll_once(self) -> int:
         now = time.time()
-        panes = tmux_ctl.list_panes()
+        snapshot = {p["pane_id"]: p for p in self.store.list_panes(include_dead=True)}
+        existing_list = [p for p in snapshot.values() if p["alive"]]
+        try:
+            panes = tmux_ctl.list_panes()
+        except tmux_ctl.PaneScanError as exc:
+            logger.warning("Skipping incomplete tmux scan: %s", exc)
+            stale = [dict(p, stale=1) for p in existing_list if not p["stale"]]
+            if stale:
+                self.store.upsert_panes_batch(stale)
+                if self.web_server:
+                    self.web_server.notify_state_change()
+            return 0
+        events = {}
+        notifications = {}
         need_ps = (not self._last_procs) or ((now - self._last_ps_at) >= 15.0)
         if not need_ps:
             for info_chk in panes:
@@ -163,12 +180,10 @@ class MonitorDaemon:
             self._last_ps_at = now
         else:
             procs, children = self._last_procs, self._last_children
-        existing_list = self.store.list_panes(include_dead=False)
         existing_map = {str(r["pane_id"]): r for r in existing_list}
         seen_ids: Set[str] = set()
         dirty_panes: List[Dict[str, Any]] = []
         changed_keys: List[str] = []
-        state_changed = False
 
         poll_idle_done = float(self.cfg.get("idle_done_sec", 8.0))
         stuck_timeout = float(self.cfg.get("stuck_timeout_sec", 900.0))
@@ -197,6 +212,12 @@ class MonitorDaemon:
                 )
                 self._pane_tool_cache[pane_id] = (pane_pid, cur_cmd, cur_title, tool)
             if not tool:
+                if not procs and pane_id in existing_map:
+                    # A missing process tree can hide a CLI launched by a wrapper.
+                    seen_ids.add(pane_id)
+                    if not existing_map[pane_id]["stale"]:
+                        dirty_panes.append(dict(existing_map[pane_id], stale=1))
+                        changed_keys.append("local::" + pane_id)
                 continue
 
             seen_ids.add(pane_id)
@@ -208,11 +229,19 @@ class MonitorDaemon:
                 is_cold = prev_st_chk in ("idle", "done")
                 act_unchanged = (cur_act > 0 and cur_act == last_cap_act)
                 title_same = (cur_title == str(prev.get("title", "")))
-                if is_cold and act_unchanged and title_same and (now - last_cap_t) < 8.0:
+                if (is_cold and act_unchanged and title_same and not prev["stale"]
+                        and prev["pane_pid"] == pane_pid and prev["session"] == info["session"]
+                        and prev["instance"] == info.get("instance", "") and (now - last_cap_t) < 8.0):
                     continue
             ok, raw_out = tmux_ctl.capture_pane(pane_id, lines=capture_lines)
             if not ok:
-                raw_out = ""
+                if prev and not prev["stale"]:
+                    dirty_panes.append(dict(prev, stale=1))
+                    changed_keys.append("local::" + pane_id)
+                continue
+            if prev and (prev["pane_pid"] != pane_pid or prev["instance"] != info.get("instance", "")):
+                prev = None
+                self._pane_raw_cache.pop(pane_id, None)
             self._pane_last_cap[pane_id] = (now, cur_act)
 
             raw_sig = ""
@@ -257,6 +286,8 @@ class MonitorDaemon:
                 summary = extract_summary(raw_out, max_lines=summary_lines) if raw_out else ""
                 rec = {
                     "pane_id": pane_id,
+                    "revision": snapshot.get(pane_id, {}).get("revision", -1),
+                    "instance": info.get("instance", ""),
                     "session": str(info["session"]),
                     "window_index": int(info["window_index"]),
                     "pane_index": int(info["pane_index"]),
@@ -280,7 +311,6 @@ class MonitorDaemon:
                 }
                 dirty_panes.append(rec)
                 changed_keys.append("local::{}".format(pane_id))
-                state_changed = True
                 continue
 
             old_status = str(prev.get("status", "idle"))
@@ -297,7 +327,8 @@ class MonitorDaemon:
             new_title = str(info["title"])
             new_cwd = str(info["cwd"])
             meta_changed = (
-                new_session != str(prev.get("session", ""))
+                prev["stale"] or info.get("instance", "") != prev["instance"]
+                or new_session != str(prev.get("session", ""))
                 or new_win != int(prev.get("window_index", 0) or 0)
                 or new_pidx != int(prev.get("pane_index", 0) or 0)
                 or new_target != str(prev.get("target", ""))
@@ -312,6 +343,8 @@ class MonitorDaemon:
             rec.update(
                 {
                     "session": new_session,
+                    "stale": 0,
+                    "instance": info.get("instance", ""),
                     "window_index": new_win,
                     "pane_index": new_pidx,
                     "target": new_target,
@@ -338,8 +371,7 @@ class MonitorDaemon:
                 rec["stuck_notified_at"] = 0.0
                 dirty_panes.append(rec)
                 changed_keys.append("local::{}".format(pane_id))
-                state_changed = True
-                self.store.add_event(
+                events[pane_id] = dict(
                     kind="transition",
                     session=rec["session"],
                     pane_id=pane_id,
@@ -350,8 +382,8 @@ class MonitorDaemon:
                     message=rec.get("last_summary", "")[:500],
                 )
                 if should_notify_transition(old_status, new_status):
-                    self.notifier.notify(
-                        rec,
+                    notifications[pane_id] = dict(
+                        pane=rec,
                         event_status=new_status,
                         old_status=old_status,
                         duration_sec=(now - old_since),
@@ -368,8 +400,8 @@ class MonitorDaemon:
                 ):
                     rec["stuck_notified_at"] = now
                     stuck_updated = True
-                    self.notifier.notify(
-                        rec,
+                    notifications[pane_id] = dict(
+                        pane=rec,
                         event_status="stuck",
                         old_status="running",
                         duration_sec=(now - old_since),
@@ -378,7 +410,6 @@ class MonitorDaemon:
                 if output_changed or meta_changed or stuck_updated:
                     dirty_panes.append(rec)
                     changed_keys.append("local::{}".format(pane_id))
-                    state_changed = True
                 elif (now - float(prev.get("last_seen_at") or 0.0)) >= 30.0:
                     dirty_panes.append(rec)
 
@@ -400,8 +431,7 @@ class MonitorDaemon:
                 existing["last_seen_at"] = now
                 dirty_panes.append(existing)
                 changed_keys.append("local::{}".format(pid_key))
-                state_changed = True
-                self.store.add_event(
+                events[pid_key] = dict(
                     kind="transition",
                     session=existing["session"],
                     pane_id=pid_key,
@@ -412,8 +442,8 @@ class MonitorDaemon:
                     message="pane or AI CLI exited",
                 )
                 if should_notify_transition(old_status, "exited"):
-                    self.notifier.notify(
-                        existing,
+                    notifications[pid_key] = dict(
+                        pane=existing,
                         event_status="exited",
                         old_status=old_status,
                         duration_sec=(now - old_since),
@@ -421,55 +451,21 @@ class MonitorDaemon:
                     )
 
         if dirty_panes:
-            if hasattr(self.store, "upsert_panes_batch"):
-                self.store.upsert_panes_batch(dirty_panes)
-            else:
-                for rec in dirty_panes:
-                    self.store.upsert_pane(rec)
-        if state_changed and self.web_server is not None and hasattr(self.web_server, "notify_state_change"):
-            try:
+            applied = self.store.upsert_panes_batch(dirty_panes, events)
+            for key, notification in notifications.items():
+                if key in applied:
+                    self.notifier.notify(**notification)
+            changed_keys = [k for k in changed_keys if k.split("::", 1)[1] in applied]
+            if changed_keys and self.web_server:
                 self.web_server.notify_state_change(changed_keys=changed_keys)
-            except TypeError:
-                self.web_server.notify_state_change()
 
         self._dispatch_queue()
         self._maybe_prune_storage(now)
         return len(seen_ids)
 
     def _dispatch_queue(self) -> None:
-        pending = self.store.list_queue(status="pending", limit=40)
-        dispatched_panes: Set[str] = set()
-        for item in pending:
-            pane = self.store.find_pane(item["target"])
-            if not pane or not pane.get("alive", 1):
-                self.store.update_queue_item(int(item["id"]), "failed", "pane gone")
-                continue
-            pid_key = str(pane["pane_id"])
-            if pid_key in dispatched_panes:
-                continue
-            if pane["status"] in ("idle", "done", "waiting_input") or item.get("force"):
-                ok, msg = tmux_ctl.send_text_safe(pid_key, item["text"], enter=True)
-                self.store.update_queue_item(
-                    int(item["id"]), "sent" if ok else "failed", msg
-                )
-                dispatched_panes.add(pid_key)
-                self.store.add_event(
-                    kind="queue_sent" if ok else "queue_failed",
-                    session=pane["session"],
-                    pane_id=pid_key,
-                    tool=pane["tool"],
-                    old_status=pane["status"],
-                    new_status="running" if ok else pane["status"],
-                    source="queue",
-                    message="auto-sent #{}: {}".format(item["id"], str(item["text"])[:120]),
-                )
-                if ok:
-                    now = time.time()
-                    pane["prev_status"] = pane["status"]
-                    pane["status"] = "running"
-                    pane["status_since"] = now
-                    pane["last_change_at"] = now
-                    self.store.upsert_pane(pane)
+        queue = self.router.queue if hasattr(self, "router") else CommandService(self.cfg, self.store).queue
+        queue.dispatch()
 
     def run_forever(self) -> None:
         pid_path = get_pid_path()
@@ -479,6 +475,8 @@ class MonitorDaemon:
         signal.signal(signal.SIGTERM, self.request_stop)
         signal.signal(signal.SIGINT, self.request_stop)
 
+        self.store.recover_queue()
+        self.router.queue.start()
         self.unix_server.start()
         if self.http_server:
             self.http_server.start()
@@ -503,6 +501,7 @@ class MonitorDaemon:
         finally:
             logger.info("ai-panel daemon shutting down")
             self.unix_server.stop()
+            self.router.queue.stop()
             if self.http_server:
                 self.http_server.stop()
             if self.web_server:

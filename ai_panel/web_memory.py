@@ -2,9 +2,15 @@
 
 import json
 import os
+import time
 from typing import Any, Dict
 
 from . import memory, memory_extract
+
+
+def _remote_project(app, node, cwd):
+    result = app.hub.call_node(node, "memory_project", {"cwd": cwd}, timeout_sec=4.0)
+    return (result.get("project_key") or "") if result.get("ok") else ""
 
 
 def get(self, app, path, qs):
@@ -42,6 +48,8 @@ def get(self, app, path, qs):
             lim_val = int(qs.get("limit", ["20" if not q_val else "5"])[0])
         except ValueError:
             lim_val = 5
+        if not is_bearer and cwd_val and node_val != "local" and scope_val == "current" and not pk_val:
+            pk_val = _remote_project(app, node_val, cwd_val)
         res = app.memory.search(
             mem_user,
             query=q_val,
@@ -65,8 +73,19 @@ def get(self, app, path, qs):
         if not node_val and not is_bearer:
             node_val = "local"
         ids_list = [x.strip() for x in ids_raw.split(",") if x.strip()]
-        res = app.memory.get_by_ids(mem_user, ids_list, is_bearer=is_bearer, node_id=node_val)
+        res = app.memory.get_by_ids(
+            mem_user, ids_list, is_bearer=is_bearer, node_id=node_val,
+            project_key=qs.get("project_key", [""])[0], scope_filter=qs.get("scope", [""])[0],
+            cwd=qs.get("cwd", [""])[0])
         self._send_json(200, res)
+        return
+
+    if path == "/api/memories/history":
+        if is_bearer:
+            self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
+            return
+        items = app.store.memory_history(qs.get("id", [""])[0], mem_user)
+        self._send_json(200, {"ok": True, "items": items})
         return
 
     if path == "/api/memories/snapshot":
@@ -180,6 +199,12 @@ def post(self, app, path):
         self._send_json(400, {"ok": False, "error": "invalid json"})
         return
 
+    if (not is_bearer and path in ("/api/memories", "/api/memories/update")
+            and data.get("scope") == "project" and not data.get("scope_key")
+            and data.get("cwd") and data.get("node_id", "local") != "local"):
+        data["scope_key"] = _remote_project(app, data["node_id"], data["cwd"])
+        data["run_git"] = False
+
     if path == "/api/memories":
         actor = (
             "agent:{}:{}".format(
@@ -244,6 +269,7 @@ def post(self, app, path):
             _sv_cfg(raw_cfg, cfg_p)
         except Exception:
             pass
+        app.memory._bump_rev()
         self._send_json(200, {"ok": True, "project_aliases": dict(app.memory.aliases)})
         return
 
@@ -251,8 +277,17 @@ def post(self, app, path):
         if is_bearer:
             self._send_json(403, {"ok": False, "error": "forbidden for agent token"})
             return
-        app.memory.record_hit(str(data.get("id") or ""))
+        item = app.store.get_memory(str(data.get("id") or ""), mem_user)
+        if not item or item["status"] != "active" or memory.is_expired(item, time.time()):
+            self._send_json(404, {"ok": False, "error": "记忆不可用"})
+            return
+        app.memory.record_hit(item["id"])
         self._send_json(200, {"ok": True})
+        return
+
+    if path == "/api/memories/feedback":
+        code, res = app.memory.feedback(mem_user, str(data.get("id") or ""), data.get("event"), is_bearer, data)
+        self._send_json(code, res)
         return
 
     if path == "/api/memories/flag_stale":
@@ -268,6 +303,7 @@ def post(self, app, path):
             mem_user,
             str(data.get("id") or ""),
             reason=str(data.get("reason") or ""),
+            context=data if is_bearer else None,
             actor=actor,
         )
         self._send_json(code, res)
@@ -330,6 +366,7 @@ def post(self, app, path):
             msgs,
             cwd=cwd_e,
             node_id=node_e,
+            project_key=(_remote_project(app, node_e, cwd_e) if node_e != "local" and cwd_e else ""),
             tool=tool_e,
             session=target_e,
             source_file=str((tr_res or {}).get("source_file") or ""),

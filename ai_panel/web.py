@@ -1229,6 +1229,8 @@ class WebConsoleServer:
                 self._send_json(404, {"ok": False, "error": "not found"})
 
         class ReusableServer(ThreadingHTTPServer):
+            # Absorb bursts of fresh connections from simultaneous page loads.
+            request_queue_size = max(64, ThreadingHTTPServer.request_queue_size)
             allow_reuse_address = True
             daemon_threads = True
 

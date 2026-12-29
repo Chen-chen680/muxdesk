@@ -12,6 +12,50 @@ from ai_panel.daemon import MonitorDaemon
 from ai_panel.web import hash_password
 
 
+def delayed_send(page):
+    # Keep the real submission / draft / DOM paths. Hold the HTTP response so
+    # that editing and selection changes deterministically precede the ACK.
+    held = []
+    page.route("**/api/command", lambda route: held.append(route))
+    text = page.locator("#sendText")
+    for key in ("remote::%1", "local::%1"):
+        page.evaluate("""() => {
+            selectPane('local::%1');
+            const el = document.querySelector('#queueSend');
+            el.checked = false;
+            changeSendMode(el);
+            getCurPendingImgs().push({id:'old', path:'old.png', status:'ready'});
+        }""")
+        text.fill("submitted")
+        with page.expect_request("**/api/command"):
+            page.evaluate("() => { window.sending = sendPrompt(); }")
+        if key != "local::%1":
+            page.evaluate("k => selectPane(k)", key)
+        text.fill("new draft")
+        text.evaluate("""el => {
+            getCurPendingImgs().push({id:'new', path:'new.png', status:'ready'});
+            renderImgAttachStrip();
+            el.focus();
+            el.setSelectionRange(2, 5, 'backward');
+        }""")
+        route, = held
+        held.clear()
+        assert "old.png" in route.request.post_data and "submitted" in route.request.post_data
+        route.fulfill(json={"ok": True})
+        page.evaluate("window.sending")
+        assert text.evaluate("""el => [selectedKey, el.value, document.activeElement === el,
+            el.selectionStart, el.selectionEnd, el.selectionDirection, getCurPendingImgs().map(x=>x.id)]
+            """) == [key, "new draft", True, 2, 5, "backward", ["new"]]
+        assert page.locator("#imgAttachStrip .img-chip").count() == 1
+        other = "local::%1" if key == "remote::%1" else "remote::%1"
+        page.evaluate("k => selectPane(k)", other)
+        if other == "local::%1":
+            assert text.input_value() == "" and page.evaluate("getCurPendingImgs().length") == 0
+        page.evaluate("k => selectPane(k)", key)
+        assert text.input_value() == "new draft"
+        assert page.evaluate("getCurPendingImgs().map(x=>x.id)") == ["new"]
+
+
 def exercise(web, daemon, inject):
     base = "http://127.0.0.1:%d" % web._server.server_address[1]
     errors, sends = [], []
@@ -38,6 +82,15 @@ def exercise(web, daemon, inject):
             assert page.locator("#sendText").input_value() == "draft " + key
         assert not sends and not daemon.store.list_queue()
         inject.assert_not_called()
+        web.memory.create(web.username, dict(title="构建指南", content="use local build.sh", scope="global"))
+        page.locator("#sendText").fill("请构建")
+        suggestion = page.locator("#memSuggestions button").first
+        suggestion.wait_for(timeout=5000)
+        assert page.locator("#sendText").input_value() == "请构建"
+        suggestion.click()
+        assert "use local build.sh" in page.locator("#sendText").input_value()
+        assert not sends and not daemon.store.list_queue()
+        inject.assert_not_called()
         assert page.evaluate("typeof startKuEditor") == "undefined"
         page.evaluate("openTasks()")
         page.locator("#taskNew summary").click()
@@ -51,6 +104,8 @@ def exercise(web, daemon, inject):
         page.evaluate("closeModals()")
         assert page.evaluate("Promise.all(Object.keys(featureVersions).map(loadFeature)).then(a=>a.every(Boolean))")
         assert page.evaluate("typeof startKuEditor === 'function' && typeof mountDataViewer === 'function'")
+        delayed_send(page)
+        inject.assert_not_called()
         assert not errors, errors
         browser.close()
 

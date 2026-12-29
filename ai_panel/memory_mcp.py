@@ -8,11 +8,21 @@ Protocol invariants:
   2) ``memory_get``: fetch full bodies for IDs returned by ``memory_search(mode="index")``.
   3) ``memory_propose``: saves reusable cross-session memories (auto-activates by default when Hub ``require_approval=False``).
   4) ``memory_flag_stale``: marks an outdated/conflicting memory without deleting it.
+  5) memory_feedback: record explicit adoption or verification.
 """
 
 import json
+import os
 import sys
+import time
+import urllib.error
+import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, TextIO
+
+from .memory_recall import (
+    _BM25Index, format_context_block, memory_details, normalize_project_key,
+    rank_memories, resolve_snapshot_alias,
+)
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
@@ -21,12 +31,13 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         "name": "memory_search",
         "description": (
             "Search MuxDesk cross-agent long-term memories (gotchas, node quirks, preferences, decisions) "
-            "across projects and machines. Uses strict relevance filtering to avoid noisy context. "
+            "in this project, directory, node and global scope. Set cross_project=true only for external examples. "
             "Use mode='index' for cheap 1-line summaries, then call memory_get(ids) for full details."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "cross_project": {"type": "boolean", "default": False},
                 "query": {"type": "string", "description": "Specific search keywords or problem summary"},
                 "cwd": {"type": "string", "description": "Optional working directory for project scope matching"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
@@ -41,7 +52,9 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "ids": {"type": "array", "items": {"type": "string"}, "description": "Up to 10 memory IDs"},
+                "cwd": {"type": "string", "description": "Use the same cwd as the search"},
+                "cross_project": {"type": "boolean", "default": False},
+                "ids": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "string"}, "description": "Up to 10 memory IDs"},
             },
             "required": ["ids"],
         },
@@ -61,9 +74,10 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "scope": {"type": "string", "enum": ["global", "project", "node"], "default": "project"},
                 "kind": {
                     "type": "string",
-                    "enum": ["gotcha", "preference", "decision", "fact", "procedure"],
+                    "enum": ["gotcha", "preference", "decision", "fact", "procedure", "incident"],
                     "default": "gotcha",
                 },
+                "ttl_days": {"type": "number", "minimum": 0, "description": "Hard expiry in days, 0 means no expiry. Incident default 7."},
                 "tags": {"type": "string", "description": "Optional comma-separated bilingual keywords"},
                 "cwd": {"type": "string", "description": "Optional working directory for project normalization and readable label"},
                 "evidence": {"type": "string", "description": "Brief factual proof (command output, error snippet, or file/line anchor) verifying this lesson"},
@@ -74,12 +88,25 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "memory_feedback",
+        "description": "Report adopted when a memory was actually used, verified only after confirming with a live check. Never report a mere search hit.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"}, "event": {"type": "string", "enum": ["adopted", "verified"]},
+                "cwd": {"type": "string"}, "cross_project": {"type": "boolean", "default": False},
+            },
+            "required": ["id", "event"],
+        },
+    },
+    {
         "name": "memory_flag_stale",
         "description": "Flag a recalled memory as outdated or conflicting with live code/commands (does not delete it).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string", "description": "Memory ID to flag"},
+                "cwd": {"type": "string"}, "cross_project": {"type": "boolean", "default": False},
                 "reason": {"type": "string", "description": "Brief factual discrepancy observed"},
             },
             "required": ["id"],
@@ -100,9 +127,10 @@ def handle_mcp_request(
     msg: Dict[str, Any],
     search_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
-    version: str = "0.3.39",
+    version: str = "0.3.41",
     get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    feedback_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Handle one parsed JSON-RPC 2.0 request dict; return None for notifications."""
     if not isinstance(msg, dict):
@@ -191,14 +219,24 @@ def handle_mcp_request(
 
         if name == "memory_get":
             ids = args.get("ids") if isinstance(args.get("ids"), list) else []
-            if not ids or get_fn is None:
-                return _jrpc_ok(req_id, {"content": [{"type": "text", "text": "Error: ids list required"}], "isError": True})
+            if not 1 <= len(ids) <= 10 or get_fn is None:
+                return _jrpc_ok(req_id, {"content": [{"type": "text", "text": "Error: 1-10 IDs required"}], "isError": True})
             try:
                 res = get_fn(args)
             except Exception as exc:
                 return _jrpc_ok(req_id, {"content": [{"type": "text", "text": "Error: {}".format(exc)}], "isError": True})
-            txt = str(res.get("context_block") or "").strip() or "No matching memories found."
+            txt = str(res.get("context_block") or res.get("error") or "").strip() or "No matching memories found."
             return _jrpc_ok(req_id, {"content": [{"type": "text", "text": txt}], "isError": not bool(res.get("ok", True))})
+
+        if name == "memory_feedback":
+            if not args.get("id") or args.get("event") not in ("adopted", "verified") or not feedback_fn:
+                return _jrpc_err(req_id, -32602, "id and valid event required")
+            try:
+                res = feedback_fn(args)
+            except Exception as exc:
+                res = {"error": str(exc)}
+            txt = "Feedback recorded." if res.get("ok") else "Error: " + str(res.get("error") or "failed")
+            return _jrpc_ok(req_id, {"content": [{"type": "text", "text": txt}], "isError": not res.get("ok")})
 
         if name == "memory_flag_stale":
             mid = str(args.get("id") or "").strip()
@@ -229,9 +267,10 @@ def serve_mcp_stdio(
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     in_stream: Optional[TextIO] = None,
     out_stream: Optional[TextIO] = None,
-    version: str = "0.3.39",
+    version: str = "0.3.41",
     get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    feedback_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> int:
     """Run line-delimited JSON-RPC 2.0 MCP loop until EOF."""
     inp = in_stream if in_stream is not None else sys.stdin
@@ -245,8 +284,80 @@ def serve_mcp_stdio(
         except ValueError:
             resp = _jrpc_err(None, -32700, "Parse error")
         else:
-            resp = handle_mcp_request(msg, search_fn, propose_fn, version=version, get_fn=get_fn, flag_stale_fn=flag_stale_fn)
+            resp = handle_mcp_request(msg, search_fn, propose_fn, version=version, get_fn=get_fn, flag_stale_fn=flag_stale_fn, feedback_fn=feedback_fn)
         if resp is not None:
             out.write(json.dumps(resp, ensure_ascii=False) + "\n")
             out.flush()
     return 0
+
+def offline_memory(snapshot, params):
+    """Return read-only search or detail results for the requested node."""
+    nid = params["node"]
+    if snapshot.get("node_id") != nid:
+        return {"ok": True, "items": [], "context_block": "", "offline": True}
+    pk = resolve_snapshot_alias(snapshot, params.get("cwd")) or params["project_key"]
+    docs = snapshot.get("items") or []
+    now = time.time()
+    if "ids" in params:
+        items = memory_details(docs, params["ids"].split(","), pk, nid, params["scope"] == "all", now)
+        mode = "full"
+    else:
+        items = rank_memories(docs, _BM25Index(docs), params["q"], pk, nid, params["scope"],
+                              "", True, params["limit"], now)
+        mode = params["mode"]
+    return {"ok": True, "offline": True, "project_matched": bool(pk and not pk.startswith("node:")), "items": items,
+            "context_block": format_context_block(items, mode=mode)}
+
+
+def memory_request(http, action, args, default_cwd, node, snapshot_path=None):
+    """Shared CLI/MCP request construction for the installed and standalone clients."""
+    cwd = os.path.realpath(args.get("cwd") or default_cwd)
+    pk, _ = normalize_project_key(cwd, node)
+    params = {"cwd": cwd, "node": node, "project_key": (args.get("project_key") or pk)[:180],
+              "scope": "all" if args.get("cross_project") is True else "current"}
+    if action in ("search", "get"):
+        path = "/api/memories"
+        if action == "search":
+            params.update(q=str(args.get("query") or "").strip(), limit=max(1, min(50, int(args.get("limit") or 5))),
+                          mode="index" if args.get("mode") == "index" else "auto", record_hit="1")
+            if not params["q"]:
+                return {"ok": False, "error": "query is required"}
+        else:
+            path += "/get"
+            params["ids"] = ",".join(str(x).strip() for x in args["ids"][:10] if str(x).strip())
+        try:
+            return http("GET", path + "?" + urllib.parse.urlencode(params))
+        except urllib.error.HTTPError:
+            raise
+        except OSError:
+            if not snapshot_path or not os.path.isfile(snapshot_path):
+                raise
+            with open(snapshot_path, encoding="utf-8") as f:
+                return offline_memory(json.load(f), params)
+
+    if action == "propose":
+        scope = args.get("scope") or "project"
+        data = {k: args[k] for k in ("content", "title", "kind", "tags", "evidence", "valid_when",
+                                      "replaces_id", "ttl_days") if k in args}
+        data.update(scope=scope, scope_key=pk if scope == "project" else "", node_id=node,
+                    cwd=cwd, tool="mcp", run_git=False)
+        return http("POST", "/api/memories", data)
+    data = dict(params, id=args["id"], node_id=node, tool="mcp")
+    if action == "feedback":
+        data["event"] = args["event"]
+    else:
+        data["reason"] = args.get("reason", "")
+    return http("POST", "/api/memories/" + action, data)
+
+
+def serve_memory_client(http, cwd, node, version, snapshot_path=None):
+    def callback(action):
+        def call(args):
+            if action == "search":
+                args = dict(args, limit=min(int(args.get("limit") or 5), 10))
+            return memory_request(http, action, args, cwd, node, snapshot_path)
+        return call
+
+    return serve_mcp_stdio(callback("search"), callback("propose"), version=version,
+                           get_fn=callback("get"), flag_stale_fn=callback("flag_stale"),
+                           feedback_fn=callback("feedback"))

@@ -60,6 +60,57 @@ class DeliveryTests(unittest.TestCase):
                         "X-Requested-With": "ai-panel", "Content-Type": "application/json"}
         return web
 
+    def test_concurrent_short_connections(self):
+        web = self.server()
+        self.assertGreaterEqual(web._server.request_queue_size, 64)
+        barrier = threading.Barrier(16)
+
+        def health(_):
+            barrier.wait(timeout=10)
+            with self.opener.open(self.url + "/health", timeout=5) as resp:
+                resp.read()
+                return resp.status
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            self.assertEqual(list(pool.map(health, range(16))), [200] * 16)
+
+    def test_memory_http_client_scope_history_and_feedback(self):
+        from ai_panel.memory_mcp import memory_request
+        web = self.server()
+        cwd = self.pane["cwd"]
+        web.memory.aliases[cwd] = "client"
+
+        def client(action, **args):
+            def http(method, path, data=None):
+                return a2a.a2a_http_call(self.url, web.agent_token, method, path, data, timeout=4)
+            return memory_request(http, action, args, cwd, "remote")
+
+        created = client("propose", title="工具配置", content="构建工具的 sqlite 驱动需开启批处理", evidence="sqlite 3.7")
+        self.assertTrue(created["ok"], created)
+        item = created["item"]
+        mid = item["id"]
+        self.assertEqual(item["scope_key"], "alias:client")
+        self.assertIn(mid, client("search", query="sqlite")["context_block"])
+        self.assertIn("sqlite 3.7", client("get", ids=[mid])["context_block"])
+        self.assertFalse(client("get", ids=[mid], cwd="/unrelated-example-dir")["items"])
+        self.assertFalse(client("feedback", id=mid, event="adopted", cwd="/unrelated-example-dir")["ok"])
+        self.assertTrue(client("feedback", id=mid, event="verified")["ok"])
+        self.assertEqual(self.store.get_memory(mid)["verified_count"], 1)
+        url = "/api/memories/history?id=" + mid
+        self.assertFalse(a2a.a2a_http_call(self.url, web.agent_token, "GET", url)["ok"])
+        body = json.dumps(dict(id=mid, title="新标题")).encode()
+        req = urllib.request.Request(self.url + "/api/memories/update", data=body, headers=self.headers)
+        with self.opener.open(req, timeout=4) as response:
+            self.assertTrue(json.loads(response.read())["ok"])
+        req = urllib.request.Request(self.url + url, headers=self.headers)
+        with self.opener.open(req, timeout=4) as response:
+            self.assertEqual(json.loads(response.read())["items"][0]["title"], item["title"])
+        with patch.object(web.hub, "call_node", return_value=dict(ok=True, project_key="alias:client")):
+            req = urllib.request.Request(self.url + "/api/memories?scope=current&node=remote&cwd=/repo&q=sqlite",
+                                         headers=self.headers)
+            with self.opener.open(req, timeout=4) as response:
+                self.assertEqual(json.loads(response.read())["items"][0]["id"], mid)
+
     def test_old_web_drafts_cannot_reach_local_or_remote(self):
         web = self.server()
         with patch.object(web.hub, "call_node", return_value={"ok": True}) as rpc:
@@ -344,6 +395,10 @@ class DeliveryTests(unittest.TestCase):
     def test_four_cli_profiles_and_stale_agent(self):
         from ai_panel import agent_shared, detector
         self.assertEqual(agent_shared.CLI_PROFILES, ai_panel_agent.CLI_PROFILES)
+        native = "/home/user/.local/share/claude/versions/2.1.334"
+        self.assertEqual(detector.detect_tool("2.1.334", "", [(1, "2.1.334", native)]), "claude")
+        self.assertEqual(ai_panel_agent.detect_tool(1, "2.1.334", "", {1: ("2.1.334", native)}, {}), "claude")
+        self.assertIsNone(detector.detect_tool("bash", "", [(1, "bash", "bash -c " + native)]))
         for cmd, tool, transcript in [("ducc","claude",True), ("codex","codex",True),
                                       ("agy","agy",True), ("cursor-agent","agent",False)]:
             self.assertEqual(detector.detect_tool(cmd, "", []), tool)

@@ -67,6 +67,10 @@ If you run multiple AI coding agents inside `tmux` panes, you know the pain:
 
 ---
 
+## Cross-agent memory
+
+Search the current project and directory, node-wide notes and global guidance with `muxdesk memory search "build"`. Add `--cross-project` for labelled examples from other projects. The Web memory panel lets you compare similar proposals, restore earlier content and review usage. See the [Memory V2 guide and verification plan (Chinese)](docs/MEMORY_V2.zh-CN.md).
+
 ## Quick Start
 
 ### Requirements

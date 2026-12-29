@@ -157,6 +157,19 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE INDEX IF NOT EXISTS idx_mem_scope_status ON memories(username, scope, scope_key, status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mem_hash ON memories(content_hash);
 
+CREATE TABLE IF NOT EXISTS memory_history (
+    memory_id TEXT NOT NULL,
+    username TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    record_json TEXT NOT NULL,
+    PRIMARY KEY(memory_id, username, version)
+);
+
+CREATE TRIGGER IF NOT EXISTS delete_memory_history AFTER DELETE ON memories
+BEGIN
+    DELETE FROM memory_history WHERE memory_id = OLD.id AND username = OLD.username;
+END;
+
 CREATE TABLE IF NOT EXISTS session_index (
     id TEXT PRIMARY KEY,
     node_id TEXT NOT NULL,
@@ -175,7 +188,7 @@ CREATE INDEX IF NOT EXISTS idx_sidx_proj ON session_index(project_key, file_mtim
 CREATE INDEX IF NOT EXISTS idx_sidx_mtime ON session_index(file_mtime DESC);
 """
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def pane_instance(pane):
@@ -224,6 +237,11 @@ class StateStore:
                 ("last_verified_at", "REAL NOT NULL DEFAULT 0"),
                 ("source_ref_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("expires_at", "REAL"),
+                ("view_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("read_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("adopted_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("verified_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("flagged_count", "INTEGER NOT NULL DEFAULT 0"),
             ]
             for col_name, col_def in additions:
                 if col_name not in mem_cols:
@@ -471,12 +489,6 @@ class StateStore:
         with self._lock:
             return {row[0] for row in self._conn.execute(
                 "SELECT target_key FROM mutes WHERE until_ts IS NULL OR until_ts > ?", (time.time(),))}
-
-    def set_stale_flags(self, mem_id, username, status, ref, actor, now):
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE memories SET status=?,source_ref_json=?,updated_by=?,updated_at=? WHERE id=? AND username=?",
-                (status, json.dumps(ref, ensure_ascii=False), actor, now, mem_id, username))
 
     def is_muted(self, session: str, pane_id: str = "") -> bool:
         now = time.time()
@@ -895,22 +907,47 @@ class StateStore:
                 ).fetchall()
             return [self._row_to_memory(r) for r in rows]
 
+    def memory_feedback(self, mem_id, username, version, event, now):
+        """Record feedback without invalidating an open editor's content version."""
+        if event not in ("verified", "adopted"):
+            return False
+        fields = "adopted_count=adopted_count+1"
+        values = []
+        if event == "verified":
+            fields = "verified_count=verified_count+1, last_verified_at=?"
+            values.append(now)
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                "UPDATE memories SET " + fields + " WHERE id=? AND username=? AND version=? "
+                "AND status='active' AND (expires_at IS NULL OR expires_at>?)",
+                values + [mem_id, username, version, now])
+            return result.rowcount == 1
+
+    def memory_candidates(self, username, scope, key):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM memories WHERE username=? AND scope=? AND scope_key=? "
+                "AND status IN ('active','pending') ORDER BY updated_at DESC LIMIT 500",
+                (username, scope, key))
+            return [self._row_to_memory(row) for row in rows]
+
     def count_pending_memories(
         self, username: str, scope: str = "", scope_key: str = ""
     ) -> Tuple[int, int]:
         """Return (scope_pending_count, global_pending_count)."""
         with self._lock:
+            now = time.time()
             g_row = self._conn.execute(
-                "SELECT COUNT(*) AS cnt FROM memories WHERE username = ? AND status = 'pending'",
-                (username,),
+                "SELECT COUNT(*) AS cnt FROM memories WHERE username = ? AND status = 'pending' "
+                "AND (expires_at IS NULL OR expires_at > ?)", (username, now),
             ).fetchone()
             g_cnt = int(g_row["cnt"]) if g_row else 0
             s_cnt = g_cnt
             if scope:
                 s_row = self._conn.execute(
                     "SELECT COUNT(*) AS cnt FROM memories "
-                    "WHERE username = ? AND status = 'pending' AND scope = ? AND scope_key = ?",
-                    (username, scope, scope_key),
+                    "WHERE username = ? AND status = 'pending' AND scope = ? AND scope_key = ? "
+                    "AND (expires_at IS NULL OR expires_at > ?)", (username, scope, scope_key, now),
                 ).fetchone()
                 s_cnt = int(s_row["cnt"]) if s_row else 0
             return s_cnt, g_cnt
@@ -922,15 +959,52 @@ class StateStore:
         ph = ",".join("?" for _ in st_list)
         params: List[Any] = [username, content_hash] + list(st_list)
         with self._lock:
+            expiry = ""
+            if "archived" not in st_list:
+                expiry = " AND (expires_at IS NULL OR expires_at > ?)"
+                params.append(time.time())
             row = self._conn.execute(
                 "SELECT * FROM memories WHERE username = ? AND content_hash = ? "
-                "AND status IN ({}) LIMIT 1".format(ph),
+                "AND status IN ({}){} LIMIT 1".format(ph, expiry),
                 params,
             ).fetchone()
             return self._row_to_memory(row) if row else None
 
-    def insert_memory(self, rec: Dict[str, Any]) -> Dict[str, Any]:
+    def memory_history(self, mem_id, username, version=None):
         with self._lock:
+            sql = "SELECT record_json FROM memory_history WHERE memory_id=? AND username=?"
+            args = [mem_id, username]
+            if version is not None:
+                sql += " AND version=?"
+                args.append(version)
+            rows = self._conn.execute(sql + " ORDER BY version DESC LIMIT 30", args)
+            return [json.loads(row[0]) for row in rows]
+
+    def _save_memory_version(self, mem_id, username, version):
+        item = self.get_memory(mem_id, username)
+        if not item or item["version"] != version:
+            return False
+        self._conn.execute(
+            "INSERT INTO memory_history(memory_id, username, version, record_json) VALUES(?,?,?,?)",
+            (mem_id, username, version, json.dumps(item, ensure_ascii=False)))
+        return True
+
+    def _supersede(self, old, new_id, actor, now):
+        if not self._save_memory_version(old["id"], old["username"], old["version"]):
+            return False
+        cur = self._conn.execute(
+            "UPDATE memories SET status='archived', superseded_by=?, updated_by=?, updated_at=?, "
+            "version=version+1 WHERE id=? AND username=? AND version=? AND status IN ('active','pending')",
+            (new_id, actor, now, old["id"], old["username"], old["version"]))
+        return cur.rowcount == 1
+
+    def insert_memory(self, rec: Dict[str, Any], supersede=None) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn:
+            if supersede:
+                self._conn.execute("BEGIN IMMEDIATE")
+                if not self._supersede(supersede, rec["id"], rec["updated_by"], rec["updated_at"]):
+                    self._conn.rollback()
+                    return None
             self._conn.execute(
                 "INSERT INTO memories ("
                 "id, username, scope, scope_key, kind, title, content, tags_json, "
@@ -964,11 +1038,10 @@ class StateStore:
                     rec.get("expires_at"),
                 ),
             )
-            self._conn.commit()
-        return self.get_memory(rec["id"], rec["username"]) or rec
+            return self.get_memory(rec["id"], rec["username"]) or rec
 
     def update_memory_cas(
-        self, mem_id: str, username: str, expected_version: int, fields: Dict[str, Any]
+        self, mem_id: str, username: str, expected_version: int, fields: Dict[str, Any], supersede=None, event=""
     ) -> Optional[Dict[str, Any]]:
         """Optimistic-lock conditional UPDATE. Returns None if version mismatched."""
         allowed = {
@@ -982,18 +1055,27 @@ class StateStore:
             if k in allowed:
                 sets.append("{} = ?".format(k))
                 vals.append(v)
+        if event in ("verified", "flagged"):
+            sets.append("{0}_count = {0}_count + 1".format(event))
         sets.append("version = version + 1")
         sql = "UPDATE memories SET {} WHERE id = ? AND username = ? AND version = ?".format(
             ", ".join(sets)
         )
         vals.extend([mem_id, username, int(expected_version)])
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if supersede and not self._supersede(supersede, mem_id, fields["updated_by"], fields["updated_at"]):
+                self._conn.rollback()
+                return None
+            if not event and not self._save_memory_version(
+                    mem_id, username, expected_version):
+                self._conn.rollback()
+                return None
             cur = self._conn.execute(sql, vals)
             if (cur.rowcount or 0) != 1:
                 self._conn.rollback()
                 return None
-            self._conn.commit()
-        return self.get_memory(mem_id, username)
+            return self.get_memory(mem_id, username)
 
     def delete_memory(self, mem_id: str, username: str) -> bool:
         with self._lock:
@@ -1009,15 +1091,15 @@ class StateStore:
         if not deltas:
             return 0
         rows = [
-            (int(v["count"]), float(v["ts"]), float(v["ts"]), mid)
+            (v["count"], v["count"], v.get("read", 0), float(v["ts"]), float(v["ts"]), mid)
             for mid, v in deltas.items()
-            if int(v.get("count", 0)) > 0
+            if v.get("count") or v.get("read")
         ]
         if not rows:
             return 0
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.executemany(
-                "UPDATE memories SET hit_count = hit_count + ?, "
+                "UPDATE memories SET hit_count = hit_count + ?, view_count=view_count+?, read_count=read_count+?, "
                 "last_used_at = CASE WHEN last_used_at < ? THEN ? ELSE last_used_at END "
                 "WHERE id = ?",
                 rows,
@@ -1033,14 +1115,14 @@ class StateStore:
             if pending_days > 0:
                 p_cut = now - (float(pending_days) * 86400.0)
                 c1 = self._conn.execute(
-                    "UPDATE memories SET status = 'archived', updated_at = ? "
+                    "UPDATE memories SET status = 'archived', version=version+1, updated_at = ? "
                     "WHERE status = 'pending' AND updated_at < ?",
                     (now, p_cut),
                 )
                 stats["archived_pending"] = max(0, c1.rowcount or 0)
             c2 = self._conn.execute(
-                "UPDATE memories SET status = 'archived', updated_at = ? "
-                "WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?",
+                "UPDATE memories SET status = 'archived', version=version+1, updated_at = ? "
+                "WHERE status IN ('active','pending') AND expires_at IS NOT NULL AND expires_at <= ?",
                 (now, now),
             )
             stats["archived_expired"] = max(0, c2.rowcount or 0)

@@ -33,11 +33,20 @@ def main() -> int:
     start = source.index("# BEGIN GENERATED INPUT") + len("# BEGIN GENERATED INPUT")
     end = source.index("# END GENERATED INPUT", start)
     expected = source[:start] + "\n" + shared[shared.index("def inject_input("):] + source[end:]
+    # The remote script must remain runnable with no ai_panel installation.
+    recall = (root / "ai_panel/memory_recall.py").read_text(encoding="utf-8")
+    mcp = (root / "ai_panel/memory_mcp.py").read_text(encoding="utf-8")
+    shared_memory = ("from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple\n"
+                     "from urllib.parse import urlparse\n\n" + recall[recall.index("VALID_SCOPES ="):]
+                     + "\n\n" + mcp[mcp.index("DEFAULT_PROTOCOL_VERSION ="):])
+    start = expected.index("# BEGIN GENERATED MEMORY") + len("# BEGIN GENERATED MEMORY")
+    end = expected.index("# END GENERATED MEMORY", start)
+    expected = expected[:start] + "\n" + shared_memory + expected[end:]
     if source != expected:
         if "--write" in sys.argv:
             target.write_text(expected, encoding="utf-8")
         else:
-            errors.append("Agent input drift: run python3 scripts/sync_agent_shared.py --write")
+            errors.append("Agent shared code drift: run python3 scripts/sync_agent_shared.py --write")
 
     _compare_list(
         "WAITING_PATTERNS",

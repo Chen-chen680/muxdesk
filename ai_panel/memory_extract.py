@@ -229,8 +229,9 @@ def distill_messages(
     engine: str = "auto",
     dry_run: bool = False,
     runner_fn: Optional[Callable[[str, str], Tuple[bool, str, str]]] = None,
+    project_key: str = "",
 ) -> Tuple[int, Dict[str, Any]]:
-    """Extract candidates from transcript messages and store strictly as ``pending``."""
+    """Extract candidates from transcript messages and apply the same review rules as Agent proposals."""
     digest, kept_msgs = build_digest_from_messages(messages, max_chars=MAX_DIGEST_CHARS)
     if kept_msgs < 2 or len(digest) < 40:
         return 400, {"ok": False, "error": "会话有效对话轮次过少，无法提炼记忆"}
@@ -262,7 +263,8 @@ def distill_messages(
     for c in cands:
         try:
             title, content, tags = mem_mod.sanitize_memory_fields(c["title"], c["content"], c["tags"])
-            sc, sk, _ = memory_svc._resolve_scope(c["scope"], "", cwd=cwd, node_id=node_id, run_git=(node_id == "local"))
+            key = project_key if c["scope"] == "project" else ""
+            sc, sk, _ = memory_svc._resolve_scope(c["scope"], key, cwd=cwd, node_id=node_id, run_git=(node_id == "local"))
         except ValueError:
             blocked += 1
             continue
@@ -274,12 +276,6 @@ def distill_messages(
         if memory_svc.store.find_memory_by_hash(username, ch, statuses=["active", "pending"]):
             deduped += 1
             continue
-        if memory_svc.require_approval:
-            s_cnt, g_cnt = memory_svc.store.count_pending_memories(username, scope=sc, scope_key=sk)
-            if s_cnt >= mem_mod.PENDING_CAP_PER_SCOPE or g_cnt >= mem_mod.PENDING_CAP_GLOBAL:
-                cap_hit = True
-                break
-        dups = memory_svc.find_similar_candidates(username, sc, sk, title, content)
         sref: Dict[str, Any] = {
             "node_id": node_id,
             "tool": tool,
@@ -288,8 +284,6 @@ def distill_messages(
             "evidence_quote": c.get("evidence_quote") or "",
             "engine": used_engine,
         }
-        if dups:
-            sref["conflict_with"] = dups[0]["id"]
         target_status = "pending" if memory_svc.require_approval else "active"
         if not memory_svc.require_approval and mem_mod.is_volatile_noise(title, content):
             blocked += 1
@@ -315,8 +309,15 @@ def distill_messages(
             is_bearer=False,
             actor="extract:{}".format(used_engine),
         )
-        if code == 200 and res.get("item"):
+        if code == 429:
+            cap_hit = True
+            break
+        if res.get("deduped"):
+            deduped += 1
+        elif code == 200 and res.get("item"):
             created.append(res["item"])
+        else:
+            blocked += 1
     return 200, {
         "ok": True,
         "engine": used_engine,

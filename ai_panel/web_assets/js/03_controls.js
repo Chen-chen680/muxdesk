@@ -1859,6 +1859,7 @@ function buildRecallItems(p) {
 const sendTa = document.getElementById('sendText');
 function autoSizeComposer() {
   if (!sendTa) return;
+  if (typeof memSuggestInput !== 'undefined' && memSuggestInput && sendTa.value !== memSuggestInput) clearMemSuggestions();
   const isMob = window.matchMedia && window.matchMedia('(max-width: 860px)').matches;
   const minH = 44, maxH = isMob ? 120 : 160;
   sendTa.style.height = minH + 'px';

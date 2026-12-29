@@ -3056,7 +3056,7 @@ class TestAnsiSkillsHub(unittest.TestCase):
             db_p = os.path.join(td, "state.db")
             st1 = StateStore(db_p)
             uv = st1._conn.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(int(uv), 4)
+            self.assertEqual(int(uv), 5)
             cfg = json.loads(json.dumps(DEFAULT_CONFIG))
             cfg["notifiers"]["tmux_message"]["enabled"] = False
             cfg["notifiers"]["log_file"]["enabled"] = False
@@ -3291,7 +3291,7 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertEqual(resps[1]["result"], {})
         self.assertEqual(
             {t["name"] for t in resps[2]["result"]["tools"]},
-            {"memory_search", "memory_get", "memory_propose", "memory_flag_stale"},
+            {"memory_search", "memory_get", "memory_propose", "memory_flag_stale", "memory_feedback"},
         )
         self.assertIn('role="reference_only"', resps[3]["result"]["content"][0]["text"])
         self.assertFalse(resps[3]["result"]["isError"])
@@ -3344,10 +3344,10 @@ class TestAnsiSkillsHub(unittest.TestCase):
             self.assertEqual(c_real, 200)
             self.assertEqual(r_real["blocked"], 1)  # PEM key blocked!
             self.assertEqual(len(r_real["created"]), 2)
-            # Default auto-activate (require_approval=False) bumps active memories_rev!
-            self.assertNotEqual(msvc.memories_rev, rev_before)
+            # Global transcript proposals follow the same approval policy as MCP.
+            self.assertEqual(msvc.memories_rev, rev_before)
             first_c = r_real["created"][0]
-            self.assertEqual(first_c["status"], "active")
+            self.assertEqual(first_c["status"], "pending")
             self.assertEqual(first_c["source_kind"], "transcript")
             self.assertEqual(first_c["source_ref"]["evidence_quote"], "SQLite 3.6.20 无 WAL")
             self.assertTrue(first_c["source_ref"].get("conflict_with"))
@@ -3613,6 +3613,10 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 _, m_fresh = req_j(b_op, "POST", "/api/memories", {
                     "title": "redis ttl check v2", "content": "fresh guide to verify redis ttl expiry before replay simulation run", "scope": "global",
                 }, hdrs=bh)
+                # Similar content needs explicit review before freshness can affect ranking.
+                self.assertEqual(m_fresh["item"]["status"], "pending")
+                self.assertEqual(m_fresh["item"]["source_ref"]["conflict_with"], m_strong["item"]["id"])
+                self.assertEqual(srv.memory.update("admin", {"id": m_fresh["item"]["id"], "action": "approve"})[0], 200)
                 _, sr2 = req_j(b_op, "GET", "/api/memories?q=redis+ttl+expiry", hdrs=bh)
                 self.assertGreaterEqual(len(sr2["items"]), 1)
                 self.assertEqual(sr2["items"][0]["id"], m_fresh["item"]["id"])
@@ -3750,6 +3754,8 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 self.assertEqual(c_new["item"]["source_ref"]["replaces_id"], mid1)
                 # Old item stays active until human approves supersede!
                 self.assertEqual(st.get_memory(mid1, "admin")["status"], "active")
+                self.assertEqual(c_new["item"]["status"], "pending")
+                self.assertEqual(srv.memory.update("admin", {"id": mid2, "action": "approve"})[0], 200)
                 _, sr_rep = req_j(b_op, "GET", "/api/memories?q=verify+redis+expiry+replay", hdrs=bh)
                 self.assertEqual(sr_rep["items"][0]["id"], mid2)
                 self.assertIn("已有更新候选", sr_rep["context_block"])

@@ -37,6 +37,11 @@ CLI_PROFILES = {
 def identify_cli(command, title, processes):
     for comm, args in processes:
         cmd, line = (comm or "").lower(), (args or "").lower()
+        # Native Claude launches a version-named executable. Match argv[0]
+        # only, so a command merely mentioning the installation is not a CLI.
+        executable = line.split(None, 1)[0] if line.strip() else ""
+        if "/claude/versions/" in executable and executable.rsplit("/", 1)[-1].startswith(cmd) and cmd[:1].isdigit():
+            return "claude"
         for name, (aliases, hints, _) in CLI_PROFILES.items():
             if cmd in aliases or any(hint in line for hint in hints):
                 return name

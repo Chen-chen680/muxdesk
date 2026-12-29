@@ -50,6 +50,7 @@ jobs:
           python3 -c 'from ai_panel.web_static import BOOT_JS;print(BOOT_JS)' | node --check
           node tests/composer.js
           node tests/stream.js
+          node tests/memory.js
       - name: Browser interactions
         run: |
           python3 -m venv "$RUNNER_TEMP/browser"
@@ -58,11 +59,15 @@ jobs:
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/playwright-browsers"
           python -m playwright install --with-deps chromium
           PYTHONPATH=. python tests/browser_smoke.py
+          command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+          PYTHONPATH=. python tests/browser_load.py
 
   compatibility:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Minimum supported Python
         run: |
           docker run --rm -e AI_PANEL_HOME=/tmp/muxdesk -v "$PWD:/src:ro" -w /src python:3.7 \
@@ -79,3 +84,7 @@ jobs:
         run: |
           docker build -t muxdesk-ci .
           docker run --rm -i muxdesk-ci python - < tests/smoke_install.py
+      - name: Mixed Agent versions, network outage and task handoff
+        run: |
+          git show 94d101abc45886a83cf0f67b3e832cf5cd5233ad:scripts/ai_panel_agent.py > "$RUNNER_TEMP/agent039.py"
+          PYTHONPATH=. python3 tests/mixed_nodes.py "$RUNNER_TEMP/agent039.py"

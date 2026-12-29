@@ -369,6 +369,7 @@
           </div>
           <div class="img-attach-strip" id="imgAttachStrip"></div>
           <div class="paste-strip" id="sendPasteStrip" style="display:none"></div>
+          <div id="memSuggestions" class="mem-suggestions" hidden aria-live="polite"></div>
           <div class="composer-row">
             <button type="button" class="btn mob-quick-btn" id="mobQuickBtn" onclick="openMobQuickSheet()" title="快捷指令与按键">/</button>
             <div class="md-inline-wrap send-md-wrap">
@@ -406,6 +407,7 @@
                 <div class="menu-pop compact-pop" id="compOptsPop" role="menu">
                   <label class="pop-chk-row" title="勾选后暂存在本地，不直接发送给 Agent"><input type="checkbox" id="queueSend" onchange="changeSendMode(this)"> <span>暂存草稿</span></label>
                   <label class="pop-chk-row"><input type="checkbox" id="whenIdle" onchange="changeSendMode(this)"> <span>空闲时发送</span></label>
+                  <label class="pop-chk-row"><input type="checkbox" id="memSuggestEnabled" checked> <span>按开发场景推荐记忆</span></label>
                   <label class="pop-chk-row" title="新输出自动滚动到底部"><input type="checkbox" id="autoScroll" checked> <span>自动贴底</span></label>
                 </div>
               </div>
@@ -1169,6 +1171,7 @@
           <option value="decision">决策 decision</option>
           <option value="fact">事实 fact</option>
           <option value="procedure">步骤 procedure</option>
+          <option value="incident">临时故障（默认 7 天）</option>
         </select>
       </div>
     </div>
@@ -1180,6 +1183,10 @@
     <details class="mem-adv" id="memAdvancedDet">
       <summary>高级选项（自定义作用域键 / 替代旧记忆）</summary>
       <div class="mem-adv-body">
+        <div class="mem-field">
+          <label for="memInpTTL">有效天数（0 表示长期保留）</label>
+          <input type="number" class="input" id="memInpTTL" min="0" step="any" placeholder="留空沿用原期限或按类型设置">
+        </div>
         <div class="mem-field">
           <div class="mem-field-hdr"><span>自定义作用域键（留空自动识别）</span></div>
           <input class="input" id="memInpScopeKey" oninput="updateMemScopeHint()" placeholder="留空自动按 git remote 归一化">

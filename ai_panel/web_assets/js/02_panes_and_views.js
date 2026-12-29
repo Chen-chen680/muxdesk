@@ -1052,6 +1052,7 @@ function selectPane(key) {
   }
   const prevKey = selectedKey;
   const changed = selectedKey !== key;
+  if (changed && typeof clearMemSuggestions === 'function') clearMemSuggestions();
   if (changed && prevKey) {
     const ta = document.getElementById('sendText');
     if (ta) saveComposerDraft(prevKey, ta.value);

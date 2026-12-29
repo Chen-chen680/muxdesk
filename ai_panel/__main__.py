@@ -271,6 +271,7 @@ def main(argv=None) -> int:
     pm_sr.add_argument("--project", dest="project_key", default="")
     pm_sr.add_argument("--node", default="local")
     pm_sr.add_argument("--limit", type=int, default=5)
+    pm_sr.add_argument("--cross-project", action="store_true", help="Include labelled examples from other projects")
     pm_sr.add_argument("--prompt", action="store_true", help="Print isolated <muxdesk_memory_context> block")
     pm_sr.add_argument("--json", action="store_true")
 
@@ -279,7 +280,8 @@ def main(argv=None) -> int:
     pm_ad.add_argument("--content", required=True)
     pm_ad.add_argument("--scope", default="project", choices=("global", "project", "node"))
     pm_ad.add_argument("--scope-key", dest="scope_key", default="")
-    pm_ad.add_argument("--kind", default="gotcha", choices=("preference", "fact", "decision", "gotcha", "procedure"))
+    pm_ad.add_argument("--kind", default="gotcha", choices=("preference", "fact", "decision", "gotcha", "procedure", "incident"))
+    pm_ad.add_argument("--ttl-days", type=float)
     pm_ad.add_argument("--tags", default="")
     pm_ad.add_argument("--cwd", default="")
     pm_ad.add_argument("--node", default="local")
@@ -818,7 +820,9 @@ def main(argv=None) -> int:
                 if args.dry_run:
                     print("Dry-run ({}): {} candidates from {} msgs.".format(res.get("engine"), len(res.get("candidates") or []), res.get("kept_msgs")))
                 else:
-                    print("Extracted ({}): {} created into pending, {} deduped.".format(res.get("engine"), len(res.get("created") or []), res.get("deduped")))
+                    created = res.get("created") or []
+                print("Extracted ({}) {} created, {} pending, {} deduped.".format(
+                    res.get("engine"), len(created), sum(it["status"] == "pending" for it in created), res.get("deduped")))
             else:
                 print("Error: {}".format(res.get("error")), file=sys.stderr)
             return 0 if code == 200 else 1
@@ -831,6 +835,7 @@ def main(argv=None) -> int:
         if mc in ("list", "ls"):
             qs = urllib.parse.urlencode({
                 "cwd": args.cwd or os.getcwd(),
+                "project_key": _mem_mod.normalize_project_key(args.cwd or os.getcwd(), args.node)[0],
                 "node": args.node,
                 "scope": args.scope,
                 "limit": str(args.limit),
@@ -846,22 +851,12 @@ def main(argv=None) -> int:
                 print("[{}|{}] {} — {}".format(it.get("kind"), it.get("scope"), it.get("title"), str(it.get("content", ""))[:100].replace("\n", " ")))
             return 0
 
+        def mem_http(method, path, data=None):
+            return a2a.a2a_http_call(hub_url, token, method, path, data, timeout=15.0)
+
         if mc == "search":
-            cwd_v = args.cwd or os.getcwd()
-            pk_v = args.project_key
-            if not pk_v and cwd_v:
-                pk_cand, matched = _mem_mod.normalize_project_key(cwd=cwd_v, node_id=args.node, run_git=True)
-                if matched:
-                    pk_v = pk_cand
-            qs = urllib.parse.urlencode({
-                "q": args.query,
-                "cwd": cwd_v,
-                "project_key": pk_v,
-                "node": args.node,
-                "limit": str(args.limit),
-                "record_hit": "1",
-            })
-            res = a2a.a2a_http_call(hub_url, token, "GET", "/api/memories?" + qs, timeout=15.0)
+            from .memory_mcp import memory_request
+            res = memory_request(mem_http, "search", vars(args), os.getcwd(), args.node)
             if not res.get("ok"):
                 print("Error: {}".format(res.get("error")), file=sys.stderr)
                 return 1
@@ -871,11 +866,11 @@ def main(argv=None) -> int:
             if args.prompt:
                 print(res.get("context_block") or "")
                 return 0
-            if not res.get("project_matched"):
+            if not res.get("project_matched") and not args.cross_project:
                 print("# project=unmatched (searching global+node only)", file=sys.stderr)
             for it in res.get("items") or []:
                 print("({:.2f}) [{}|{}] {}: {}".format(
-                    float(it.get("score") or 0.0), it.get("kind"), it.get("scope"), it.get("title"), str(it.get("content", "")).replace("\n", " ")[:140]
+                    float(it.get("score") or 0.0), it.get("kind"), it.get("scope_key") if it.get("cross_project") else it.get("scope"), it.get("title"), str(it.get("content", "")).replace("\n", " ")[:140]
                 ))
             return 0
 
@@ -890,6 +885,7 @@ def main(argv=None) -> int:
                 "content": args.content,
                 "scope": args.scope,
                 "scope_key": sk_v,
+                "ttl_days": args.ttl_days,
                 "kind": args.kind,
                 "tags": args.tags,
                 "cwd": cwd_v,
@@ -915,62 +911,7 @@ def main(argv=None) -> int:
 
         if mc == "mcp":
             from . import memory_mcp as _mmcp
-            default_cwd = args.cwd or os.getcwd()
-
-            def _mcp_search(a_obj):
-                cv = str(a_obj.get("cwd") or default_cwd)
-                pk_v, m_f = _mem_mod.normalize_project_key(cwd=cv, node_id=args.node, run_git=True)
-                qs = urllib.parse.urlencode({
-                    "q": str(a_obj.get("query") or ""),
-                    "project_key": pk_v if m_f else "",
-                    "node": args.node,
-                    "limit": str(max(1, min(int(a_obj.get("limit") or 5), 10))),
-                    "mode": str(a_obj.get("mode") or "auto"),
-                    "record_hit": "1",
-                })
-                return a2a.a2a_http_call(hub_url, token, "GET", "/api/memories?" + qs, timeout=15.0)
-
-            def _mcp_get(a_obj):
-                raw_ids = a_obj.get("ids") if isinstance(a_obj.get("ids"), list) else []
-                qs = urllib.parse.urlencode({"ids": ",".join(str(x).strip() for x in raw_ids if str(x).strip()), "node": args.node})
-                return a2a.a2a_http_call(hub_url, token, "GET", "/api/memories/get?" + qs, timeout=15.0)
-
-            def _mcp_flag_stale(a_obj):
-                return a2a.a2a_http_call(
-                    hub_url, token, "POST", "/api/memories/flag_stale",
-                    {"id": str(a_obj.get("id") or ""), "reason": str(a_obj.get("reason") or ""), "node_id": args.node, "tool": "mcp"},
-                    timeout=15.0,
-                )
-
-            def _mcp_propose(a_obj):
-                cv = str(a_obj.get("cwd") or default_cwd)
-                pk_v, m_f = _mem_mod.normalize_project_key(cwd=cv, node_id=args.node, run_git=True)
-                sc_in = str(a_obj.get("scope") or "project")
-                sc = sc_in if (sc_in != "project" or m_f) else "node"
-                sk = "" if sc == "global" else (pk_v if pk_v else args.node)
-                return a2a.a2a_http_call(
-                    hub_url, token, "POST", "/api/memories",
-                    {
-                        "title": str(a_obj.get("title") or ""),
-                        "content": str(a_obj.get("content") or ""),
-                        "scope": sc, "scope_key": sk,
-                        "kind": str(a_obj.get("kind") or "gotcha"),
-                        "tags": str(a_obj.get("tags") or ""),
-                        "cwd": cv,
-                        "evidence": str(a_obj.get("evidence") or ""),
-                        "valid_when": str(a_obj.get("valid_when") or ""),
-                        "replaces_id": str(a_obj.get("replaces_id") or ""),
-                        "node_id": args.node, "tool": "mcp", "run_git": False,
-                    },
-                    timeout=15.0,
-                )
-
-            return _mmcp.serve_mcp_stdio(
-                _mcp_search, _mcp_propose,
-                version=updater.get_local_version(),
-                get_fn=_mcp_get,
-                flag_stale_fn=_mcp_flag_stale,
-            )
+            return _mmcp.serve_memory_client(mem_http, args.cwd or os.getcwd(), args.node, updater.get_local_version())
 
         p_mem.print_help()
         return 1

@@ -14,10 +14,14 @@ _JS_MODULES = (
     "18_view_state.js",
     "19_history.js",
     "02_panes_and_views.js",
+    "22_transcript.js",
     "03_controls.js",
+    "23_composer.js",
+    "21_btw.js",
     "04_prefs_and_features.js",
     "05_data_viewer.js",
     "06_mobile_ux.js",
+    "20_workspace.js",
     "07_multi_layout.js",
     "08_memory.js",
     "09_ku_studio.js",
@@ -95,6 +99,8 @@ APP_CSS = load_styles_css()
 APP_JS = load_app_js()
 CSS_HASH = hashlib.sha1(APP_CSS.encode("utf-8")).hexdigest()[:12]
 _FEATURES = {
+    "layout": ("07_multi_layout.js",),
+    "btw": ("21_btw.js",),
     "models": ("16_models.js",),
     "overview": ("17_overview.js",),
     "viewer": ("05_data_viewer.js",),

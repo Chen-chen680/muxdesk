@@ -1,6 +1,6 @@
 // Run actual composer functions with a controllable transport. No browser dependency.
 const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
-const src = ['02_panes_and_views.js', '03_controls.js', '07_multi_layout.js']
+const src = ['02_panes_and_views.js', '03_controls.js', '23_composer.js', '07_multi_layout.js']
   .map(f => fs.readFileSync('ai_panel/web_assets/js/' + f, 'utf8')).join('\n');
 function section(start, end) {
   const i = src.indexOf(start), j = src.indexOf(end, i + 1);

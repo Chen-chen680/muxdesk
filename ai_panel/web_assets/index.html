@@ -226,10 +226,10 @@
         </div>
         <div class="ws-right">
           <div class="ws-btw-pill" id="wsBtwPill" style="display:none" title="检测到终端已开启旁路侧栏">
-            <button type="button" class="ws-btw-main" onclick="openBtwDrawerForPane()" id="wsBtwPillOpen">
+            <button type="button" class="ws-btw-main" onclick="withBtw(() => openBtwDrawerForPane())" id="wsBtwPillOpen">
               <span class="btw-dot"></span><span id="wsBtwPillTxt">Side 分栏已开</span>
             </button>
-            <button type="button" class="ws-btw-exit" onclick="exitBtwMode()" id="wsBtwPillExit" title="退出旁路模式">退出</button>
+            <button type="button" class="ws-btw-exit" onclick="withBtw(() => exitBtwMode())" id="wsBtwPillExit" title="退出旁路模式">退出</button>
           </div>
           <button type="button" class="btn btn-sm mob-wait-pill" id="mobWaitPill" style="display:none" onclick="openInboxModal()" title="其他待处理或异常会话">待办 <b id="mobWaitCnt">0</b></button>
           <button class="btn btn-sm btn-ok" id="wsApproveBtn" style="display:none" onclick="sendApprove('y')" title="批准 (y)">批准</button>
@@ -293,7 +293,7 @@
         </div>
         <div class="row" style="gap:4px;flex-wrap:wrap">
           <button type="button" class="kbtn" onclick="openBtwModal()" title="再次发起旁路提问">再问</button>
-          <button type="button" class="kbtn" id="btwBannerReopen" style="display:none" onclick="reopenLastBtw()" title="回看上次 /btw 回复（Claude Code）">回看</button>
+          <button type="button" class="kbtn" id="btwBannerReopen" style="display:none" onclick="withBtw(() => reopenLastBtw())" title="回看上次 /btw 回复（Claude Code）">回看</button>
           <button type="button" class="kbtn" onclick="sendBtwKey('up')" title="向上滚动覆盖层">↑</button>
           <button type="button" class="kbtn" onclick="sendBtwKey('down')" title="向下滚动覆盖层">↓</button>
           <button type="button" class="kbtn" onclick="sendBtwKey('space')" title="发送 Space（关闭 Claude 覆盖层）">Space</button>
@@ -385,7 +385,7 @@
               <button class="btn btn-sm" id="modelPickBtn" onclick="toggleModelPop(event)" title="切换模型与思考强度"><span class="mp-dot"></span><span class="mp-txt" id="modelPickTxt">模型</span><span class="mp-chev">▾</span></button>
               <button type="button" class="btn btn-sm" id="imgPickBtn" onclick="pickImageFiles()" title="添加/粘贴图片 (PNG/JPEG/WebP/GIF，最多 4 张，单张 ≤ 8MB)">图片</button>
               <input type="file" id="imgFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" onchange="onImgFilePicked(event)">
-              <button type="button" class="btn btn-sm btw-toggle-btn" id="btwToggleBtn" onclick="toggleBtwDrawer()" title="打开/关闭右侧旁路 /btw · /side 侧栏"><span class="btw-dot"></span><span>/btw</span></button>
+              <button type="button" class="btn btn-sm btw-toggle-btn" id="btwToggleBtn" onclick="withBtw(() => toggleBtwDrawer())" title="打开/关闭右侧旁路 /btw · /side 侧栏"><span class="btw-dot"></span><span>/btw</span></button>
               <div class="menu-wrap pop-up" id="compToolsWrap">
                 <button type="button" class="btn btn-sm" id="compToolsBtn" onclick="togglePopMenu('compToolsPop',event)" title="Markdown 工具栏、用量、产物与快捷命令">+ 工具</button>
                 <div class="menu-pop comp-tools-pop" id="compToolsPop" role="menu">
@@ -1132,7 +1132,7 @@
   </div>
   <textarea class="input" id="btwInput" rows="3" placeholder="输入旁路问题（Enter 发送，Shift+Enter 换行）..." onkeydown="onBtwInputKeydown(event)" style="width:100%;resize:vertical;min-height:78px;line-height:1.5"></textarea>
   <div class="row" style="justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap">
-    <button type="button" class="btn btn-sm" id="btwReopenBtn" style="display:none" onclick="reopenLastBtw()" title="在终端重开上一次 /btw 覆盖层">查看上次 /btw</button>
+    <button type="button" class="btn btn-sm" id="btwReopenBtn" style="display:none" onclick="withBtw(() => reopenLastBtw())" title="在终端重开上一次 /btw 覆盖层">查看上次 /btw</button>
     <div class="row" style="gap:8px;margin-left:auto">
       <button type="button" class="btn" onclick="closeModals()">取消</button>
       <button type="button" class="btn btn-primary" onclick="submitBtwModal()">发送旁路提问</button>

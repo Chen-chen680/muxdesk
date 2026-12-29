@@ -1113,6 +1113,8 @@ function askFromSelection(action) {
   // The first pane snapshot and the event cursor can arrive in either order.
   // Bookmarks and profile requests must not block a visible session list.
   const initial = fetchPanes();
+  const savedLayout = savedDesktopLayout();
+  const layoutReady = savedLayout && (typeof renderMultiLayout === 'function' || loadFeature('layout'));
   connectEventStream();
   scheduleNextPoll();
   syncStateFromServer();
@@ -1120,7 +1122,12 @@ function askFromSelection(action) {
     const me = results[2].value, label = document.getElementById('userLabel');
     if (me?.ok && label) label.textContent = me.username + ' · 退出';
   });
-  try { await initial; restoreInitialPane(); }
+  try {
+    await initial;
+    if (layoutReady && await layoutReady && !selectedKey && savedDesktopLayout() === savedLayout) {
+      activateMultiLayout(savedLayout);
+    } else restoreInitialPane();
+  }
   catch (_) { toast('暂时无法读取会话，正在重试', true); setTimeout(fetchPanes, 1200); }
   setTimeout(() => { if (typeof passiveCheckSystemUpdate === 'function') passiveCheckSystemUpdate(); }, 3500);
 })();

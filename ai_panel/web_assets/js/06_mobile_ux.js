@@ -122,10 +122,32 @@ function mobPopLayer(name) {
     catch (_) { _mobPopping = false; }
   }
 }
+// Touch clicks may leave focus on the document. Keep the trigger until the
+// next frame so both native focus and keyboard navigation return to the button.
+let mobileTrigger = null;
+document.addEventListener('click', e => {
+  if (!isMobileUI()) return;
+  mobileTrigger = e.target.closest?.('button');
+  requestAnimationFrame(() => { mobileTrigger = null; });
+}, true);
+function mobileOpener() {
+  const trigger = mobileTrigger || document.activeElement;
+  return isMobileUI() && trigger?.matches('button') ? trigger : null;
+}
+function restoreMobileFocus(trigger) {
+  requestAnimationFrame(() => {
+    if (!trigger?.isConnected || !trigger.getClientRects().length ||
+        document.querySelector('.modal-bg.open, .mob-sheet-bg.open') ||
+        document.activeElement?.matches('input, textarea, [contenteditable=true]')) return;
+    trigger.focus({preventScroll:true});
+  });
+}
 function openMobSheet(id) {
   const el = document.getElementById(id);
-  if (!el) return;
+  if (!el || el.classList.contains('open')) return;
+  el._opener = mobileOpener();
   el.classList.add('open');
+  el.querySelector('.mob-sheet-hdr button')?.focus({preventScroll:true});
   const body = el.querySelector('.mob-sheet-body');
   if (body) body.scrollTop = 0;
   mobPushLayer('sheet:' + id);
@@ -138,6 +160,8 @@ function closeMobSheet(id) {
   if (!el?.classList.contains('open')) return;
   el.classList.remove('open');
   mobPopLayer('sheet:' + id);
+  restoreMobileFocus(el._opener);
+  el._opener = null;
 }
 function _closeTopMobLayer() {
   const sheet = document.querySelector('.mob-sheet-bg.open');
@@ -170,13 +194,19 @@ window.addEventListener('popstate', e => {
   if (rightPanelOpen && e.state?.muxLayer !== 'reader') mobPushLayer('reader');
 });
 (function observeMobileModals() {
-  let shown = false;
+  let shown = false, opener = null;
   const observer = new MutationObserver(() => {
     const open = !!document.querySelector('.modal-bg.open');
     if (open === shown) return;
     shown = open;
-    if (open) mobPushLayer('modal');
-    else mobPopLayer('modal');
+    if (open) {
+      opener = mobileOpener();
+      mobPushLayer('modal');
+    } else {
+      mobPopLayer('modal');
+      restoreMobileFocus(opener);
+      opener = null;
+    }
   });
   document.querySelectorAll('.modal-bg').forEach(el => observer.observe(el, {attributes:true,attributeFilter:['class']}));
 })();

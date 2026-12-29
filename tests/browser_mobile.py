@@ -42,7 +42,10 @@ def exercise(page, scenario=None):
     page.route("**/*", serve)
     # A touch browser has no OS keyboard in headless mode. Exercise the same
     # resize/scroll callbacks with a controllable visual viewport.
-    page.add_init_script("""localStorage.clear(); window.EventSource = class {
+    page.add_init_script("""if (!sessionStorage.getItem('ready')) {
+      localStorage.clear(); sessionStorage.setItem('ready','1');
+    }
+    window.EventSource = class {
       constructor(){this.readyState=1;} addEventListener(){} removeEventListener(){} close(){}
     };
     Object.defineProperty(window,'visualViewport',{value:Object.assign(new EventTarget(),
@@ -69,11 +72,20 @@ def exercise(page, scenario=None):
         page.wait_for_function("n => document.querySelectorAll('#transcriptBox .msg-card[data-msig]').length === n",
                                arg=count)
 
-    for width, height in ((320, 568), (360, 740), (740, 360), (430, 932), (390, 844)):
+    def touch_size(selectors):
+        small = page.eval_on_selector_all(selectors, """els => els.filter(e => {
+          const r = e.getBoundingClientRect();
+          return r.width && r.height && (r.width < 44 || r.height < 44);
+        }).map(e => [e.id || e.outerHTML.slice(0,50), e.offsetWidth, e.offsetHeight])""")
+        assert not small, (width, small)
+
+    screens = ((320, 568), (360, 740), (740, 360), (430, 932), (390, 844))
+    for width, height in screens:
         page.set_viewport_size(dict(width=width, height=height))
         page.evaluate("h => resizeKeyboard(h)", height)
         page.wait_for_function("h => document.body.clientHeight === h", arg=height)
         assert page.evaluate("document.querySelector('header').scrollWidth <= innerWidth"), width
+        touch_size("header .btn, .aside-search-row .btn")
     tap("header button[onclick='openTasks()']")
     layer("modal")
     page.evaluate("history.back()")
@@ -84,6 +96,12 @@ def exercise(page, scenario=None):
     tap("#sessionList .card[data-key='local::%8']")
     layer("detail")
     cards(24)
+    for width, height in screens:
+        page.set_viewport_size(dict(width=width, height=height))
+        page.evaluate("h => resizeKeyboard(h)", height)
+        page.wait_for_function("h => document.body.clientHeight === h", arg=height)
+        touch_size(".mobile-back-btn, #rightPanelToggleBtn, .mob-nav-btn, #sendPromptBtn, #mobQuickBtn")
+        assert page.evaluate("document.getElementById('sendPromptBtn').getBoundingClientRect().right <= innerWidth")
     assert requests["/static/overview.js"] == 0
     assert page.evaluate("lastTranscriptPrompts.length === 40 && lastTranscriptMsgCount === 80")
     page.wait_for_function("() => isViewerNearBottom()")
@@ -125,6 +143,12 @@ def exercise(page, scenario=None):
     assert abs(first.bounding_box()["y"] - pos) < 3
     assert requests["/api/transcript"] == before
     assert page.evaluate("msgCopyStore[0].startsWith('Message 0') && msgCopyStore[79].startsWith('Message 79')")
+    tap("#mobQuickBtn")
+    layer("sheet:mobQuickSheet")
+    touch_size("#mobQuickSheet .mob-sheet-hdr button")
+    page.keyboard.press("Escape")
+    layer("detail")
+    page.wait_for_function("() => document.activeElement.id === 'mobQuickBtn'")
     tap("#mobQuickBtn")
     layer("sheet:mobQuickSheet")
     tap("#mobQuickSheet .mob-sheet-hdr button")

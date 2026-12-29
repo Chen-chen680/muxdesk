@@ -3966,6 +3966,15 @@ class TestAnsiSkillsHub(unittest.TestCase):
         for marker in ("memInpValidWhen", "memInpEvidence", "高频命中待复核", "全局·自动入库"):
             self.assertIn(marker, APP_HTML)
 
+    def test_single_pane_startup_budget(self):
+        import gzip
+        from ai_panel import web_static
+        self.assertLessEqual(len(gzip.compress(web_static.BOOT_JS.encode())), 135000)
+        for feature, symbol in (("layout", "function renderMultiLayout("), ("btw", "function sendBtwQuestion(")):
+            self.assertNotIn(symbol, web_static.BOOT_JS)
+            self.assertIn(symbol, web_static.FEATURE_JS[feature].decode())
+            self.assertIn(symbol, web_static.APP_HTML)
+
     def test_v0318_perf_p0_p1_p2(self):
         import urllib.request
         from http.cookiejar import CookieJar

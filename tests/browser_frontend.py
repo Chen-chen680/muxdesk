@@ -135,10 +135,45 @@ def scale(page, requests, panes, messages):
     assert page.evaluate("codeCopyStore[0].includes('n = 1;') && codeCopyStore.at(-1).includes('n = 499;')")
 
 
+def workspace(page, requests, panes, messages):
+    layout, btw = "/static/layout.js", "/static/btw.js"
+    assert not requests[layout] and not requests[btw]
+    page.evaluate("selectPane('local::%1')")
+    page.wait_for_function("() => !waitingView")
+    page.evaluate("selectPane('local::%2')")
+    page.wait_for_function("() => !waitingView")
+    # Drop the first request for each optional feature. A second click retries.
+    page.route("**/static/layout.js?*", lambda route: route.abort(), times=1)
+    page.evaluate("quickSplitFromTabs('split_2h')")
+    assert page.evaluate("!multiLayoutActive && !featureLoads.has('layout')")
+    page.evaluate("quickSplitFromTabs('split_2h')")
+    page.wait_for_selector("#mlTile_1")
+    keys = "_mlActiveLayout().slots.map(s => s.key)"
+    assert page.evaluate(keys) == ["local::%2", "local::%1"]
+    assert requests[layout] == 1 and not requests[btw]
+    page.reload()
+    page.wait_for_selector("#mlTile_1")
+    assert requests[layout] == 2 and page.evaluate(keys) == ["local::%2", "local::%1"]
+    page.evaluate("exitMultiLayout()")
+    page.wait_for_function("() => !multiLayoutActive && selectedKey && !waitingView")
+    page.route("**/static/btw.js?*", lambda route: route.abort(), times=1)
+    page.fill("#sendText", "/btw keep me")
+    page.evaluate("sendPrompt()")
+    assert page.locator("#sendText").input_value() == "/btw keep me"
+    page.evaluate("openBtwModal()")
+    page.wait_for_selector("#btwModal.open")
+    assert requests[btw] == 1
+    page.reload()
+    page.wait_for_function("() => selectedKey && !waitingView")
+    assert requests[layout] == 2 and requests[btw] == 1
+    print("Workspace OK: lazy load, retry, drafts, split/exit and reload")
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         try:
+            exercise(browser.new_page(viewport=dict(width=1280, height=840)), workspace)
             exercise(browser.new_page(viewport=dict(width=390, height=844), is_mobile=True, has_touch=True), measure)
             exercise(browser.new_page(viewport=dict(width=390, height=844), is_mobile=True, has_touch=True), scale)
         finally:

@@ -404,6 +404,15 @@ def tail_signature(lines, result):
     return hashlib.sha1(repr(state).encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def trim_transcript_cache(cache, max_entries):
+    """Bound the larger history snapshots independently of short legacy reads."""
+    history_keys = [key for key in cache if key[2] > 200]
+    for key in history_keys[:-8]:
+        del cache[key]
+    while len(cache) > max_entries:
+        cache.popitem(last=False)
+
+
 def transcript_rows(messages, source):
     """Identify normalized rows before slicing pages. Timestamps may repeat."""
     import hashlib
@@ -654,8 +663,7 @@ def _tr_cache_put(tool, fp, limit, sig, res):
     with _TR_CACHE_LOCK:
         _TR_CACHE[key] = (sig, res)
         _TR_CACHE.move_to_end(key)
-        while len(_TR_CACHE) > _TR_CACHE_MAX:
-            _TR_CACHE.popitem(last=False)
+        trim_transcript_cache(_TR_CACHE, _TR_CACHE_MAX)
 
 
 def _read_jsonl_tail_lines(path, max_bytes=4 * 1024 * 1024):

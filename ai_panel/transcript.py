@@ -14,7 +14,7 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from .sanitizer import redact_secrets, strip_ansi
-from .agent_shared import supports_transcript, transcript_rows, transcript_page
+from .agent_shared import supports_transcript, transcript_rows, transcript_page, trim_transcript_cache
 
 _MAX_TAIL_BYTES = 16 * 1024 * 1024  # cap read for giant rollout files
 _MAX_MSG_CHARS = 32000
@@ -56,8 +56,9 @@ def _cache_put(tool: str, fp: str, limit: int, sig: Optional[Tuple[Any, ...]], r
     with _CACHE_LOCK:
         _TRANSCRIPT_CACHE[key] = (sig, res)
         _TRANSCRIPT_CACHE.move_to_end(key)
-        while len(_TRANSCRIPT_CACHE) > _TRANSCRIPT_CACHE_MAX:
-            _TRANSCRIPT_CACHE.popitem(last=False)
+        trim_transcript_cache(_TRANSCRIPT_CACHE, _TRANSCRIPT_CACHE_MAX)
+
+
 _INJECTED_USER_PREFIXES = (
     "# AGENTS.md instructions",
     "<INSTRUCTIONS>",

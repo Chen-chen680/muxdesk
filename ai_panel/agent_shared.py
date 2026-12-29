@@ -130,6 +130,15 @@ def tail_signature(lines, result):
     return hashlib.sha1(repr(state).encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def trim_transcript_cache(cache, max_entries):
+    """Bound the larger history snapshots independently of short legacy reads."""
+    history_keys = [key for key in cache if key[2] > 200]
+    for key in history_keys[:-8]:
+        del cache[key]
+    while len(cache) > max_entries:
+        cache.popitem(last=False)
+
+
 def transcript_rows(messages, source):
     """Identify normalized rows before slicing pages. Timestamps may repeat."""
     import hashlib

@@ -22,6 +22,18 @@ def fixture(path):
 
 
 class TestPages(unittest.TestCase):
+    def test_lru_history_bound(self):
+        from collections import OrderedDict
+        for mod in (transcript, agent):
+            cache = OrderedDict((("codex", i, 80), {}) for i in range(3))
+            for i in range(9):
+                cache["codex", i, 1000] = {}
+            cache.move_to_end(("codex", 0, 1000))
+            mod.trim_transcript_cache(cache, 64)
+            self.assertEqual(len(cache), 11)
+            self.assertNotIn(("codex", 1, 1000), cache)
+            self.assertIn(("codex", 1, 80), cache)
+
     def test_paged_transcript(self):
         for mod in (transcript, agent):
             with self.subTest(mod=mod.__name__), tempfile.TemporaryDirectory() as td:

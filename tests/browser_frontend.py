@@ -27,7 +27,14 @@ def measure(page, requests, panes, messages):
                                        messages=messages, message_count=len(messages)))
 
     page.route("**/api/transcript?*", transcript)
-    page.evaluate("clearTimeout(pollTimer)")
+    page.evaluate("""() => {
+      clearTimeout(pollTimer);
+      window.slowTasks = 0;
+      if (PerformanceObserver.supportedEntryTypes.includes('longtask')) {
+        new PerformanceObserver(list => { slowTasks += list.getEntries().length; })
+          .observe({type:'longtask'});
+      }
+    }""")
 
     def switch(i):
         page.evaluate("i => selectPane('local::%'+i)", i)
@@ -40,11 +47,14 @@ def measure(page, requests, panes, messages):
     switch(1)
     assert abs(page.locator("#viewerArea").evaluate("v => v.scrollTop") - 360) <= 2
     for delay in (0, 0.18):
-        page.evaluate("viewTimings.clear()")
+        page.evaluate("viewTimings.clear(); slowTasks=0")
+        before = requests["/api/transcript"]
         for i in range(30):
             switch(2 - i % 2)
         rows = page.evaluate("viewTimingRows()")
-        print("SWITCH_MS", int(1000 * delay), rows, flush=True)
+        print("SWITCH_MS", int(1000 * delay), rows, "requests", requests["/api/transcript"] - before,
+              "long tasks", page.evaluate("slowTasks"), flush=True)
+        assert requests["/api/transcript"] - before == 30
         assert any("响应后绘制" in row[0] and row[1] == 30 for row in rows)
         assert all("local::" not in row[0] and "Message" not in row[0] for row in rows)
         if delay:
@@ -166,7 +176,16 @@ def workspace(page, requests, panes, messages):
     page.reload()
     page.wait_for_function("() => selectedKey && !waitingView")
     assert requests[layout] == 2 and requests[btw] == 1
-    print("Workspace OK: lazy load, retry, drafts, split/exit and reload")
+    # The standalone page contains every module, with no request for extra code.
+    from ai_panel.web_static import APP_HTML
+    page.route("http://phone.test/", lambda route: route.fulfill(content_type="text/html; charset=utf-8",
+                                                              body=APP_HTML))
+    page.goto("http://phone.test/")
+    page.wait_for_function("() => allSessionPanes.length === 50 && !waitingView")
+    page.evaluate("quickSplitFromTabs('split_2h')")
+    page.wait_for_selector("#mlTile_1")
+    assert requests[layout] == 2 and requests[btw] == 1
+    print("Workspace OK: lazy load, retry, drafts, split/exit, reload and standalone page")
 
 
 if __name__ == "__main__":

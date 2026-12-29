@@ -96,7 +96,6 @@ async function fetchTranscript(manual) {
     }
     return;
   }
-  if (data.ok && data.sig) lastTranscriptServerSigMap[key] = data.sig;
   const recent = data.ok && (data.messages || []).slice(-4).filter(m => m.role === 'user' || m.role === 'assistant');
   if (data.ok) rememberView(p, 'transcript', recent && recent.map(m => (m.text || '').slice(-3000)).join('\n\n'));
   const reading = !manual && !isNew && !forceTranscriptBottom && pendingJumpIdx === null
@@ -111,6 +110,7 @@ async function fetchTranscript(manual) {
   // Approvals and status remain live independently of the reading position.
   syncTranscriptStatus(data, p, key);
   if (reading) {
+    if (data.sig) lastTranscriptServerSigMap[key] = data.sig;
     const msgs = data.messages || [];
     const changed = msgs.length > 0 && (Number(data.message_count || msgs.length) !== lastTranscriptTotalCount
       || _txMsgSig(msgs[msgs.length - 1]) !== lastTranscriptTailInfo?.sig);
@@ -122,13 +122,17 @@ async function fetchTranscript(manual) {
   if (!manual && !isNew) {
     await new Promise(requestAnimationFrame);
     if (seq !== transcriptReqSeq || !sameView(p) || detailHidden() || activeTab !== 'transcript') return;
-    if (isMobileUI() && !isViewerNearBottom()) {
+    if (isMobileUI() && !isViewerNearBottom() && !forceTranscriptBottom && pendingJumpIdx === null) {
+      if (data.sig) lastTranscriptServerSigMap[key] = data.sig;
       pendingMobileTranscript = {key,instance:p.instance,data,changed:true};
       updateJumpPill();
       return;
     }
   }
+  // Publish the signature only after accepting the new body. A superseded
+  // frame must not let a later if_sig read skip an update that never rendered.
   drawTranscript(mergeHistory(data), p, key, manual, isNew, box, v, false);
+  if (data.sig) lastTranscriptServerSigMap[key] = data.sig;
   finishView(p,'transcript',true);
 }
 

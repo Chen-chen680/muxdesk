@@ -29,8 +29,18 @@ def benchmark(count, rounds, interval, tmp):
     try:
         for _ in range(count - 1):
             tmux("new-window", "-d", "-t", session, "cat")
-        panes = tmux_ctl.list_panes()
-        assert len(panes) == count and all(p["session"] == session for p in panes)
+        # tmux can return before the last shell has exec'd cat. The command
+        # is part of the instance checked by batch capture, so snapshot it
+        # only once the benchmark processes are actually running.
+        deadline = time.monotonic() + 10
+        while True:
+            panes = tmux_ctl.list_panes()
+            assert len(panes) == count and all(p["session"] == session for p in panes)
+            if all(p["current_command"] == "cat" for p in panes):
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("benchmark panes did not finish starting cat")
+            time.sleep(0.025)
         for i, p in enumerate(panes):
             tmux("send-keys", "-t", p["pane_id"], "-l", "capture-marker-%04d" % i)
         expected = tmux_ctl.capture_many(panes, 120, 1, {})

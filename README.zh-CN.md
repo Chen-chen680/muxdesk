@@ -295,6 +295,8 @@ python3 -m unittest discover -s tests -q
 
 [响应速度与协作功能](docs/PERFORMANCE_ROADMAP.zh-CN.md)记录了项目工作台、增量同步、记忆检索的进度及性能测试方法。
 
+[前端优化计划](docs/FRONTEND_PLAN.zh-CN.md)涵盖手机端阅读稳定性、会话切换、长对话加载和首屏性能的验收标准。
+
 - [ ] 基于 A2A 的多 Agent 可视化工作流编排（DAG / 并行协作）
 - [x] 提供 `bin/muxdesk` CLI 命令别名（与 `bin/ai-panel` 并存）
 - [x] 通用 Slack / Discord / Telegram / 自定义 Webhook 通知适配器与免打扰时段

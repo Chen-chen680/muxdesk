@@ -139,7 +139,9 @@ window.addEventListener('beforeunload', flushLocalSaves);
 document.addEventListener('visibilitychange', () => { if (document.hidden) flushLocalSaves(); });
 function isViewerNearBottom() {
   const v = document.getElementById('viewerArea');
-  return !v || (v.scrollHeight - v.scrollTop - v.clientHeight) < 80;
+  // A short upward swipe is intentional. Only tolerate rounding on phones.
+  const tolerance = activeTab === 'transcript' && isMobileUI() ? 3 : 80;
+  return !v || (v.scrollHeight - v.scrollTop - v.clientHeight) < tolerance;
 }
 let _viewerScrollSettleTok = 0;
 function cancelViewerScrollSettle() { _viewerScrollSettleTok++; }
@@ -198,13 +200,15 @@ function updateJumpPill() {
     if (btn.textContent !== '↓ 返回终端底部') btn.textContent = '↓ 返回终端底部';
     btn.classList.add('show');
   } else if ((activeTab === 'transcript' || activeTab === 'tail') && !isViewerNearBottom()) {
-    if (btn.textContent !== '↓ 回到最新') btn.textContent = '↓ 回到最新';
+    const label = activeTab === 'transcript' && pendingMobileTranscript?.changed ? '↓ 有新回复' : '↓ 回到最新';
+    if (btn.textContent !== label) btn.textContent = label;
     btn.classList.add('show');
   } else {
     btn.classList.remove('show');
   }
 }
 function jumpToBottom() {
+  if (activeTab === 'transcript' && resumeMobileTranscript(true)) return;
   if (activeTab === 'tail' && currentScrolledHint) {
     sendKey('esc', true);
     return;
@@ -219,6 +223,7 @@ function jumpToBottom() {
   if (!va) return;
   ['wheel', 'touchstart', 'pointerdown'].forEach(ev => va.addEventListener(ev, cancelViewerScrollSettle, { passive: true }));
   va.addEventListener('scroll', () => {
+    if (activeTab === 'transcript' && pendingMobileTranscript && isViewerNearBottom() && resumeMobileTranscript(false)) return;
     updateJumpPill();
     syncActivePromptOnScroll();
     if (activeTab === 'transcript' && isViewerNearBottom() && typeof markCurrentTranscriptRead === 'function') {

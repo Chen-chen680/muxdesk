@@ -1090,6 +1090,7 @@ function renderList() {
 
 function mobileBackToList() {
   if (!document.body.classList.contains('mobile-detail')) return;
+  pendingMobileTranscript = null;
   if (document.activeElement?.closest('.composer')) document.activeElement.blur();
   for (const ctrl of viewReads.values()) ctrl.abort();
   cancelViewerScrollSettle();
@@ -1143,6 +1144,7 @@ function selectPane(key) {
     if (typeof renderImgAttachStrip === 'function') renderImgAttachStrip();
   }
   if (changed && p) {
+    pendingMobileTranscript = null;
     // Invalidate all in-flight requests from the previous session so zero stale data bleeds across panes.
     if (typeof cancelViewerScrollSettle === 'function') cancelViewerScrollSettle();
     for (const ctrl of viewReads.values()) ctrl.abort();
@@ -1244,6 +1246,7 @@ function updateDetailHeader() {
 function switchTab(tab, fromSelect) {
   const prevTab = activeTab;
   if (prevTab !== tab) {
+    pendingMobileTranscript = null;
     viewReads.get(prevTab)?.abort();
     cancelViewerScrollSettle();
   }
@@ -1649,6 +1652,34 @@ function jumpToQuotedSource(needle) {
 }
 
 let expandEarlierMessages = null;
+// A rolling server window may drop the paragraph being read. Keep the DOM
+// intact during mobile scroll and retain only the newest response in memory.
+let pendingMobileTranscript = null;
+function resumeMobileTranscript(jump) {
+  const next = pendingMobileTranscript;
+  if (!next) return false;
+  pendingMobileTranscript = null;
+  const p = currentPane();
+  if (!p || next.key !== selectedKey || next.instance !== p.instance || detailHidden() || activeTab !== 'transcript') return false;
+  if (jump) forceTranscriptBottom = true;
+  drawTranscript(next.data, p, next.key, true, false,
+    document.getElementById('transcriptBox'), document.getElementById('viewerArea'), false);
+  return true;
+}
+
+function syncTranscriptStatus(data, p, key) {
+  lastLiveActivity = data.live_activity || null;
+  const ls = data.live_status;
+  if (typeof updatePaneBtwState === 'function') updatePaneBtwState(key, ls?.btw_state || null);
+  if (ls?.interactive_prompt) {
+    renderInteractivePrompt(ls.interactive_prompt, key);
+  } else if (p.node_id !== 'local') {
+    if (currentInteractiveKey !== key) renderInteractivePrompt(null, key);
+    probeInteractivePromptFromTail(p);
+  } else {
+    renderInteractivePrompt(null, key);
+  }
+}
 async function fetchTranscript(manual) {
   const p = currentPane(); if (!p) return;
   if (detailHidden() || (!manual && transcriptBusy)) return;
@@ -1681,7 +1712,26 @@ async function fetchTranscript(manual) {
   if (data.ok && data.sig) lastTranscriptServerSigMap[key] = data.sig;
   const recent = data.ok && (data.messages || []).slice(-4).filter(m => m.role === 'user' || m.role === 'assistant');
   rememberView(p, 'transcript', recent && recent.map(m => (m.text || '').slice(-3000)).join('\n\n'));
-  if (!data.ok) { renderInteractivePrompt(null, key); box.innerHTML = `<div class="empty">${esc(data.error||'读取失败')}</div>`; return; }
+  const reading = !manual && !isNew && !forceTranscriptBottom && pendingJumpIdx === null
+    && activeTab === 'transcript' && isMobileUI() && !isViewerNearBottom() && lastTranscriptMsgCount > 0;
+  if (!data.ok) {
+    renderInteractivePrompt(null, key);
+    if (reading) return;
+    pendingMobileTranscript = null;
+    box.innerHTML = `<div class="empty">${esc(data.error||'读取失败')}</div>`;
+    return;
+  }
+  // Approvals and status remain live independently of the reading position.
+  syncTranscriptStatus(data, p, key);
+  if (reading) {
+    const msgs = data.messages || [];
+    const changed = msgs.length > 0 && (Number(data.message_count || msgs.length) !== lastTranscriptTotalCount
+      || _txMsgSig(msgs[msgs.length - 1]) !== lastTranscriptTailInfo?.sig);
+    pendingMobileTranscript = { key, instance: p.instance, data, changed };
+    updateJumpPill();
+    return;
+  }
+  pendingMobileTranscript = null;
   drawTranscript(data, p, key, manual, isNew, box, v, false);
 }
 
@@ -1802,17 +1852,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     if (matched || (Date.now() - optimisticMsg.ts) > optTtl) optimisticMsg = null;
   }
   const act = data.live_activity || null;
-  lastLiveActivity = act;
   const ls = data.live_status || null;
-  if (typeof updatePaneBtwState === 'function') updatePaneBtwState(key, (ls && ls.btw_state) || null);
-  if (ls && ls.interactive_prompt) {
-    renderInteractivePrompt(ls.interactive_prompt, key);
-  } else if (p.node_id !== 'local') {
-    if (currentInteractiveKey !== key) renderInteractivePrompt(null, key);
-    probeInteractivePromptFromTail(p);
-  } else {
-    renderInteractivePrompt(null, key);
-  }
   const optActive = !!(optimisticMsg && optimisticMsg.key === key);
   const showAct = !!((act && act.active) || p.status === 'running' || (ls && ls.status_line) || optActive);
   const qItems = panePendingQueue(p);

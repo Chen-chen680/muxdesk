@@ -22,6 +22,7 @@ def exercise(page):
                 for i in range(80)]
     # Repeated prompts should not redirect the scroll anchor to an older copy.
     messages[4]["text"] = messages[56]["text"]
+    live_status = {}
 
     def serve(route):
         path = urlsplit(route.request.url).path
@@ -33,7 +34,7 @@ def exercise(page):
                   "/api/tasks": dict(ok=True, tasks=[]),
                   "/api/nodes": dict(ok=True, nodes=[]),
                   "/api/transcript": dict(ok=True, available=True, tool="codex", messages=messages,
-                                          message_count=len(messages), sig=str(len(messages))),
+                                          message_count=len(messages), sig=str(len(messages)), live_status=live_status),
                   "/api/tail": dict(ok=True, text="terminal output")}.get(path, dict(ok=False))
         return route.fulfill(json=result)
 
@@ -218,8 +219,81 @@ def exercise(page):
     page.evaluate("history.back()")
     layer("detail")
     assert not page.locator("#modelPop").is_visible()
+    page.evaluate("resizeKeyboard(844)")
+    page.wait_for_function("() => !document.body.classList.contains('kb-open')")
+    tap(".mobile-back-btn")
+    layer("list")
+    tap("#sessionList .card[data-key='local::%11']")
+    layer("detail")
+    cards(24)
+    page.wait_for_function("() => !transcriptBusy && isViewerNearBottom()")
+    # Keep a visible line in a rolling 80-message response while the last
+    # answer grows and old entries fall off the server's response window.
+    page.evaluate("""() => {
+        const v = document.getElementById('viewerArea');
+        cancelViewerScrollSettle();
+        v.scrollTop = 340;
+        window.readingNode = document.getElementById('umsg_58');
+        window.readingY = readingNode.getBoundingClientRect().top;
+        if (readingY < v.getBoundingClientRect().top || readingY >= v.getBoundingClientRect().bottom)
+            throw new Error('test anchor is offscreen');
+        window.readingFrames = [];
+        window.sampleReading = () => {
+          readingFrames.push([readingNode.isConnected, Math.round(readingNode.getBoundingClientRect().top - readingY)]);
+          window.readingFrame = requestAnimationFrame(sampleReading);
+        };
+        sampleReading();
+    }""")
+    for i in range(8):
+        if i == 1:
+            live_status["interactive_prompt"] = dict(title="Review", options=[dict(num=1, label="Confirm")])
+        if i == 2:
+            live_status.clear()
+        if i == 3:
+            messages[:] = messages[2:] + [dict(role="user", text="New question"), dict(role="assistant", text="")]
+        messages[-1]["text"] += "\n\nStreaming answer %d" % i
+        page.evaluate("fetchTranscript(false)")
+        if i in (1, 2):
+            assert page.locator("#interactivePromptCard").is_visible() == (i == 1)
+        page.evaluate("() => new Promise(done => requestAnimationFrame(done))")
+    frames = page.evaluate("cancelAnimationFrame(readingFrame); readingFrames")
+    assert frames and all(connected and abs(dy) <= 2 for connected, dy in frames), frames[-4:]
+    assert "新回复" in page.locator("#jumpBottomBtn").inner_text()
+    before = requests["/api/transcript"]
+    tap("#jumpBottomBtn")
+    page.wait_for_function("() => isViewerNearBottom() && lastTranscriptAssistant.includes('Streaming answer 7')")
+    assert requests["/api/transcript"] == before
+    assert "Streaming answer 7" in page.locator("#transcriptBox").inner_text()
+    # A small deliberate scroll up must also pause following, even when
+    # the old 80px near-bottom threshold would have pulled us back.
+    top = page.evaluate("""() => {
+        cancelViewerScrollSettle();
+        const v = document.getElementById('viewerArea');
+        v.scrollTop -= 48;
+        return v.scrollTop;
+    }""")
+    messages[-1]["text"] += "\n\nAnother paragraph"
+    page.evaluate("fetchTranscript(false)")
+    page.evaluate("() => new Promise(done => requestAnimationFrame(done))")
+    assert abs(page.locator("#viewerArea").evaluate("v => v.scrollTop") - top) <= 2
+    page.locator("#viewerArea").evaluate("v => v.scrollTop = v.scrollHeight")
+    page.wait_for_function("() => isViewerNearBottom() && lastTranscriptAssistant.endsWith('Another paragraph')")
+    messages[-1]["text"] += "\n\nFinished"
+    page.evaluate("fetchTranscript(false)")
+    page.wait_for_function("() => isViewerNearBottom() && lastTranscriptAssistant.endsWith('Finished')")
+    page.locator("#viewerArea").evaluate("v => { cancelViewerScrollSettle(); v.scrollTop = 180; }")
+    messages[-1]["text"] += "\n\nPrevious session"
+    page.evaluate("fetchTranscript(false)")
+    assert page.evaluate("pendingMobileTranscript?.changed")
+    messages[-1]["text"] = "Different session"
+    tap(".mobile-back-btn")
+    layer("list")
+    tap("#sessionList .card[data-key='local::%12']")
+    layer("detail")
+    page.wait_for_function("() => !pendingMobileTranscript && lastTranscriptAssistant === 'Different session'")
+    assert "Previous session" not in page.locator("#transcriptBox").inner_text()
     assert requests["/api/command"] == 0 and not errors, errors
-    print("Mobile UI OK: phone widths, keyboard, scroll, history, lazy render, drafts and zero sends")
+    print("Mobile UI OK: touch, keyboard, history, drafts, streaming scroll, live approvals and zero sends")
 
 
 if __name__ == "__main__":

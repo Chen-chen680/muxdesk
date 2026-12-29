@@ -737,22 +737,37 @@
 </main>
 
 <!-- Modals -->
-<div class="modal-bg" id="tasksModal"><div class="modal wide" style="max-width:780px">
-  <h3>任务与执行记录 <span class="row"><button class="btn" data-action="refresh">刷新</button><button class="btn" onclick="closeModals()">关闭</button></span></h3>
+<div class="modal-bg" id="tasksModal"><div class="modal wide" style="max-width:940px">
+  <h3>项目工作台 <span class="row"><button class="btn" data-action="refresh">刷新</button><button class="btn" onclick="closeModals()">关闭</button></span></h3>
   <div style="max-height:68vh;overflow:auto">
+    <div class="row task-filters">
+      <label>项目 <select class="input" id="taskProject"><option value="">全部项目</option></select></label>
+      <label><input type="checkbox" id="taskBlocked"> 只看待办</label>
+      <label><input type="checkbox" id="taskArchived"> 显示归档</label>
+    </div>
+    <div id="taskSummary" class="task-stats" aria-live="polite"></div>
+    <details id="taskMetrics"><summary>系统响应与采集</summary>
+      <div id="taskMetricsBody" aria-live="polite"></div>
+    </details>
     <details id="taskNew"><summary>＋ 新建任务</summary>
       <form id="taskForm">
         <div class="row"><input class="input" name="project" required maxlength="160" placeholder="项目">
           <input class="input" name="title" required maxlength="160" placeholder="任务名称">
           <label>并发 <input name="parallel" type="number" min="1" max="4" required value="1" style="width:3em"></label></div>
         <p>仅向所选会话发送各步指令。依赖决定执行顺序，跨会话传递结果请在指令中约定产物位置。</p>
+        <button class="btn btn-sm" type="button" data-action="template">使用开发、并行验证、汇总模板</button>
         <div id="taskSteps"></div>
         <button class="btn" type="button" data-action="add">＋ 添加步骤</button>
         <button class="btn" type="button" data-action="remove">删除末步</button>
         <button class="btn btn-primary" type="submit">保存草稿</button>
       </form>
     </details>
-    <label><input type="checkbox" id="taskArchived"> 显示归档</label>
+    <div id="taskNote" hidden>
+      <p>交接草稿仅保留在当前页面。复制前请核对内容并移除敏感信息。</p>
+      <textarea class="input" rows="9" aria-label="交接草稿"></textarea>
+      <button class="btn btn-primary" type="button" data-action="copy-note">复制交接草稿</button>
+      <button class="btn" type="button" data-action="close-note">清除</button>
+    </div>
     <div id="taskList"></div>
   </div>
 </div></div>

@@ -20,6 +20,7 @@ _JS_MODULES = (
     "08_memory.js",
     "09_ku_studio.js",
     "10_ku_editor.js",
+    "16_models.js",
     "11_tasks.js",
     "12_git_diff.js",
     "13_memory_audit.js",
@@ -56,6 +57,22 @@ def load_app_html():
     )
 
 
+# Overlap authenticated reads with static downloads. Only the last event is
+# needed because a cursor gap triggers a full reconciliation.
+_EARLY_READ = """<script>
+(() => {
+  const start = window.muxdeskStartup = {};
+  start.panes = fetch('/api/panes?include_all=1&cursor=1&node=all')
+    .then(r => r.ok ? r.json() : null).catch(() => null);
+  if (typeof EventSource !== 'undefined') {
+    const stream = start.stream = new EventSource('/api/events_stream');
+    start.remember = e => { start.latest = e; };
+    stream.addEventListener('state', start.remember);
+  }
+})();
+</script>"""
+
+
 def load_app_html_split(css_hash="", js_hash=""):
     """Return lightweight HTML shell referencing versioned immutable static assets."""
     html_skel = _read_asset("index.html")
@@ -63,6 +80,8 @@ def load_app_html_split(css_hash="", js_hash=""):
     j_ver = js_hash or JS_HASH
     return (
         html_skel
+        .replace("<style>", '<link rel="preload" as="script" href="/static/app.js?v={}">'.format(j_ver)
+                 + _EARLY_READ + "<style>", 1)
         .replace("<style>\n/*__MUXDESK_CSS__*/\n</style>", '<link rel="stylesheet" href="/static/styles.css?v={}">'.format(c_ver), 1)
         .replace("<script>\n/*__MUXDESK_JS__*/\n</script>", '<script src="/static/app.js?v={}"></script>'.format(j_ver), 1)
     )
@@ -73,6 +92,7 @@ APP_CSS = load_styles_css()
 APP_JS = load_app_js()
 CSS_HASH = hashlib.sha1(APP_CSS.encode("utf-8")).hexdigest()[:12]
 _FEATURES = {
+    "models": ("16_models.js",),
     "viewer": ("05_data_viewer.js",),
     "editor": ("09_ku_studio.js", "10_ku_editor.js"),
     "tasks": ("11_tasks.js",),

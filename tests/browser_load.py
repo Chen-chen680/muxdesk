@@ -6,6 +6,7 @@ import resource
 import subprocess
 import tempfile
 import time
+import threading
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
@@ -17,6 +18,32 @@ from ai_panel.web import hash_password
 
 def tmux(*args):
     return subprocess.check_output(["tmux", *args], text=True, timeout=10)
+
+
+def measure_focus(page, daemon):
+    # Real scheduling, without manually polling the daemon or changing pane titles.
+    worker = threading.Thread(target=daemon._monitor, args=(2.0,), daemon=True)
+    worker.start()
+    try:
+        samples = []
+        for i in range(20):
+            if i % 6 == 0:
+                assert page.evaluate("fetch('/api/tail?node=local&target=%251&lines=20').then(r=>r.json()).then(d=>d.ok)")
+                assert "%1" in daemon._focused()
+            page.wait_for_timeout((i * 71) % 255)
+            marker = "watch-probe-%02d-end" % i
+            start = time.monotonic()
+            tmux("send-keys", "-t", "%1", marker, "Enter")
+            page.wait_for_function("m => allSessionPanes.some(p => p.pane_id === '%1' && (p.last_summary || '').includes(m))",
+                                   arg=marker, timeout=5000)
+            samples.append(round(1000 * (time.monotonic() - start)))
+        assert "focused_poll" in daemon.router.metrics.snapshot()["timings"]
+        print("BROWSER_FOCUS", json.dumps(dict(samples=len(samples), p95_ms=sorted(samples)[18],
+                                               max_ms=max(samples))), flush=True)
+    finally:
+        daemon.request_stop()
+        worker.join(timeout=12)
+        assert not worker.is_alive()
 
 
 def measure(browser, daemon, delay):
@@ -41,9 +68,10 @@ def measure(browser, daemon, delay):
 
     start = time.monotonic()
     page.goto(base, wait_until="domcontentloaded")
-    page.wait_for_function("() => allSessionPanes.length === 50 && sseLive")
+    page.wait_for_function("() => allSessionPanes.length === 50 && sseLive && paneBaseSig && !paneLoad")
     ready = time.monotonic()
     initial = len(requests)
+    initial_panes = requests.count("/api/panes")
     before = heap()
     for i in range(5):
         marker = "tmux-probe-%d-%d" % (delay, i)
@@ -57,12 +85,16 @@ def measure(browser, daemon, delay):
                                arg=marker, timeout=15000)
         timings.append(round((time.monotonic() - issued) * 1000))
     assert page.evaluate("sseLive && allSessionPanes.length === 50")
+    assert requests.count("/api/panes") == initial_panes, requests
     assert not errors, errors
     print("BROWSER_LOAD", json.dumps(dict(
         latency_ms=delay, ready_ms=round((ready - start) * 1000), initial_requests=initial,
         refresh_requests=len(requests) - initial, panes_requests=requests.count("/api/panes"),
         refresh_ms=timings, js_heap_mib=[before, heap()],
         hub_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)), flush=True)
+    if not delay:
+        measure_focus(page, daemon)
+        assert not errors, errors
     page.close()
 
 
@@ -82,10 +114,13 @@ if __name__ == "__main__":
             d.poll_once()
             d.web_server.start()
             with sync_playwright() as pw:
-                browser = pw.chromium.launch()
-                for latency in (0, 180):
-                    measure(browser, d, latency)
-                browser.close()
+                for latency in (180, 0):
+                    # Each network profile starts with an independent cold browser.
+                    browser = pw.chromium.launch()
+                    try:
+                        measure(browser, d, latency)
+                    finally:
+                        browser.close()
         finally:
             d.web_server.stop()
             d.store.close()

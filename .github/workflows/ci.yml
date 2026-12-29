@@ -60,7 +60,11 @@ jobs:
           python -m playwright install --with-deps chromium
           PYTHONPATH=. python tests/browser_smoke.py
           command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+          python scripts/bench_capture.py --rounds 5
+          python scripts/bench_memory.py
+          python scripts/bench_recall.py --rounds 20
           PYTHONPATH=. python tests/browser_load.py
+          PYTHONPATH=. python tests/browser_remote.py
 
   compatibility:
     runs-on: ubuntu-latest

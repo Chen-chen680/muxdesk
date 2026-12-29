@@ -80,21 +80,9 @@ class NodeHub:
             return {"ok": False, "error": "invalid node_id (must be non-empty and not 'local')"}
         now = time.time()
         panes = payload.get("panes") if isinstance(payload.get("panes"), list) else []
-        norm_panes: List[Dict[str, Any]] = []
-        counts: Dict[str, int] = {}
-        for p in panes:
-            if not isinstance(p, dict):
-                continue
-            item = dict(p)
-            item["node_id"] = node_id
-            item["remote_key"] = "{}::{}".format(node_id, item.get("pane_id", ""))
-            st = str(item.get("status", "idle"))
-            if item.get("tracked", True) and st not in ("shell", "exited"):
-                counts[st] = counts.get(st, 0) + 1
-            norm_panes.append(item)
-
         changed_for_sse = False
         should_persist = False
+        cursor = uuid.uuid4().hex
         in_ver = str(payload.get("version", "")).strip()
         in_ver_t = _parse_semver(in_ver)
         with self._lock:
@@ -109,9 +97,35 @@ class NodeHub:
                 if in_ver_t > best[0] and best[1]:
                     dups = self._dup_agent_vers.setdefault(node_id, {})
                     dups[best[1]] = best[2]
+            prev_node = self._nodes.get(node_id)
+            if "base" in payload:
+                removed = payload.get("removed", [])
+                if (not prev_node or not payload["base"] or prev_node.get("cursor") != payload["base"]
+                        or prev_node.get("version") != in_ver or not isinstance(removed, list)
+                        or not isinstance(payload.get("panes"), list)):
+                    return {"ok": True, "resync": True}
+                merged = {p["pane_id"]: p for p in prev_node["panes"]}
+                for key in removed:
+                    if not isinstance(key, str):
+                        return {"ok": False, "error": "invalid removal"}
+                    merged.pop(key, None)
+                for pane in panes:
+                    if not isinstance(pane, dict) or not isinstance(pane.get("pane_id"), str):
+                        return {"ok": False, "error": "invalid pane"}
+                    merged[pane["pane_id"]] = pane
+                panes = list(merged.values())
+            norm_panes = []
+            counts = {}
+            for p in panes:
+                if not isinstance(p, dict) or not isinstance(p.get("pane_id"), str):
+                    continue
+                item = dict(p, node_id=node_id, remote_key=node_id + "::" + p["pane_id"])
+                st = str(item.get("status", "idle"))
+                if item.get("tracked", True) and st not in ("shell", "exited"):
+                    counts[st] = counts.get(st, 0) + 1
+                norm_panes.append(item)
             if in_ver:
                 self._best_agent_ver[node_id] = (in_ver_t, in_ver, now)
-            prev_node = self._nodes.get(node_id)
             prev_sig = self._node_persist_meta.get(node_id)
             node_rec = {
                 "node_id": node_id,
@@ -121,6 +135,7 @@ class NodeHub:
                 "version": in_ver,
                 "capabilities": payload.get("capabilities") or [],
                 "panes": norm_panes,
+                "cursor": cursor,
                 "counts": counts,
                 "last_seen": now,
                 "skills_summary": payload.get("skills_summary") or {},
@@ -134,7 +149,8 @@ class NodeHub:
                 should_persist = True
             def signatures(node):
                 return {p["remote_key"]: (p.get("status"), p.get("last_output_hash"), p.get("last_summary"),
-                                          p.get("stale"), p.get("instance"), p.get("session"))
+                                          p.get("stale"), p.get("instance"), p.get("session"),
+                                          p.get("title"), p.get("target"), p.get("cwd"), p.get("tracked"), p.get("tool"))
                         for p in (node or {}).get("panes", [])}
             old, new = signatures(prev_node), signatures(node_rec)
             changed_keys = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
@@ -149,6 +165,8 @@ class NodeHub:
             except Exception:
                 pass
         resp: Dict[str, Any] = {"ok": True, "node_id": node_id, "server_ts": now}
+        if "heartbeat_delta_v1" in node_rec["capabilities"]:
+            resp["cursor"] = cursor
         if self._memories_rev_fn is not None:
             try:
                 resp["memories_rev"] = str(self._memories_rev_fn() or "")
@@ -297,7 +315,7 @@ class NodeHub:
                 for p in info.get("panes") or []:
                     if not include_all and not p.get("tracked", True):
                         continue
-                    out.append(dict(p))
+                    out.append(dict(p, can_deliver="deliver_v1" in info.get("capabilities", [])))
         return out
 
     def aggregate_counts(self, local_counts: Dict[str, int]) -> Dict[str, int]:

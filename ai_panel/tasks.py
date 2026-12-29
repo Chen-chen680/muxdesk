@@ -6,6 +6,7 @@ import uuid
 
 from . import a2a
 from .agent_shared import CLI_PROFILES
+from .sanitizer import redact_secrets
 
 BLOCKED = {"approval", "failed", "offline", "unknown", "waiting_input"}
 
@@ -84,6 +85,35 @@ class TaskService:
                     title=_text(data.get("title"), 160, "标题"), state="draft", parallel=limit, steps=steps)
         self.store.save_task(task)
         return task
+
+    def handoff_note(self, user, task_id, revision):
+        """Generate an editable, read-only handoff from a single owned task revision."""
+        task = self.store.get_task(user, task_id)
+        if not task or task["revision"] != revision:
+            raise ValueError("任务不存在或已更新，请刷新后重新生成")
+        states = {"pending": "待执行", "approval": "待批准", "running": "进行中", "done": "已完成",
+                  "waiting_input": "等待输入", "failed": "失败", "unknown": "结果未知", "offline": "离线"}
+        lines = [task["project"] + " / " + task["title"], "任务版本 " + str(revision),
+                 "交接信息仅供核对，执行中的步骤和结果未知的步骤请勿重复发送。"]
+        for step in task["steps"]:
+            state = step["state"]
+            deps = ", ".join(str(i) for i in step["after"]) or "无"
+            lines.extend(["", "#{}  {}  {} / {}  依赖 {}".format(
+                step["id"], states.get(state, state), step["node"], step["session"], deps),
+                "目标  " + redact_secrets(step["prompt"])[:300]])
+            if state == "done":
+                # Never turn a failed attempt or terminal echo into a verified result.
+                runs = step["runs"]
+                result = step.get("summary") or (runs[-1].get("summary") if runs else "")
+                if result:
+                    lines.append("结果  " + redact_secrets(str(result))[:750])
+                if step.get("artifact"):
+                    lines.append("产物  " + redact_secrets(step["artifact"])[:400])
+            elif state in BLOCKED:
+                lines.append("下一步  请人工核对原会话的执行状态和待办事项。")
+            elif step["gate"]:
+                lines.append("下一步  执行前需要批准。")
+        return redact_secrets("\n".join(lines))
 
     def execute(self, user, data):
         with self.lock:

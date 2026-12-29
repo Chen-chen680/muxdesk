@@ -60,6 +60,19 @@ class DeliveryTests(unittest.TestCase):
                         "X-Requested-With": "ai-panel", "Content-Type": "application/json"}
         return web
 
+    def test_heartbeat_endpoint_preserves_snapshot_on_missing_delta_cursor(self):
+        web = self.server()
+        web.agent_token = "test"
+        web.hub.heartbeat(dict(node_id="remote", panes=[self.pane]))
+        headers = {"Authorization": "Bearer test", "Content-Type": "application/json"}
+        for endpoint, extra in (("heartbeat_delta", {}), ("heartbeat", {"base": "a"})):
+            body = json.dumps(dict(node_id="remote", panes=[], **extra)).encode()
+            req = urllib.request.Request(self.url + "/api/agent/" + endpoint, body, headers)
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.opener.open(req, timeout=3)
+            self.assertEqual(error.exception.code, 400)
+            self.assertEqual(web.hub.remote_pane("remote", "%1")["session"], "one")
+
     def test_concurrent_short_connections(self):
         web = self.server()
         self.assertGreaterEqual(web._server.request_queue_size, 64)
@@ -281,6 +294,46 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(rpc.call_count, 1)
             self.assertEqual(rpc.call_args[0][1], "deliver")
             self.assertEqual(self.store.get_queue_item(item["queue_id"])["status"], "unknown")
+
+    def test_metrics_require_auth_and_contain_no_pane_text(self):
+        self.server()
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.opener.open(self.url + "/api/metrics")
+        self.assertEqual(error.exception.code, 401)
+        req = urllib.request.Request(self.url + "/api/metrics", headers=self.headers)
+        with self.opener.open(req) as response:
+            report = json.load(response)
+        self.assertEqual(report["latest"]["captured"], 1)
+        self.assertNotIn("ready", json.dumps(report))
+
+    def test_targeted_poll_skips_unrelated_panes_and_queue_dispatch(self):
+        self.scan.return_value = [self.pane, dict(self.pane, pane_id="%2", pane_pid=102)]
+        self.d.poll_once()
+        self.capture.reset_mock()
+        self.d.watch_pane("%2")
+        with patch.object(self.d, "_dispatch_queue") as dispatch:
+            self.d.poll_once(self.d._focused())
+        dispatch.assert_not_called()
+        self.assertEqual(self.capture.call_count, 1)
+        self.assertEqual(self.capture.call_args[0][0], "%2")
+        self.assertEqual(self.store.get_pane("%1")["alive"], 1)
+
+    def test_delta_replay_change_delete_and_gap(self):
+        web = self.server()
+        base = web._get_state_snapshot()["sig"]
+        web.hub.heartbeat(dict(node_id="node", panes=[dict(self.pane, status="idle")]))
+        second = web._get_state_snapshot()
+        event = web.state_event(base, second)
+        self.assertEqual(event["delta"]["upsert"][0]["remote_key"], "node::%1")
+        self.assertNotIn("delta", web.state_event("invalid", second))
+        web.hub.heartbeat(dict(node_id="node", panes=[]))
+        last = web._get_state_snapshot()
+        self.assertEqual(web.state_event(second["sig"], last)["delta"]["removed"], ["node::%1"])
+        req = urllib.request.Request(self.url + "/api/events_stream?since=" + second["sig"], headers=self.headers)
+        with self.opener.open(req, timeout=4) as stream:
+            event = next(json.loads(x[5:]) for x in stream if x.startswith(b"data:"))
+        self.assertEqual(event["delta"]["base"], second["sig"])
+        self.assertEqual(event["delta"]["removed"], ["node::%1"])
 
     def test_sse_stream_carries_consecutive_pane_keys(self):
         web = self.server()

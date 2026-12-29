@@ -884,6 +884,18 @@ class StateStore:
                 ).fetchone()
             return self._row_to_memory(row) if row else None
 
+    def memory_index_rows(self, username, include_pending=False):
+        """Internal snapshot for recall/export, independent of Web paging limits."""
+        statuses = ("active", "pending") if include_pending else ("active",)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM memories WHERE username = ? AND status IN ({}) "
+                "ORDER BY pinned DESC, updated_at DESC, id".format(",".join("?" for _ in statuses)),
+                (username,) + statuses,
+            ).fetchall()
+        # JSON parsing must not block the delivery queue's SQLite lock.
+        return [self._row_to_memory(row) for row in rows]
+
     def list_memories_raw(
         self,
         username: str,

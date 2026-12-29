@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -74,6 +75,11 @@ class MonitorDaemon:
         self.store = StateStore(get_db_path())
         self.notifier = Notifier(cfg, self.store)
         self.router = CommandRouter(cfg, self.store, self.notifier)
+        self._wake = threading.Event()
+        self._focus_lock = threading.Lock()
+        self._focus = {}
+        self.router.on_interaction = self.watch_pane
+        self.router.commands.states.on_sent = self.watch_pane
         self.unix_server = UnixControlServer(get_socket_path(cfg), self.router)
         self.http_server: Optional[HttpControlServer] = None
         if cfg.get("http", {}).get("enabled"):
@@ -143,13 +149,41 @@ class MonitorDaemon:
             except OSError as exc:
                 logger.warning("upload prune failed: %s", exc)
 
+    def watch_pane(self, pid):
+        if not pid.startswith("%") or not pid[1:].isdigit():
+            return
+        now = time.monotonic()
+        with self._focus_lock:
+            new = self._focus.get(pid, 0) <= now
+            if len(self._focus) < 16 or pid in self._focus:
+                self._focus[pid] = now + 5
+                if new:
+                    self._wake.set()
+
+    def _focused(self):
+        with self._focus_lock:
+            self._focus = {k: until for k, until in self._focus.items() if until > time.monotonic()}
+            return set(self._focus)
+
     def request_stop(self, signum: int = 0, frame: Any = None) -> None:
         logger.info("received stop signal (%s)", signum)
         self._stop = True
+        self._wake.set()
 
-    def poll_once(self) -> int:
+    def poll_once(self, focus=None) -> int:
+        started = time.monotonic()
+        try:
+            return self._poll_once(focus)
+        finally:
+            self.router.metrics.observe("focused_poll" if focus else "poll", time.monotonic() - started)
+
+    def _poll_once(self, focus) -> int:
         now = time.time()
-        snapshot = {p["pane_id"]: p for p in self.store.list_panes(include_dead=True)}
+        if focus:
+            rows = (self.store.get_pane(pid) for pid in focus)
+            snapshot = {p["pane_id"]: p for p in rows if p}
+        else:
+            snapshot = {p["pane_id"]: p for p in self.store.list_panes(include_dead=True)}
         existing_list = [p for p in snapshot.values() if p["alive"]]
         try:
             panes = tmux_ctl.list_panes()
@@ -166,7 +200,7 @@ class MonitorDaemon:
         need_ps = (not self._last_procs) or ((now - self._last_ps_at) >= 15.0)
         if not need_ps:
             for info_chk in panes:
-                if info_chk.get("dead"):
+                if info_chk.get("dead") or (focus and info_chk["pane_id"] not in focus):
                     continue
                 pid_c = str(info_chk["pane_id"])
                 c_ent = self._pane_tool_cache.get(pid_c)
@@ -175,6 +209,9 @@ class MonitorDaemon:
                     break
         if need_ps:
             procs, children = tmux_ctl.list_process_tree()
+            # Never keep a tool classification from an older process tree,
+            # even when the current scan only revisits focused panes.
+            self._pane_tool_cache.clear()
             self._last_procs = procs
             self._last_children = children
             self._last_ps_at = now
@@ -191,10 +228,13 @@ class MonitorDaemon:
         capture_lines = int(self.cfg.get("capture_lines", 120))
         include_shells = bool(self.cfg.get("include_plain_shells", False))
 
+        due = []
         for info in panes:
             if info.get("dead"):
                 continue
             pane_id = str(info["pane_id"])
+            if focus and pane_id not in focus:
+                continue
             pane_pid = int(info["pane_pid"])
             cur_cmd = str(info["current_command"])
             cur_title = str(info["title"])
@@ -222,18 +262,35 @@ class MonitorDaemon:
 
             seen_ids.add(pane_id)
             prev = existing_map.get(pane_id)
-            # Adaptive tiered capture: hot panes stay at 2s; unchanged idle/done panes capture every 8s.
-            if prev is not None:
+            # Empty activity fields are not proof of inactivity. Coarse timestamps
+            # can miss output in the same second as the previous capture.
+            if prev is not None and not focus:
                 prev_st_chk = str(prev.get("status", "idle"))
                 last_cap_t, last_cap_act = self._pane_last_cap.get(pane_id, (0.0, -1))
                 is_cold = prev_st_chk in ("idle", "done")
-                act_unchanged = (cur_act > 0 and cur_act == last_cap_act)
+                act_unchanged = (0 < cur_act == last_cap_act and cur_act < int(last_cap_t))
                 title_same = (cur_title == str(prev.get("title", "")))
                 if (is_cold and act_unchanged and title_same and not prev["stale"]
+                        and all(prev.get(k) == info.get(k) for k in ("cwd", "target", "window_index", "pane_index"))
+                        and prev.get("tool") == tool
                         and prev["pane_pid"] == pane_pid and prev["session"] == info["session"]
                         and prev["instance"] == info.get("instance", "") and (now - last_cap_t) < 8.0):
                     continue
-            ok, raw_out = tmux_ctl.capture_pane(pane_id, lines=capture_lines)
+            due.append((info, tool))
+
+        stats = {}
+        started = time.monotonic()
+        captured = tmux_ctl.capture_many([p for p, _ in due], capture_lines,
+                                         self.cfg.get("capture_batch_size", 10), stats)
+        self.router.metrics.observe("capture", time.monotonic() - started, panes=len(seen_ids),
+                                    captured=len(due), activity_missing=sum(not p.get("activity") for p in panes),
+                                    **stats)
+        for info, tool in due:
+            pane_id = str(info["pane_id"])
+            pane_pid = int(info["pane_pid"])
+            cur_act = int(info.get("activity") or 0)
+            prev = existing_map.get(pane_id)
+            ok, raw_out = captured[pane_id]
             if not ok:
                 if prev and not prev["stale"]:
                     dirty_panes.append(dict(prev, stale=1))
@@ -416,7 +473,7 @@ class MonitorDaemon:
         # Mark vanished panes as exited.
         for existing in existing_list:
             pid_key = str(existing["pane_id"])
-            if pid_key.startswith("hook:"):
+            if focus or pid_key.startswith("hook:"):
                 continue
             if pid_key not in seen_ids:
                 self._pane_raw_cache.pop(pid_key, None)
@@ -459,13 +516,38 @@ class MonitorDaemon:
             if changed_keys and self.web_server:
                 self.web_server.notify_state_change(changed_keys=changed_keys)
 
-        self._dispatch_queue()
-        self._maybe_prune_storage(now)
+        if not focus:
+            self._dispatch_queue()
+            self._maybe_prune_storage(now)
         return len(seen_ids)
 
     def _dispatch_queue(self) -> None:
         queue = self.router.queue if hasattr(self, "router") else CommandService(self.cfg, self.store).queue
         queue.dispatch()
+
+    def _monitor(self, poll_interval):
+        next_scan = 0.0
+        while not self._stop:
+            self._wake.clear()
+            started = time.monotonic()
+            focused = self._focused()
+            full = started >= next_scan
+            try:
+                if full:
+                    next_scan = started + poll_interval
+                    self.poll_once()
+                    self._maybe_flush_memory_hits(time.time())
+                elif focused:
+                    self.poll_once(focused)
+            except Exception:
+                logger.exception("poll_once error")
+            deadline = min(next_scan, started + .3) if focused else next_scan
+            # Debounce repeated browser events and bound shutdown latency.
+            while not self._stop and time.monotonic() < deadline:
+                if self._wake.wait(max(0, min(.2, deadline - time.monotonic()))):
+                    break
+            if time.monotonic() >= deadline:
+                time.sleep(.01)
 
     def run_forever(self) -> None:
         pid_path = get_pid_path()
@@ -486,18 +568,7 @@ class MonitorDaemon:
         poll_interval = max(0.5, float(self.cfg.get("poll_interval_sec", 2.0)))
         logger.info("ai-panel daemon started (pid=%d, poll=%.1fs)", os.getpid(), poll_interval)
         try:
-            while not self._stop:
-                t0 = time.time()
-                try:
-                    self.poll_once()
-                    self._maybe_flush_memory_hits(time.time())
-                except Exception as exc:
-                    logger.exception("poll_once error: %s", exc)
-                elapsed = time.time() - t0
-                sleep_left = max(0.1, poll_interval - elapsed)
-                end_at = time.time() + sleep_left
-                while not self._stop and time.time() < end_at:
-                    time.sleep(0.2)
+            self._monitor(poll_interval)
         finally:
             logger.info("ai-panel daemon shutting down")
             self.unix_server.stop()

@@ -12,6 +12,7 @@ from .store import pane_instance
 class PaneStateService:
     def __init__(self, store):
         self.store = store
+        self.on_sent = None
 
     def commit_hook(self, pane, status, tool, now, summary, name):
         # Capture happens outside the transaction. Rebase a late Hook on a newer
@@ -43,6 +44,8 @@ class PaneStateService:
         if not self.store.upsert_pane(rec, event) and event:
             # A newer Hook or poll won. Preserve its status and still audit the action.
             self.store.add_event(**event)
+        if self.on_sent:
+            self.on_sent(pane["pane_id"])
 
 
 class CommandService:

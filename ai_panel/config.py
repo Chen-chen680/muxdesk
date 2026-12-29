@@ -64,6 +64,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "summary_lines": 12,
     "tail_default_lines": 40,
     "capture_lines": 120,
+    "capture_batch_size": 10,
     "include_plain_shells": False,
     "socket_path": "",
     "http": {

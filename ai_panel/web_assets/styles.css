@@ -4220,3 +4220,26 @@
   }
   .ml-btw-badge .btw-dot { background: #c084fc; width: 5px; height: 5px; }
   .ml-btw-badge:hover { background: rgba(192, 132, 252, .26); }
+
+/* Project workflows and bounded runtime metrics. */
+#tasksModal .task-filters {flex-wrap:wrap;gap:14px}
+#tasksModal .task-filters select {width:auto;max-width:48vw}
+#tasksModal .task-stats {display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0}
+#tasksModal .task-stats div {padding:10px;border:1px solid var(--border);border-radius:10px}
+#tasksModal .task-stats strong {display:block;font-size:20px;font-variant-numeric:tabular-nums}
+#tasksModal .task-stats span {font-size:12px;color:var(--muted)}
+#tasksModal details {margin:10px 0}
+#tasksModal summary {cursor:pointer;overflow-wrap:anywhere}
+#taskList section {padding:8px 0;overflow-wrap:anywhere}
+#taskList progress {width:100%;accent-color:var(--accent)}
+#taskList button {margin:2px 4px 2px 0}
+#taskList .task-flow {display:grid;grid-auto-flow:column;gap:6px;overflow:auto;padding:8px 0;justify-content:start}
+#taskList .task-flow button {white-space:nowrap}
+#taskList [data-state="approval"],#taskList [data-state="unknown"] {border-color:var(--accent)}
+#taskList [data-state="failed"],#taskList [data-state="offline"] {color:var(--err)}
+#taskList [data-state="done"] {color:var(--done)}
+#taskNote textarea {width:100%;resize:vertical;line-height:1.6}
+#taskMetricsBody {overflow-x:auto}
+#taskMetricsBody table {border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+#taskMetricsBody :is(td,th) {text-align:right;padding:6px;white-space:nowrap}
+#taskMetricsBody :is(td,th):first-child {text-align:left}

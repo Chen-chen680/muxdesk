@@ -168,7 +168,9 @@ Choose **Save draft** for browser-only storage per node and pane. **Send when id
 
 The **Tasks** panel stores project steps and run history. Select the target, earlier step numbers, optional approval gates and a concurrency limit of 1–4. Save, then explicitly start the workflow. Review interrupted runs in the terminal before confirming, handing off or retrying. Dependencies control order. Use shared artifact paths when a later session needs earlier results.
 
-**Upgrading to 0.3.41** — Stop the old Hub and back up its SQLite database before opening it. Schema v5 adds memory history and review metadata. Upgrade Agents and refresh their memory snapshots to apply scope and expiry rules offline. When upgrading from versions before 0.3.40, schema v4 moves legacy pending rows to `review`. Interrupted sends become `unknown`. Neither state replays automatically. Refresh open browsers and reconcile these rows before reissuing a prompt. Quarantine pending rows before downgrading. See the [upgrade notes in Chinese](docs/UPGRADE-0.3.40.zh-CN.md).
+**Upgrading to 0.3.42** — The database stays at schema v5. Update the Hub first, reload the Web UI, then update Agents to enable incremental heartbeats. Older Agents continue to send full snapshots.
+
+**Upgrading from before 0.3.41** — Stop the old Hub and back up its SQLite database before opening it. Schema v5 adds memory history and review metadata. Upgrade Agents and refresh their memory snapshots to apply scope and expiry rules offline. When upgrading from versions before 0.3.40, schema v4 moves legacy pending rows to `review`. Interrupted sends become `unknown`. Neither state replays automatically. Refresh open browsers and reconcile these rows before reissuing a prompt. Quarantine pending rows before downgrading. See the [upgrade notes in Chinese](docs/UPGRADE-0.3.40.zh-CN.md).
 
 ### Cross-node Agent-to-Agent (A2A) calls
 
@@ -295,6 +297,8 @@ python3 -m unittest discover -s tests -q
 ## Roadmap
 
 The [development plan (in Chinese)](docs/DEVELOPMENT_PLAN.zh-CN.md) outlines milestones and acceptance tests for command delivery, multi-node coordination, and task orchestration.
+
+See the [performance and collaboration roadmap (in Chinese)](docs/PERFORMANCE_ROADMAP.zh-CN.md) for the workspace, incremental updates, memory search and reproducible benchmarks.
 
 - [ ] Multi-agent visual workflow orchestration (DAG / parallel hand-offs built on A2A)
 - [x] Optional CLI binary alias (`bin/muxdesk`) alongside `bin/ai-panel`

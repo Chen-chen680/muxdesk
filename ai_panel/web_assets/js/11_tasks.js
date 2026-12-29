@@ -4,6 +4,10 @@ function startTasks() {
   const form = document.getElementById('taskForm');
   const steps = document.getElementById('taskSteps');
   const list = document.getElementById('taskList');
+  const project = document.getElementById('taskProject');
+  const blocked = document.getElementById('taskBlocked');
+  const note = document.getElementById('taskNote');
+  const metrics = document.getElementById('taskMetrics');
   const archive = document.getElementById('taskArchived');
   const labels = {draft:'草稿', running:'执行中', paused:'已暂停', done:'完成', archived:'已归档',
     pending:'待执行', approval:'待批准', waiting_input:'会话等待输入', offline:'会话失联',
@@ -22,15 +26,17 @@ function startTasks() {
     const sel = element(parent, 'select', undefined, 'input');
     sel.required = true;
     element(sel, 'option', '选择 AI 会话').value = '';
-    for (const p of allSessionPanes) {
-      if (!p.instance || !p.tracked || p.stale || p.status === 'exited' ||
+    const ready = p => p.status === 'idle' || p.status === 'done';
+    const candidates = [...allSessionPanes].sort((a,b) => Number(ready(b)) - Number(ready(a)));
+    for (const p of candidates) {
+      if (!p.instance || !p.tracked || p.can_deliver === false || p.stale || p.status === 'exited' ||
           !['claude','codex','agy','agent'].includes(p.tool)) continue;
-      const opt = element(sel, 'option', p.node_id + ' / ' + p.session + ' ' + p.pane_id);
+      const opt = element(sel, 'option', p.node_id + ' / ' + p.session + ' ' + p.pane_id + ' · ' + p.tool + (ready(p) ? ' · 空闲' : ' · 忙碌'));
       opt.value = JSON.stringify({node:p.node_id,target:p.pane_id,instance:p.instance});
     }
     return sel;
   }
-  function addStep() {
+  function addStep(spec) {
     if (steps.childElementCount >= 32) return;
     const box = element(steps, 'fieldset');
     const n = steps.childElementCount;
@@ -45,19 +51,89 @@ function startTasks() {
     after.value = n > 1 ? String(n-1) : '';
     after.disabled = n === 1;
     const gate = element(box, 'label', '执行前人工批准 ');
-    element(gate, 'input').type = 'checkbox';
+    const approval = element(gate, 'input');
+    approval.type = 'checkbox';
+    if (spec && spec.after) {
+      prompt.value = spec.prompt;
+      after.value = spec.after.join(', ');
+      approval.checked = !!(spec.gate || spec.approved_by);
+    }
   }
-  let sequence = 0, timer;
+  const needsReview = s => ['approval','offline','unknown','failed','waiting_input'].includes(s.state);
+  let sequence = 0, timer, tasks = [], noteSeq = 0;
+  function draw() {
+    const rows = tasks.filter(t => (archive.checked || t.state !== 'archived') &&
+      (!project.value || t.project === project.value) && (!blocked.checked || t.steps.some(needsReview)));
+    list.replaceChildren();
+    const summary = document.getElementById('taskSummary');
+    summary.replaceChildren();
+    const all = rows.flatMap(t=>t.steps);
+    for (const [label, n] of [['任务', rows.length], ['执行中', all.filter(s=>s.state==='running').length],
+      ['待处理', all.filter(needsReview).length], ['已完成步骤',all.filter(s=>s.state==='done').length]]) {
+      const stat = element(summary,'div');
+      element(stat,'strong',n);
+      element(stat,'span',label);
+    }
+    if (!rows.length) element(list,'p','当前没有匹配的任务');
+    for (const t of rows) render(t);
+  }
+  async function showMetrics() {
+    if (!metrics.open) return;
+    const box = document.getElementById('taskMetricsBody');
+    try {
+      const res = await apiGet('/api/metrics');
+      if (!res?.ok) throw new Error();
+      box.replaceChildren();
+      const m = res.latest;
+      element(box,'p','运行 ' + Math.floor(res.uptime_sec / 60) + ' 分钟 · 最近一次采集 ' +
+        (m.captured || 0) + ' 个窗格 · ' + (m.commands || 0) + ' 次命令 · 失败 ' + (m.failures || 0) + ' 次');
+      const table = element(box,'table');
+      const header = element(table,'tr');
+      for (const col of ['环节','样本','P50 (ms)','P95 (ms)','P99 (ms)']) element(header,'th',col);
+      const names = {poll:'完整轮询', focused_poll:'当前会话轮询', capture:'终端采集'};
+      for (const [key, row] of Object.entries(res.timings)) {
+        const tr = element(table,'tr');
+        for (const v of [names[key] || key, row.samples, row.p50_ms, row.p95_ms, row.p99_ms]) element(tr,'td',v);
+      }
+    } catch (_) { box.textContent = '暂时无法读取指标，请刷新。'; }
+  }
+  function template(specs, name, parallel) {
+    if ((form.elements.title.value || Array.from(steps.querySelectorAll('textarea,select')).some(e=>e.value)) &&
+        !confirm('使用模板替换未保存的步骤和任务名称？')) return;
+    form.elements.title.value = name;
+    if (project.value) form.elements.project.value = project.value;
+    form.elements.parallel.value = String(parallel);
+    steps.replaceChildren();
+    for (const spec of specs) addStep(spec);
+    const panel = document.getElementById('taskNew');
+    panel.open = true;
+    panel.scrollIntoView({block:'nearest'});
+  }
+  async function preview(t) {
+    const seq = ++noteSeq;
+    if (!note.hidden && !confirm('用最新任务信息覆盖当前交接草稿？')) return;
+    try {
+      const data = await apiGet('/api/tasks/handoff?id=' + encodeURIComponent(t.id) + '&revision=' + t.revision);
+      if (seq !== noteSeq || !modal.classList.contains('open')) return;
+      if (!data?.ok) { toast('任务已变化，请刷新后重新生成', true); return; }
+      note.querySelector('textarea').value = data.note;
+      note.hidden = false;
+      note.scrollIntoView({block:'nearest'});
+    } catch (_) { toast('无法读取交接信息',true); }
+  }
   async function refresh() {
     clearTimeout(timer);
     const seq = ++sequence;
     try {
       const res = await apiGet('/api/tasks');
       if (seq !== sequence || !res || !res.ok) return;
-      list.replaceChildren();
-      const tasks = res.tasks.filter(t => archive.checked || t.state !== 'archived');
-      if (!tasks.length) element(list,'p','暂无任务');
-      for (const t of tasks) render(t);
+      tasks = res.tasks;
+      const selected = project.value;
+      const names = [...new Set(tasks.map(t=>t.project))].sort();
+      project.replaceChildren(new Option('全部项目',''), ...names.map(name=>new Option(name,name)));
+      if (names.includes(selected)) project.value = selected;
+      draw();
+      showMetrics();
       if (modal.classList.contains('open') && tasks.some(t => t.steps.some(s => s.state === 'running'))) {
         timer = setTimeout(refresh, 3000);
       }
@@ -90,11 +166,29 @@ function startTasks() {
         button.disabled = false;
       };
     }
+    const flow = element(card,'div',undefined,'task-flow');
+    const stages = new Map();
+    for (const s of t.steps) {
+      const col = 1 + Math.max(0,...s.after.map(id=>stages.get(id)));
+      stages.set(s.id,col);
+      const step = element(flow,'button','#' + s.id + ' ' + labels[s.state],'btn btn-sm');
+      step.style.gridColumn = String(col);
+      step.dataset.state = s.state;
+      step.title = s.after.length ? '依赖 ' + s.after.join(', ') : '无前置依赖';
+      step.onclick = () => {
+        const detail = card.querySelector('[data-step="' + s.id + '"] details');
+        detail.open = true;
+        detail.scrollIntoView({block:'nearest'});
+      };
+    }
+    element(card,'button','生成交接草稿','btn btn-sm').onclick = () => preview(t);
+    element(card,'button','复用步骤','btn btn-sm').onclick = () => template(t.steps,t.title,t.parallel);
     if (['draft','paused'].includes(t.state)) action(card,'启动 / 继续','start');
     if (t.state === 'running') action(card,'暂停后续步骤','pause');
     else if (t.state !== 'archived') action(card,'归档','archive');
     for (const s of t.steps) {
       const row = element(card,'div');
+      row.dataset.step = s.id;
       const deps = s.after.length ? ' ← ' + s.after.join(', ') : '';
       element(row,'p','#' + s.id + deps + ' · ' + s.node + ' / ' + s.session + ' ' + s.target +
         ' · ' + labels[s.state] + (s.gate ? ' · 需批准' : ''));
@@ -125,9 +219,22 @@ function startTasks() {
     element(card,'hr');
   }
   modal.refreshTasks = refresh;
-  archive.onchange = refresh;
+  archive.onchange = blocked.onchange = project.onchange = draw;
+  metrics.ontoggle = showMetrics;
+  modal.querySelector('[data-action="copy-note"]').onclick = () => copyText(note.querySelector('textarea').value);
+  modal.querySelector('[data-action="close-note"]').onclick = () => {
+    noteSeq++;
+    note.querySelector('textarea').value = '';
+    note.hidden = true;
+  };
+  modal.querySelector('[data-action="template"]').onclick = () => template([
+    {after:[],prompt:'实现需求，并记录变更文件和验证方法。'},
+    {after:[1],prompt:'执行回归测试，记录测试结果和未覆盖场景。'},
+    {after:[1],prompt:'独立审查变更，列出风险和建议。'},
+    {after:[2,3],gate:true,prompt:'核对测试和审查结果，汇总交付清单。'}
+  ], '开发与验证', 2);
   modal.querySelector('[data-action="refresh"]').onclick = refresh;
-  modal.querySelector('[data-action="add"]').onclick = addStep;
+  modal.querySelector('[data-action="add"]').onclick = () => addStep();
   modal.querySelector('[data-action="remove"]').onclick = () => {
     if (steps.childElementCount > 1) steps.lastElementChild.remove();
   };
@@ -142,6 +249,7 @@ function startTasks() {
     const submit = form.querySelector('[type="submit"]');
     submit.disabled = true;
     if (await post(data)) {
+      project.value = form.elements.project.value.trim(); blocked.checked = false; draw();
       form.reset(); steps.replaceChildren(); addStep();
       document.getElementById('taskNew').open = false;
     }

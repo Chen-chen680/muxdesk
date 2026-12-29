@@ -22,6 +22,8 @@ from . import web_agents, web_memory, web_sessions
 from . import ku_doc, memory, transcript, updater, uploads
 from .config import resource_path
 from .hub import NodeHub
+from .view_reads import ViewReads
+from .agent_shared import tail_signature
 from .router import CommandRouter
 from .tasks import TaskService
 from .web_static import APP_CSS, APP_HTML, APP_HTML_SPLIT, BOOT_JS, FEATURE_JS, FEATURE_VERSIONS, CSS_HASH, JS_HASH, LOGIN_HTML
@@ -167,6 +169,7 @@ class WebConsoleServer:
             self.agent_token = secrets.token_urlsafe(24)
         self.sessions = _SessionManager(int(web_cfg.get("session_ttl_sec", 604800)), store=router.store)
         self.router = router
+        self.views = ViewReads()
         self.store = router.store
         mem_cfg = (full_cfg or {}).get("memory") if isinstance((full_cfg or {}).get("memory"), dict) else {}
         mem_aliases = mem_cfg.get("project_aliases") if isinstance(mem_cfg.get("project_aliases"), dict) else {}
@@ -191,6 +194,8 @@ class WebConsoleServer:
         self._sse_lock = threading.Lock()
         self._sse_cond = threading.Condition(self._sse_lock)
         self._sse_version = 0
+        self._recent_signatures = {}
+        router.on_hook = self.notify_state_change
         self._sse_cache: Optional[Dict[str, Any]] = None
         self._sse_changes: Dict[int, List[str]] = {}
         self.hub = NodeHub(
@@ -226,6 +231,23 @@ class WebConsoleServer:
         self._login_raw = LOGIN_HTML.encode("utf-8")
         self._login_gz = gzip.compress(self._login_raw, compresslevel=6)
         self._login_etag = '"{}"'.format(hashlib.sha1(self._login_raw).hexdigest()[:16])
+
+    def read_view(self, user, node, kind, args):
+        if kind not in ("tail", "transcript"):
+            raise ValueError("not a read-only pane view")
+        pid = args["target"]
+        local = node == "local"
+        if local and self.router.on_interaction:
+            self.router.on_interaction(pid)
+        pane = (self.store.get_pane(pid) if local else self.hub.remote_pane(node, pid)) or {}
+        key = (user, node, pane.get("instance"), kind, tuple(sorted(args.items())))
+
+        def load():
+            if local:
+                return self.router.execute(kind, args, source="web:" + user)
+            return self.hub.call_node(node, kind, args)
+
+        return self.views.read(key, load)
 
     def notify_state_change(self, changed_keys: Optional[List[str]] = None) -> None:
         with self._sse_cond:
@@ -273,25 +295,49 @@ class WebConsoleServer:
             ver_before = self._sse_version
             local_res = self.router.execute("list", {}, source="sse")
             local_panes = local_res.get("panes") or []
-            remote_panes = self.hub.get_remote_panes(include_all=False)
+            remote_panes = self.hub.get_remote_panes(include_all=True)
             counts = self.hub.aggregate_counts(local_res.get("counts") or {})
-            parts: List[str] = []
-            for lp in local_panes:
-                parts.append("l:{}:{}:{}:{}".format(
-                    lp.get("pane_id", ""), lp.get("status", ""),
-                    (lp.get("last_output_hash"), lp.get("stale"), lp.get("instance"), lp.get("session")), int(lp.get("muted", 0)),
-                ))
-            for rp in remote_panes:
-                parts.append("r:{}:{}:{}:{}".format(
-                    rp.get("remote_key", ""), rp.get("status", ""),
-                    (rp.get("last_output_hash"), rp.get("last_summary"), rp.get("stale"), rp.get("instance"), rp.get("session")), 0,
-                ))
-            parts.sort()
-            sig = hashlib.sha1("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
-            snap = {"version": ver_before, "ts": now, "sig": sig, "counts": counts, "app_etag": self._app_etag}
+            rows = {}
+            for pane in local_panes:
+                pid = pane["pane_id"]
+                if pid.startswith("%"):
+                    key = "local::" + pid
+                    rows[key] = dict(pane, node_id="local", remote_key=key, tracked=True)
+            rows.update((p["remote_key"], p) for p in remote_panes)
+            # Store fingerprints, never a history of terminal text. A heartbeat
+            # timestamp or persistence-only revision does not require a redraw.
+            signatures = {}
+            for key, row in rows.items():
+                fields = {k: v for k, v in row.items() if k not in ("revision", "last_seen_at")}
+                signatures[key] = hashlib.sha1(json.dumps(fields, sort_keys=True, ensure_ascii=False)
+                                                .encode("utf-8")).hexdigest()[:16]
+            sig = hashlib.sha1(json.dumps([signatures, counts], sort_keys=True).encode()).hexdigest()[:16]
+            snap = {"version": ver_before, "ts": now, "sig": sig, "counts": counts, "app_etag": self._app_etag,
+                    "rows": rows, "signatures": signatures}
+            self._recent_signatures[sig] = signatures
+            if len(self._recent_signatures) > 32:
+                del self._recent_signatures[next(iter(self._recent_signatures))]
             if self._sse_version == ver_before:
                 self._sse_cache = snap
             return snap
+
+    def state_event(self, base, snap):
+        event = {k: snap[k] for k in ("sig", "counts", "app_etag", "ts", "version")}
+        event["changed_keys"] = ["*"]
+        with self._sse_lock:
+            previous = self._recent_signatures.get(base)
+        if previous is None:
+            return event
+        current = snap["signatures"]
+        changed = sorted(k for k in previous.keys() | current.keys() if previous.get(k) != current.get(k))
+        if len(changed) > 24:
+            return event
+        event["changed_keys"] = changed
+        patch = dict(base=base, upsert=[snap["rows"][k] for k in changed if k in current],
+                     removed=[k for k in changed if k not in current])
+        if len(json.dumps(patch, ensure_ascii=False).encode("utf-8")) <= 65536:
+            event["delta"] = patch
+        return event
 
     def start(self) -> None:
         if not self.password_hash:
@@ -440,6 +486,17 @@ class WebConsoleServer:
                     return None
 
             def do_GET(self) -> None:
+                path = urlparse(self.path).path
+                measured = {"/api/panes", "/api/tail", "/api/transcript", "/api/memories", "/api/queue"}
+                if path not in measured:
+                    return self._get()
+                started = time.monotonic()
+                try:
+                    return self._get()
+                finally:
+                    app.router.metrics.observe(path, time.monotonic() - started)
+
+            def _get(self) -> None:
                 parsed = urlparse(self.path)
                 path = parsed.path
                 qs = parse_qs(parsed.query)
@@ -559,6 +616,20 @@ class WebConsoleServer:
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
 
+                if path == "/api/tasks/handoff":
+                    try:
+                        note = app.tasks.handoff_note(user, qs.get("id", [""])[0],
+                                                     int(qs.get("revision", ["0"])[0]))
+                    except ValueError:
+                        self._send_json(409, {"ok": False, "error": "任务不可用或已变化，请刷新"})
+                        return
+                    self._send_json(200, {"ok": True, "note": note})
+                    return
+
+                if path == "/api/metrics":
+                    self._send_json(200, dict(ok=True, **app.router.metrics.snapshot()), cache_control="no-store")
+                    return
+
                 if path == "/api/tasks":
                     self._send_json(200, {"ok": True, "tasks": app.router.store.list_tasks(username=user)})
                     return
@@ -598,27 +669,13 @@ class WebConsoleServer:
                         lines = int(qs.get("lines", ["120"])[0])
                     except ValueError:
                         lines = 120
-                    if node_id and node_id != "local":
-                        res = app.hub.call_node(node_id, "tail", {"target": target, "lines": lines})
-                    else:
-                        res = app.router.execute(
-                            "tail", {"target": target, "lines": lines}, source="web:{}".format(user)
-                        )
-                    if res.get("ok"):
-                        tail_sig_src = "{}|{}|{}|{}|{}|{}".format(
-                            lines,
-                            res.get("pane_width", 0),
-                            res.get("pane_height", 0),
-                            1 if res.get("alternate_on") else 0,
-                            1 if res.get("scrolled_hint") else 0,
-                            res.get("text", ""),
-                        )
-                        tail_sig = hashlib.sha1(tail_sig_src.encode("utf-8", errors="replace")).hexdigest()[:16]
-                        res = dict(res)
-                        res["sig"] = tail_sig
-                        if if_sig and if_sig == tail_sig:
-                            self._send_json(200, {"ok": True, "unchanged": True, "sig": tail_sig})
-                            return
+                    lines = max(5, min(lines, 500))
+                    res = app.read_view(user, node_id, "tail", dict(target=target, lines=lines, if_sig=if_sig))
+                    if res.get("ok") and not res.get("unchanged"):
+                        sig = res.get("sig") or tail_signature(lines, res)
+                        res = dict(res, sig=sig)
+                        if if_sig and if_sig == sig:
+                            res = dict(ok=True, unchanged=True, sig=sig)
                     self._send_json(200 if res.get("ok") else 400, res, use_etag=bool(res.get("ok")), cache_control="private, no-cache")
                     return
 
@@ -810,12 +867,9 @@ class WebConsoleServer:
                         limit = int(qs.get("limit", ["80"])[0])
                     except ValueError:
                         limit = 80
-                    if node_id and node_id != "local":
-                        res = app.hub.call_node(
-                            node_id,
-                            "transcript",
-                            {"tool": tool, "target": target, "cwd": cwd, "limit": limit, "if_sig": if_sig},
-                        )
+                    args = dict(tool=tool, target=target, cwd=cwd, limit=limit, if_sig=if_sig)
+                    res = app.read_view(user, node_id, "transcript", args)
+                    if node_id != "local":
                         if isinstance(res, dict) and res.get("ok") and not res.get("unchanged") and isinstance(res.get("messages"), list):
                             cleaned_msgs = [
                                 m for m in res["messages"]
@@ -825,12 +879,6 @@ class WebConsoleServer:
                                 res = dict(res)
                                 res["messages"] = cleaned_msgs
                                 res["message_count"] = len(cleaned_msgs)
-                    else:
-                        res = app.router.execute(
-                            "transcript",
-                            {"tool": tool, "target": target, "cwd": cwd, "limit": limit, "if_sig": if_sig},
-                            source="web:{}".format(user),
-                        )
                     self._send_json(200 if res.get("ok") else 400, res, use_etag=bool(res.get("ok")), cache_control="private, no-cache")
                     return
 
@@ -952,7 +1000,7 @@ class WebConsoleServer:
                     return
 
                 if path == "/api/events_stream":
-                    return web_sessions.stream(self, app)
+                    return web_sessions.stream(self, app, qs.get("since", [""])[0])
 
                 if path == "/api/update":
                     force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
@@ -983,8 +1031,8 @@ class WebConsoleServer:
                 ip = self.client_address[0]
 
                 # Remote agent endpoints (Bearer agent_token).
-                if path == "/api/agent/heartbeat":
-                    return web_agents.heartbeat(self, app, ip)
+                if path in ("/api/agent/heartbeat", "/api/agent/heartbeat_delta"):
+                    return web_agents.heartbeat(self, app, ip, delta=path.endswith("_delta"))
 
                 if path == "/api/agent/result":
                     return web_agents.result(self, app)

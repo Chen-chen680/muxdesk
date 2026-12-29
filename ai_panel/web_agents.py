@@ -57,13 +57,17 @@ def get(self, app, path, qs):
     return
 
 
-def heartbeat(self, app, ip):
+def heartbeat(self, app, ip, delta=False):
     if not self._agent_authorized():
         self._send_json(401, {"ok": False, "error": "invalid agent token"})
         return
     data = self._read_json()
     if not data:
         self._send_json(400, {"ok": False, "error": "invalid json"})
+        return
+    # Never let an incomplete delta erase an existing full node snapshot.
+    if not isinstance(data, dict) or delta != ("base" in data) or (delta and not data.get("base")):
+        self._send_json(400, {"ok": False, "error": "invalid heartbeat cursor"})
         return
     res = app.hub.heartbeat(data, remote_ip=ip)
     self._send_json(200 if res.get("ok") else 400, res)

@@ -99,6 +99,7 @@ def nodes(self, app, user, latest_version):
 def panes(self, app, user, qs):
     include_all = qs.get("include_all", ["0"])[0] in ("1", "true", "yes")
     node_filter = (qs.get("node", ["all"])[0] or "all").strip()
+    cursor = app._get_state_snapshot()["sig"] if qs.get("cursor") == ["1"] else None
     cmd = "all_sessions" if include_all else "list"
     local_res = app.router.execute(cmd, {}, source="web:{}".format(user))
     panes: List[Dict[str, Any]] = []
@@ -113,11 +114,14 @@ def panes(self, app, user, qs):
         if node_filter in ("all", rp.get("node_id")):
             panes.append(rp)
     counts = app.hub.aggregate_counts(local_res.get("counts") or {})
-    self._send_json(200, {"ok": True, "panes": panes, "counts": counts}, use_etag=True, cache_control="private, no-cache")
+    result = {"ok": True, "panes": panes, "counts": counts}
+    if cursor:
+        result["cursor"] = cursor
+    self._send_json(200, result, use_etag=True, cache_control="private, no-cache")
     return
 
 
-def stream(self, app):
+def stream(self, app, since=""):
     # Lightweight Server-Sent Events (SSE) push channel (pure stdlib).
     self.send_response(200)
     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -125,26 +129,24 @@ def stream(self, app):
     self.send_header("Connection", "keep-alive")
     self.send_header("X-Accel-Buffering", "no")
     self.end_headers()
-    last_sig = ""
+    last_sig = since
     last_ping = time.time()
-    last_ver = -1
+    first = True
     deadline = time.time() + 1800.0  # recycle cleanly every 30 min
     try:
         while time.time() < deadline and app._server is not None:
             snap = app._get_state_snapshot()
             sig = snap["sig"]
-            counts = snap["counts"]
             now = time.time()
-            if sig != last_sig:
-                chg_keys = app._collect_sse_changed_keys(last_ver, snap["version"])
-                payload = json.dumps(
-                    {"sig": sig, "counts": counts, "changed_keys": chg_keys, "app_etag": snap.get("app_etag", ""), "ts": now},
-                    ensure_ascii=False,
-                )
+            if first or sig != last_sig:
+                if not self._current_user():
+                    break
+                event = app.state_event(last_sig, snap)
+                payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                first = False
                 self.wfile.write("event: state\ndata: {}\n\n".format(payload).encode("utf-8"))
                 self.wfile.flush()
                 last_sig = sig
-                last_ver = snap["version"]
                 last_ping = now
             elif now - last_ping >= 15.0:
                 self.wfile.write(b": ping\n\n")

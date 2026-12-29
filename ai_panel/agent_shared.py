@@ -53,3 +53,78 @@ def identify_cli(command, title, processes):
 
 def supports_transcript(tool):
     return tool in CLI_PROFILES and CLI_PROFILES[tool][2]
+
+
+def capture_batches(run, panes, lines, single, join=False, batch_size=10, stats=None):
+    """Frame each capture with a fresh nonce and verify the scanned instance.
+
+    Only use multi-command tmux on native pane handles. If a pane exits and
+    cancels the command chain, isolate the fault by splitting that batch.
+    Never assign an incomplete stream to a pane or amplify a timeout.
+    """
+    results = {}
+    size = min(max(int(batch_size), 1), 32)
+    counters = stats if stats is not None else {}
+    counters.update(commands=0, failures=0, splits=0)
+    native = []
+
+    def collect(group):
+        token = "muxdesk_" + uuid.uuid4().hex + "_"
+        cmd = ["tmux"]
+        for p in group:
+            pid = p["pane_id"]
+            if len(cmd) > 1:
+                cmd.append(";")
+            cmd.extend(["capture-pane", "-p"])
+            if join:
+                cmd.append("-J")
+            cmd.extend(["-t", pid, "-S", "-" + str(max(10, int(lines))),
+                        ";", "display-message", "-p", "-t", pid,
+                        token + "#{pane_id}:#{pid}:#{session_created}:#{pane_pid}:#{pane_current_command}"])
+        counters["commands"] += 1
+        rc, output, _ = run(cmd)
+        if rc:
+            if rc != 124 and len(group) > 1:
+                counters["splits"] += 1
+                mid = len(group) // 2
+                collect(group[:mid])
+                collect(group[mid:])
+            return
+        frames = output.split(token)
+        if len(frames) != len(group) + 1:
+            return
+        raw = frames[0]
+        verified = {}
+        for pane, frame in zip(group, frames[1:]):
+            header, newline, rest = frame.partition("\n")
+            pid = pane["pane_id"]
+            if not newline or not header.startswith(pid + ":"):
+                return
+            if header == pid + ":" + pane["instance"]:
+                verified[pid] = (True, raw)
+            raw = rest
+        if not raw:
+            results.update(verified)
+
+    for pane in panes:
+        pid = pane["pane_id"]
+        if (size > 1 and pid.startswith("%") and pid[1:].isdigit()
+                and str(pane.get("instance") or "").count(":") >= 3):
+            native.append(pane)
+        else:
+            counters["commands"] += 1
+            results[pid] = single(pid, lines)
+    for start in range(0, len(native), size):
+        collect(native[start:start + size])
+    for pane in panes:
+        ok, _ = results.setdefault(pane["pane_id"], (False, "incomplete capture or changed pane"))
+        counters["failures"] += int(not ok)
+    return results
+
+
+def tail_signature(lines, result):
+    import hashlib
+    fields = ("pane_width", "pane_height", "alternate_on", "mouse_on", "history_size",
+              "scrolled_hint", "text", "raw_ansi", "html")
+    state = [int(lines)] + [result.get(k) for k in fields]
+    return hashlib.sha1(repr(state).encode("utf-8", errors="replace")).hexdigest()[:16]

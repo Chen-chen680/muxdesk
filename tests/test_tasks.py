@@ -51,6 +51,22 @@ class TaskTests(unittest.TestCase):
             time.sleep(.01)
         self.fail(str(t))
 
+    def test_handoff_note_is_private_versioned_and_does_not_resend(self):
+        self.create(dict(self.spec(1), prompt="test password=private-value"))
+        t = self.current()
+        with self.assertRaises(ValueError):
+            self.service.handoff_note("other", t["id"], t["revision"])
+        self.hub.is_online.return_value = False
+        self.act("start")
+        self.wait("paused")
+        with self.assertRaises(ValueError):
+            self.service.handoff_note("alice", t["id"], t["revision"])
+        data = self.current()
+        note = self.service.handoff_note("alice", t["id"], data["revision"])
+        self.assertNotIn("private-value", note)
+        self.assertIn("离线", note)
+        self.assertEqual(data, self.current())
+
     def test_parallel_failure_retry_and_approval(self):
         self.create(self.spec(1), self.spec(2,[1]), self.spec(3,[1]), self.spec(4,[2,3],True))
         barrier = threading.Barrier(2)

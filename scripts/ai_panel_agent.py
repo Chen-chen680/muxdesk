@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.41"
+AGENT_VERSION = "0.3.42"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -327,6 +327,81 @@ def identify_cli(command, title, processes):
 
 def supports_transcript(tool):
     return tool in CLI_PROFILES and CLI_PROFILES[tool][2]
+
+
+def capture_batches(run, panes, lines, single, join=False, batch_size=10, stats=None):
+    """Frame each capture with a fresh nonce and verify the scanned instance.
+
+    Only use multi-command tmux on native pane handles. If a pane exits and
+    cancels the command chain, isolate the fault by splitting that batch.
+    Never assign an incomplete stream to a pane or amplify a timeout.
+    """
+    results = {}
+    size = min(max(int(batch_size), 1), 32)
+    counters = stats if stats is not None else {}
+    counters.update(commands=0, failures=0, splits=0)
+    native = []
+
+    def collect(group):
+        token = "muxdesk_" + uuid.uuid4().hex + "_"
+        cmd = ["tmux"]
+        for p in group:
+            pid = p["pane_id"]
+            if len(cmd) > 1:
+                cmd.append(";")
+            cmd.extend(["capture-pane", "-p"])
+            if join:
+                cmd.append("-J")
+            cmd.extend(["-t", pid, "-S", "-" + str(max(10, int(lines))),
+                        ";", "display-message", "-p", "-t", pid,
+                        token + "#{pane_id}:#{pid}:#{session_created}:#{pane_pid}:#{pane_current_command}"])
+        counters["commands"] += 1
+        rc, output, _ = run(cmd)
+        if rc:
+            if rc != 124 and len(group) > 1:
+                counters["splits"] += 1
+                mid = len(group) // 2
+                collect(group[:mid])
+                collect(group[mid:])
+            return
+        frames = output.split(token)
+        if len(frames) != len(group) + 1:
+            return
+        raw = frames[0]
+        verified = {}
+        for pane, frame in zip(group, frames[1:]):
+            header, newline, rest = frame.partition("\n")
+            pid = pane["pane_id"]
+            if not newline or not header.startswith(pid + ":"):
+                return
+            if header == pid + ":" + pane["instance"]:
+                verified[pid] = (True, raw)
+            raw = rest
+        if not raw:
+            results.update(verified)
+
+    for pane in panes:
+        pid = pane["pane_id"]
+        if (size > 1 and pid.startswith("%") and pid[1:].isdigit()
+                and str(pane.get("instance") or "").count(":") >= 3):
+            native.append(pane)
+        else:
+            counters["commands"] += 1
+            results[pid] = single(pid, lines)
+    for start in range(0, len(native), size):
+        collect(native[start:start + size])
+    for pane in panes:
+        ok, _ = results.setdefault(pane["pane_id"], (False, "incomplete capture or changed pane"))
+        counters["failures"] += int(not ok)
+    return results
+
+
+def tail_signature(lines, result):
+    import hashlib
+    fields = ("pane_width", "pane_height", "alternate_on", "mouse_on", "history_size",
+              "scrolled_hint", "text", "raw_ansi", "html")
+    state = [int(lines)] + [result.get(k) for k in fields]
+    return hashlib.sha1(repr(state).encode("utf-8", errors="replace")).hexdigest()[:16]
 # END GENERATED INPUT
 
 
@@ -1953,6 +2028,14 @@ class RemoteAgent:
         self.token = token
         self.node_id = node_id
         self.poll_sec = poll_sec
+        self._wake = threading.Event()
+        self._fast_until = 0.0
+        self._cursor = ""
+        self._sent_panes = {}
+        self._last_full = 0.0
+        self._procs = None
+        self._proc_key = None
+        self._proc_time = 0.0
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.hostname = socket.gethostname()
         try:
@@ -1981,10 +2064,22 @@ class RemoteAgent:
     def scan_panes(self):
         now = time.time()
         panes = list_tmux_panes()
-        procs, children = proc_tree()
+        key = [(p["pane_pid"], p["current_command"]) for p in panes]
+        if (key != self._proc_key or now - self._proc_time >= 10 or
+                not self._procs or not self._procs[0]):
+            self._procs, self._proc_key, self._proc_time = proc_tree(), key, now
+        procs, children = self._procs
         result = []
+        tools = {p["pane_id"]: detect_tool(p["pane_pid"], p["current_command"], p["title"], procs, children)
+                 for p in panes}
+
+        def single(pid, lines):
+            rc, raw, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", pid, "-S", "-" + str(lines)])
+            return rc == 0, raw
+
+        captures = capture_batches(run_cmd, [p for p in panes if tools[p["pane_id"]]], 45, single)
         for p in panes:
-            tool = detect_tool(p["pane_pid"], p["current_command"], p["title"], procs, children)
+            tool = tools[p["pane_id"]]
             pid = p["pane_id"]
             if not tool:
                 result.append({
@@ -1995,7 +2090,8 @@ class RemoteAgent:
                     "last_change_at": 0.0, "tracked": False,
                 })
                 continue
-            rc, raw, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", pid, "-S", "-45"])
+            ok, raw = captures[pid]
+            rc = 0 if ok else 1
             clean = ANSI_RE.sub("", raw or "") if rc == 0 else ""
             clean_lines_r = [ln for ln in clean.splitlines() if ln.strip()]
             tail = "\n".join(clean_lines_r[-28:])
@@ -2037,7 +2133,7 @@ class RemoteAgent:
             if prev and not changed and prev.get("summary"):
                 last_summary = prev["summary"]
             else:
-                last_summary = redact_preserving_ansi(tail)[:600]
+                last_summary = redact_preserving_ansi(tail)[-600:]
             with self.lock:
                 current = self.state.get(pid)
                 if current and current.get("instance") == p.get("instance") and (
@@ -2128,7 +2224,11 @@ class RemoteAgent:
                 try: hist = int(dp[4])
                 except ValueError: pass
             scrolled_hint = "back to bottom" in "\n".join(plain.splitlines()[-8:]).lower()
-            return {"ok": True, "target": target, "pane_width": w, "pane_height": h, "alternate_on": alt_on, "mouse_on": mouse_on, "history_size": hist, "scrolled_hint": scrolled_hint, "raw_ansi": redacted, "text": plain}
+            result = {"ok": True, "target": target, "pane_width": w, "pane_height": h, "alternate_on": alt_on, "mouse_on": mouse_on, "history_size": hist, "scrolled_hint": scrolled_hint, "raw_ansi": redacted, "text": plain}
+            result["sig"] = tail_signature(lines, result)
+            if args.get("if_sig") == result["sig"]:
+                return dict(ok=True, unchanged=True, sig=result["sig"])
+            return result
 
         if cmd in ("send", "deliver"):
             target = str(args.get("target") or "")
@@ -3133,18 +3233,36 @@ class RemoteAgent:
             with self.lock:
                 self._mem_syncing = False
 
+    def _publish_panes(self, panes):
+        now = time.monotonic()
+        rows = {p["pane_id"]: p for p in panes}
+        payload = dict(node_id=self.node_id, hostname=self.hostname, ip=self.ip, version=AGENT_VERSION,
+                       capabilities=["deliver_v1", "heartbeat_delta_v1"])
+        # Use a separate endpoint so a Hub downgrade cannot interpret a
+        # partial update as a full snapshot. Only advance after an ACK.
+        if self._cursor and now - self._last_full < 30:
+            delta = dict(payload, base=self._cursor, removed=list(self._sent_panes.keys() - rows.keys()),
+                         panes=[p for k, p in rows.items() if self._sent_panes.get(k) != p])
+            self._cursor = ""
+            resp = self._http("POST", "/api/agent/heartbeat_delta", delta, timeout=8.0)
+            if resp.get("ok") and resp.get("cursor"):
+                self._cursor, self._sent_panes = resp["cursor"], rows
+                return resp
+        self._cursor = ""
+        resp = self._http("POST", "/api/agent/heartbeat", dict(payload, panes=panes), timeout=8.0)
+        if resp.get("ok"):
+            self._cursor = resp.get("cursor", "")
+            self._last_full, self._sent_panes = now, rows
+        return resp
+
     def heartbeat_loop(self):
         while not self.stop_flag:
+            delay = self.poll_sec
             try:
                 panes = self.scan_panes()
-                resp = self._http("POST", "/api/agent/heartbeat", {
-                    "node_id": self.node_id,
-                    "hostname": self.hostname,
-                    "ip": self.ip,
-                    "version": AGENT_VERSION,
-                    "capabilities": ["deliver_v1"],
-                    "panes": panes,
-                }, timeout=8.0)
+                resp = self._publish_panes(panes)
+                if self._fast_until > time.monotonic() or any(p["status"] == "running" for p in panes):
+                    delay = min(delay, .5)
                 if isinstance(resp, dict) and resp.get("memories_rev"):
                     rev = str(resp.get("memories_rev"))
                     now_t = time.time()
@@ -3160,11 +3278,17 @@ class RemoteAgent:
                     for record in self.state.values():
                         record["stale"] = True
                 sys.stderr.write("[agent] heartbeat error: {}\n".format(exc))
-            time.sleep(self.poll_sec)
+            self._wake.wait(delay)
+            self._wake.clear()
 
     def _run_rpc(self, cmd_obj):
         try:
-            res = self.exec_command(cmd_obj.get("cmd", ""), cmd_obj.get("args") or {})
+            name = cmd_obj.get("cmd", "")
+            res = self.exec_command(name, cmd_obj.get("args") or {})
+            if res.get("ok") and name in ("send", "deliver", "approve", "cancel", "send_key", "tail", "transcript"):
+                if name not in ("tail", "transcript") or self._fast_until <= time.monotonic():
+                    self._wake.set()
+                self._fast_until = time.monotonic() + 5
         except Exception as exc:
             res = {"ok": False, "error": "agent exec error: {}".format(exc)}
         try:
@@ -3481,18 +3605,35 @@ def format_context_block(
 class _BM25Index:
     """In-memory BM25 index over active memories for a single user."""
 
-    def __init__(self, docs: List[Dict[str, Any]], cached_tfs=None):
+    def __init__(self, docs: List[Dict[str, Any]], cached_tfs=None, previous=None):
         self.docs: List[Dict[str, Any]] = list(docs)
         self.n_docs = len(self.docs)
         self.doc_tfs: List[Dict[str, float]] = []
         self.doc_lens: List[float] = []
         self.df: Dict[str, int] = collections.Counter()
+        self.postings = collections.defaultdict(list)
+        self.partitions = collections.defaultdict(list)
+        self.replacements = {}
+        self._views = collections.OrderedDict()
+        self._view_lock = threading.Lock()
+        old = {d["id"]: (d, tf) for d, tf in zip(previous.docs, previous.doc_tfs)} if previous else {}
         self.avgdl = 1.0
         total_len = 0.0
         for i, d in enumerate(self.docs):
             tf: Dict[str, float] = collections.Counter()
+            scope = d.get("scope")
+            key = "" if scope == "global" else d.get("scope_key")
+            self.partitions[(scope, key)].append(i)
+            ref = d.get("source_ref") or {}
+            if isinstance(ref, dict):
+                rid = str(ref.get("replaces_id") or "").strip()
+                if rid and rid != d.get("id") and int(ref.get("stale_flags") or 0) <= 0:
+                    self.replacements[rid] = str(d.get("id") or "")
+            prior = old.get(d.get("id"))
             if cached_tfs is not None:
                 tf = cached_tfs[i]
+            elif prior and all(prior[0].get(k) == d.get(k) for k in ("title", "tags", "content")):
+                tf = prior[1]
             else:
                 t_toks = tokenize_mixed(d.get("title") or "")
                 tag_toks = tokenize_mixed(" ".join(d.get("tags") or []))
@@ -3509,23 +3650,63 @@ class _BM25Index:
             total_len += dlen
             for tok in tf.keys():
                 self.df[tok] += 1
+                self.postings[tok].append(i)
         if self.n_docs > 0:
             self.avgdl = max(1.0, total_len / float(self.n_docs))
 
-    def score_raw(self, idx: int, q_tokens: List[str], q_lower: str) -> float:
-        if idx < 0 or idx >= self.n_docs or not q_tokens:
+    def scoped(self, pk, nid, scope_filter, is_bearer, now):
+        # Index snapshots are immutable. A view can be reused until the first
+        # included row expires. Treat clock rollback as a cache miss as well.
+        key = (pk, nid, scope_filter, is_bearer)
+        with self._view_lock:
+            entry = self._views.get(key)
+            if entry and entry[0] <= now < entry[1]:
+                self._views.move_to_end(key)
+                return entry[2] if entry[2] is not None else self
+        positions = range(self.n_docs)
+        if (is_bearer or scope_filter == "current") and scope_filter != "all":
+            groups = [("global", ""), ("node", nid), ("node", pk), ("project", pk)]
+            positions = sorted(i for group in set(groups) for i in self.partitions.get(group, ()))
+        indices = [i for i in positions if _eligible(self.docs[i], pk, nid, scope_filter, is_bearer, now)]
+        until = min((float(self.docs[i]["expires_at"]) for i in indices
+                     if self.docs[i].get("expires_at") is not None), default=float("inf"))
+        view = None
+        if len(indices) != self.n_docs:
+            view = _BM25Index([self.docs[i] for i in indices], [self.doc_tfs[i] for i in indices])
+        with self._view_lock:
+            self._views[key] = (now, until, view)
+            self._views.move_to_end(key)
+            while (len(self._views) > 8 or
+                   sum(v.n_docs for _, _, v in self._views.values() if v is not None) > self.n_docs):
+                self._views.popitem(last=False)
+        return view if view is not None else self
+
+    def candidates(self, tokens, phrase):
+        matched = set()
+        for token in tokens:
+            matched.update(self.postings.get(token, ()))
+        # Preserve the original substring bonus, including partial paths
+        # and identifiers that do not appear verbatim as indexed tokens.
+        if tokens and len(phrase) >= 2:
+            for i, d in enumerate(self.docs):
+                if i not in matched and (phrase in (d.get("title") or "").lower()
+                                         or phrase in (d.get("content") or "").lower()
+                                         or phrase in " ".join(d.get("tags") or []).lower()):
+                    matched.add(i)
+        return sorted(matched)
+
+    def score_raw(self, idx: int, weights: Dict[str, float], q_lower: str) -> float:
+        if idx < 0 or idx >= self.n_docs or not weights:
             return 0.0
         tf = self.doc_tfs[idx]
         dlen = self.doc_lens[idx]
         k1 = 1.2
         b = 0.75
         raw = 0.0
-        for qt in set(q_tokens):
+        for qt, idf in weights.items():
             f = tf.get(qt, 0.0)
             if f <= 0.0:
                 continue
-            df = self.df.get(qt, 1)
-            idf = math.log(1.0 + ((self.n_docs - df + 0.5) / (df + 0.5)))
             raw += idf * ((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (dlen / self.avgdl))))
         if q_lower and len(q_lower) >= 2:
             d = self.docs[idx]
@@ -3595,10 +3776,10 @@ def review_due(item, now):
     return bool(days and ref and now >= float(ref) + days * 86400)
 
 
-def memory_quality(item, now):
+def memory_quality(item, now, decay=None):
     """Views and opens never count as endorsement."""
     src = item.get("source_ref") or {}
-    points = 40 + 20 * _verify_decay(item, now)
+    points = 40 + 20 * (_verify_decay(item, now) if decay is None else decay)
     points += 10 * bool(src.get("evidence_quote")) + 5 * bool(src.get("valid_when"))
     points += 5 * min(2, int(item.get("adopted_count", 0)))
     points += 5 * min(3, int(item.get("verified_count", 0)))
@@ -3630,37 +3811,37 @@ def memory_details(rows, ids, pk, nid, cross_project, now):
     return result
 
 
+def _eligible(item, pk, nid, scope_filter, is_bearer, now):
+    if item.get("status", "active") != "archived" and is_expired(item, now):
+        return False
+    if is_bearer and item.get("status", "active") != "active":
+        return False
+    if (is_bearer or scope_filter == "current") and not visible_memory(item, pk, nid, scope_filter == "all"):
+        return False
+    return scope_filter not in VALID_SCOPES or item.get("scope") == scope_filter
+
+
 def rank_memories(docs, idx, q, pk, nid, scope_filter, ftag, is_bearer, lim, now):
     """Apply the same eligibility, ranking and pruning to live and snapshot data."""
     q_lower = q.lower()
     scoped = is_bearer or scope_filter == "current"
-    eligible = []
-    for i, item in enumerate(docs):
-        if item.get("status", "active") != "archived" and is_expired(item, now):
-            continue
-        if is_bearer and item.get("status", "active") != "active":
-            continue
-        if scoped and not visible_memory(item, pk, nid, scope_filter == "all"):
-            continue
-        if scope_filter in VALID_SCOPES and item.get("scope") != scope_filter:
-            continue
-        eligible.append(i)
-    if len(eligible) != len(docs):
-        docs = [docs[i] for i in eligible]
-        if idx is not None and q:
-            idx = _BM25Index(docs, [idx.doc_tfs[i] for i in eligible])
-    # Map old_id -> newer non-stale candidate id for soft replaces_id hints.
-    replaced_by_map: Dict[str, str] = {}
-    if idx is not None:
-        for d_rep in docs:
-            sr_rep = d_rep.get("source_ref") if isinstance(d_rep.get("source_ref"), dict) else {}
-            rid = str(sr_rep.get("replaces_id") or "").strip()
-            if rid and int(sr_rep.get("stale_flags") or 0) <= 0 and rid != d_rep.get("id"):
-                replaced_by_map[rid] = str(d_rep.get("id") or "")
-
     q_tokens = tokenize_mixed(q) if q else []
+    if idx is not None:
+        idx = idx.scoped(pk, nid, scope_filter, is_bearer, now)
+        docs = idx.docs
+    else:
+        docs = [d for d in docs if _eligible(d, pk, nid, scope_filter, is_bearer, now)]
+    replaced_by_map = idx.replacements if idx is not None else {}
+    uniq_q = set(q_tokens)
+    weights = {}
+    if idx is not None:
+        for token in uniq_q:
+            df = idx.df.get(token, 1)
+            weights[token] = math.log(1.0 + ((idx.n_docs - df + 0.5) / (df + 0.5)))
+    candidates = idx.candidates(uniq_q, q_lower) if q and idx is not None else range(len(docs))
     scored: List[Tuple[float, Dict[str, Any]]] = []
-    for i, item in enumerate(docs):
+    for i in candidates:
+        item = docs[i]
         sref_i = item.get("source_ref") if isinstance(item.get("source_ref"), dict) else {}
         if ftag == "stale" and int(sref_i.get("stale_flags") or 0) <= 0:
             continue
@@ -3686,7 +3867,7 @@ def rank_memories(docs, idx, q, pk, nid, scope_filter, ftag, is_bearer, lim, now
             continue
 
         if idx is not None:
-            raw_bm25 = idx.score_raw(i, q_tokens, q_lower)
+            raw_bm25 = idx.score_raw(i, weights, q_lower)
         else:
             hay = "{} {} {}".format(item.get("title", ""), " ".join(item.get("tags") or []), item.get("content", "")).lower()
             raw_bm25 = 2.0 if q_lower in hay else 0.0
@@ -3701,22 +3882,22 @@ def rank_memories(docs, idx, q, pk, nid, scope_filter, ftag, is_bearer, lim, now
         text_norm = raw_bm25 / (raw_bm25 + 3.0)
         # High-precision cutoff for Agent/MCP recall to prevent noisy context injection.
         if is_bearer and q:
-            uniq_q = set(q_tokens)
-            tf_d = idx.doc_tfs[i] if idx is not None else {}
-            hit_n = sum(1 for qt in uniq_q if tf_d.get(qt, 0.0) > 0.0) if (uniq_q and idx is not None) else 0
-            hit_ratio = (float(hit_n) / float(len(uniq_q))) if uniq_q else 0.0
-            phrase_hit = q_lower in "{} {} {}".format(item.get("title", ""), " ".join(item.get("tags") or []), item.get("content", "")).lower()
-            # Small-bank guard: when all/most query tokens match, BM25 IDF can collapse if N is tiny.
-            if text_norm < 0.25 and not (phrase_hit or hit_ratio >= 0.75):
-                continue
-            if len(uniq_q) >= 3 and idx is not None and not phrase_hit and hit_ratio < 0.4:
-                continue
+            # Only build the combined phrase when it could change eligibility.
+            if text_norm < 0.25 or (len(uniq_q) >= 3 and idx is not None):
+                hit_n = len(uniq_q.intersection(idx.doc_tfs[i])) if idx is not None else 0
+                hit_ratio = hit_n / len(uniq_q) if uniq_q else 0.0
+                if ((text_norm < 0.25 and hit_ratio < 0.75) or
+                        (len(uniq_q) >= 3 and idx is not None and hit_ratio < 0.4)):
+                    hay = "{} {} {}".format(item.get("title", ""), " ".join(item.get("tags") or []),
+                                             item.get("content", ""))
+                    if q_lower not in hay.lower():
+                        continue
         sb = _scope_boost(item, pk, nid)
         vd = _verify_decay(item, now)
         conf = max(0.0, min(1.0, float(item.get("confidence", 1.0))))
         pin_bonus = 0.04 if item.get("pinned") else 0.0
         final = text_norm * (0.65 + 0.20 * sb) + 0.07 * vd + 0.04 * conf + pin_bonus
-        final += (memory_quality(item, now) - 60) * 0.0007
+        final += (memory_quality(item, now, vd) - 60) * 0.0007
         if int(sref_i.get("stale_flags") or 0) > 0:
             final *= 0.55
         if newer_cand:
@@ -3860,7 +4041,7 @@ def handle_mcp_request(
     msg: Dict[str, Any],
     search_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
-    version: str = "0.3.41",
+    version: str = "0.3.42",
     get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     feedback_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
@@ -4000,7 +4181,7 @@ def serve_mcp_stdio(
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     in_stream: Optional[TextIO] = None,
     out_stream: Optional[TextIO] = None,
-    version: str = "0.3.41",
+    version: str = "0.3.42",
     get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     feedback_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,

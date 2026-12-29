@@ -235,7 +235,8 @@ class MemoryService:
         self._lock = threading.RLock()
         self._create_lock = threading.Lock()
         self._seq = 0
-        self._index_cache: Dict[str, Tuple[str, _BM25Index]] = {}
+        self._index_cache = {}
+        self._build_lock = threading.Lock()
         self._hit_epoch = 0
         self._hit_buf: Dict[str, Dict[str, Any]] = {}
         self._bearer_hits: Deque[float] = collections.deque()
@@ -250,22 +251,28 @@ class MemoryService:
     def _bump_rev(self) -> str:
         with self._lock:
             self._seq += 1
-            self._index_cache.clear()
             return "{}:{}".format(self.boot_id, self._seq)
 
     def _get_active_index(self, username: str) -> _BM25Index:
-        rev = self.memories_rev
         with self._lock:
-            hit_epoch = self._hit_epoch
             cached = self._index_cache.get(username)
-            if cached and cached[0] == rev:
-                return cached[1]
-        docs = self.store.list_memories_raw(username, statuses=["active"], limit=5000)
-        idx = _BM25Index(docs)
-        with self._lock:
-            if self.memories_rev == rev and hit_epoch == self._hit_epoch:
-                self._index_cache[username] = (rev, idx)
-        return idx
+            if cached and cached[:2] == (self._seq, self._hit_epoch):
+                return cached[2]
+        # Coalesce simultaneous cold lookups without holding the writer lock
+        # while SQLite rows are decoded or new text is tokenized.
+        with self._build_lock:
+            while True:
+                with self._lock:
+                    revision = (self._seq, self._hit_epoch)
+                    cached = self._index_cache.get(username)
+                    if cached and cached[:2] == revision:
+                        return cached[2]
+                docs = self.store.memory_index_rows(username)
+                idx = _BM25Index(docs, previous=cached[2] if cached else None)
+                with self._lock:
+                    if revision == (self._seq, self._hit_epoch):
+                        self._index_cache[username] = (*revision, idx)
+                        return idx
 
     def record_hit(self, mem_id: str, event="view") -> None:
         if not mem_id:
@@ -285,7 +292,6 @@ class MemoryService:
             flushed = int(self.store.batch_flush_memory_hits(pending))
             with self._lock:
                 self._hit_epoch += 1
-                self._index_cache.clear()
             return flushed
         except Exception:
             # Re-queue conservatively on transient SQLite lock.
@@ -1075,7 +1081,7 @@ class MemoryService:
         self, username: str, fmt: str = "json", include_node: bool = True
     ) -> Tuple[str, str, str]:
         """Return (filename, content_type, body)."""
-        rows = self.store.list_memories_raw(username, statuses=["active", "pending"], limit=5000)
+        rows = self.store.memory_index_rows(username, include_pending=True)
         now = time.time()
         rows = [r for r in rows if not is_expired(r, now)]
         if not include_node:

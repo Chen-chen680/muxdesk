@@ -796,21 +796,27 @@ function reloadForNewVersion() {
   try { window.location.reload(); } catch (_) {}
 }
 function connectEventStream() {
+  const startup = globalThis.muxdeskStartup;
+  delete globalThis.muxdeskStartup;
   if (typeof EventSource === 'undefined') { setSseState('warn'); return; }
   try {
     if (sseSource) { sseSource.close(); sseSource = null; }
-    const es = new EventSource('/api/events_stream');
+    const base = typeof paneBaseSig !== 'undefined' && paneBaseSig;
+    const early = startup?.stream;
+    if (early) early.removeEventListener('state', startup.remember);
+    const es = (early && early.readyState !== 2 && early) || new EventSource('/api/events_stream' + (base ? '?since=' + encodeURIComponent(base) : ''));
     sseSource = es;
     es.onopen = () => {
       if (sseSource !== es) return;
       setSseState('live');
+      lastPaneReconcile = Date.now();
       clearTimeout(sseReconnectTimer);
       scheduleNextPoll();
     };
-    es.addEventListener('state', (ev) => {
+    const onState = (ev) => {
       if (sseSource !== es) return;
       let sigChanged = true;
-      let changedKeys = null;
+      let changedKeys = null, update = null;
       try {
         const d = JSON.parse((ev && ev.data) || '{}');
         if (d.app_etag) {
@@ -818,6 +824,7 @@ function connectEventStream() {
           else if (d.app_etag !== _loadedAppEtag) showReloadBanner(d.app_etag);
         }
         if (Array.isArray(d.changed_keys)) changedKeys = d.changed_keys;
+        update = d;
         if (d.counts) {
           const c = d.counts, wc = c.waiting_input || 0, ec = c.error || 0;
           const cw = document.getElementById('cWait'); if (cw) cw.textContent = wc;
@@ -836,7 +843,9 @@ function connectEventStream() {
         }
       } catch (_) {}
       if (document.hidden || (!sigChanged && !changedKeys?.length)) return;
-      fetchPanes();
+      const synced = typeof paneBaseSig !== 'undefined' && paneBaseSig && paneBaseSig === update?.sig;
+      const loadingInitial = typeof paneLoad !== 'undefined' && paneLoad && !paneBaseSig;
+      if (!synced && !loadingInitial && (!update?.delta || !applyPaneDelta(update))) fetchPanes();
       const isWild = !changedKeys || !changedKeys.length || changedKeys.includes('*');
       if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof refreshMultiLayoutSlots === 'function') {
         if (isWild) {
@@ -853,7 +862,12 @@ function connectEventStream() {
         if (activeTab === 'transcript') fetchTranscript(false);
         else if (activeTab === 'tail') fetchTail(true);
       } else if (activeTab === 'events') fetchEvents();
-    });
+    };
+    es.addEventListener('state', onState);
+    if (es === early) {
+      if (es.readyState === 1) es.onopen();
+      if (startup.latest) onState(startup.latest);
+    }
     es.onerror = () => {
       if (sseSource !== es) return;
       setSseState('warn');
@@ -883,9 +897,10 @@ function currentPollInterval() {
     const p = currentPane();
     hot = !!(p && (p.status === 'running' || p.status === 'waiting_input'));
   }
-  if (sseLive) return hot ? 3600 : 8000;
+  if (sseLive) return hot ? 3600 : 15000;
   return hot ? 1000 : 2200;
 }
+let lastPaneReconcile = 0;
 function scheduleNextPoll() {
   clearTimeout(pollTimer);
   pollTimer = setTimeout(async () => {
@@ -897,7 +912,11 @@ function scheduleNextPoll() {
       else if (selectedKey && activeTab === 'tail') fetchTail(true);
       else if (activeTab === 'events') fetchEvents();
       if (!fast || (Math.floor(Date.now() / 800) % 2 === 0)) {
-        fetchNodes(); fetchPanes(); fetchQueue();
+        if (!sseLive || Date.now() - lastPaneReconcile >= 30000) {
+          fetchNodes(); fetchPanes();
+          lastPaneReconcile = Date.now();
+        }
+        fetchQueue();
       }
     }
     scheduleNextPoll();
@@ -1089,11 +1108,18 @@ function askFromSelection(action) {
 })();
 
 (async function init(){
-  const me = await apiGet('/api/me');
-  if (me && me.ok) { const ul = document.getElementById('userLabel'); if (ul) { ul.textContent = me.username + ' · 退出'; } }
-  await Promise.all([syncStateFromServer(), fetchNodes(), fetchPanes(), fetchQueue()]);
-  restoreInitialPane();
+  await Promise.resolve(); // Let the remaining script modules initialize first.
+  // The first pane snapshot and the event cursor can arrive in either order.
+  // Bookmarks and profile requests must not block a visible session list.
+  const initial = fetchPanes();
   connectEventStream();
   scheduleNextPoll();
+  syncStateFromServer();
+  Promise.allSettled([fetchNodes(), fetchQueue(), apiGet('/api/me')]).then(results => {
+    const me = results[2].value, label = document.getElementById('userLabel');
+    if (me?.ok && label) label.textContent = me.username + ' · 退出';
+  });
+  try { await initial; restoreInitialPane(); }
+  catch (_) { toast('暂时无法读取会话，正在重试', true); setTimeout(fetchPanes, 1200); }
   setTimeout(() => { if (typeof passiveCheckSystemUpdate === 'function') passiveCheckSystemUpdate(); }, 3500);
 })();

@@ -33,6 +33,37 @@ class MemoryTests(unittest.TestCase):
     def details(self, ids, key="a", scope="current"):
         return self.s.get_by_ids("u", ids, True, "local", key, scope)
 
+    def test_large_bank_reuses_terms_and_finds_oldest_item(self):
+        from ai_panel import memory_recall
+        self.db._conn.executemany(
+            "INSERT INTO memories(id,username,title,content,scope_key,updated_at,content_hash) "
+            "VALUES(?, 'u', 'reference', ?, 'a', ?, ?)",
+            ((str(i), "rarepath/uniqueneedle" if i == 0 else "routine", i, str(i)) for i in range(5001)))
+        self.db._conn.commit()
+        self.assertEqual(self.search("uniqueneedle")["items"][0]["id"], "0")
+        self.assertFalse(self.search("uniqueneedle", key="b")["items"])
+        self.assertEqual(len(self.s.get_snapshot("u", "local")["items"]), 5001)
+        original = memory_recall.tokenize_mixed
+        with patch.object(memory_recall, "tokenize_mixed", wraps=original) as tokenize:
+            self.db._conn.execute("UPDATE memories SET content='changed' WHERE id='0'")
+            self.s._bump_rev()
+            self.assertFalse(self.search("uniqueneedle")["items"])
+            self.assertLessEqual(tokenize.call_count, 5)
+
+    def test_scoped_index_ttl_and_replacements(self):
+        from ai_panel.memory_recall import _BM25Index, rank_memories
+        def row(k, **kw):
+            return dict(id=k, scope="project", scope_key=k[0], title="deploy", **kw)
+        rows = [row("a1"), row("a2", expires_at=20, source_ref={"replaces_id":"a1"}), row("b1")]
+        idx = _BM25Index(rows)
+        def query(now):
+            return rank_memories(rows, idx, "deploy", "a", "local", "", "", True, 5, now)
+        self.assertEqual([x["id"] for x in query(10)], ["a2", "a1"])
+        self.assertEqual([x["id"] for x in query(20)], ["a1"])
+        self.assertNotIn("_has_newer_candidate", query(21)[0])
+        self.assertEqual([x["id"] for x in query(19)], ["a2", "a1"])
+        self.assertEqual([x["id"] for x in query(22)], ["a1"])
+
     def test_default_scope_and_explicit_cross_project(self):
         a = self.add("make build")
         b = self.add("npm build", "b")

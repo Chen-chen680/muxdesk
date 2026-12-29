@@ -14,6 +14,7 @@ from .notifier import Notifier, should_notify_transition
 from .sanitizer import clean_lines, extract_summary, redact_secrets
 from .store import StateStore, pane_instance
 from .delivery import CommandService
+from .metrics import Metrics
 
 _DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)([smhd]?)$", re.IGNORECASE)
 _SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,40}$")
@@ -113,6 +114,9 @@ def parse_chat_command(text: str) -> Tuple[str, Dict[str, Any]]:
 
 class CommandRouter:
     def __init__(self, cfg: Dict[str, Any], store: StateStore, notifier: Notifier):
+        self.metrics = Metrics()
+        self.on_hook = None
+        self.on_interaction = None
         self.cfg = cfg
         self.store = store
         self.notifier = notifier
@@ -484,6 +488,8 @@ class CommandRouter:
         if not applied:
             return {"ok": False, "error": "pane changed during hook"}
         pane, old_status, old_since = applied
+        if self.on_hook:
+            self.on_hook(["local::" + pane["pane_id"]])
         if should_notify_transition(old_status, new_status):
             self.notifier.notify(
                 pane,

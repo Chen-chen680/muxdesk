@@ -101,9 +101,51 @@ def exercise(web, daemon, inject):
         page.locator('#taskForm [type="submit"]').click()
         page.locator("#taskList h4").wait_for()
         assert "Smoke" in page.locator("#taskList h4").inner_text()
+        page.locator("#taskMetrics summary").click()
+        page.locator("#taskMetricsBody table").wait_for()
+        page.get_by_text("生成交接草稿", exact=True).first.click()
+        note = page.locator("#taskNote textarea")
+        note.wait_for()
+        assert "No execution" in note.input_value()
+        page.locator('[data-action="close-note"]').click()
+        page.locator("#taskList .task-flow button").first.click()
+        assert page.locator("#taskList [data-step] details").first.evaluate("el => el.open")
+        page.locator("#taskBlocked").check()
+        assert page.locator("#taskList h4").count() == 0
+        page.locator("#taskBlocked").uncheck()
+        page.locator("#taskNew summary").click()
+        page.locator('[data-action="template"]').click()
+        assert page.locator("#taskSteps fieldset").count() == 4
+        assert page.locator("#taskSteps fieldset").last.locator('input[type="checkbox"]').is_checked()
+        assert not sends
+        inject.assert_not_called()
         page.evaluate("closeModals()")
+        assert page.evaluate("typeof renderModelPop === 'undefined'")
         assert page.evaluate("Promise.all(Object.keys(featureVersions).map(loadFeature)).then(a=>a.every(Boolean))")
-        assert page.evaluate("typeof startKuEditor === 'function' && typeof mountDataViewer === 'function'")
+        assert page.evaluate("typeof renderModelPop === 'function' && typeof startKuEditor === 'function' && typeof mountDataViewer === 'function'")
+        # Switch while the current network response is still pending. Cached
+        # text must not turn into markup or survive pane instance rollover.
+        samples = page.evaluate("""() => {
+          const pane = allSessionPanes.find(p => p.node_id === 'remote');
+          const other = allSessionPanes.find(p => p.node_id === 'local');
+          const box = document.getElementById('transcriptBox');
+          const example = '<button>cached-text</button>';
+          rememberView(pane,'transcript',example);
+          const samples = [];
+          for (let i = 0; i < 5; i++) {
+            selectPane(other.remote_key);
+            const start = performance.now();
+            selectPane(pane.remote_key);
+            if (!box.textContent.includes(example) || box.querySelector('button')) throw Error('unsafe preview');
+            samples.push(performance.now() - start);
+          }
+          const test = document.createElement('div');
+          showViewPreview({...pane,instance:'recreated'},'transcript',test);
+          showViewPreview({...pane,stale:true},'transcript',test);
+          if (test.childNodes.length) throw Error('preview from another instance');
+          return samples;
+        }""")
+        print("CACHED_PREVIEW_MS", [round(ms, 2) for ms in samples])
         delayed_send(page)
         inject.assert_not_called()
         assert not errors, errors

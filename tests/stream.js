@@ -38,3 +38,32 @@ assert.deepEqual(refreshed,[2,2,'*',2]);
 assert.equal(ctx.sseLive,true);
 assert.equal(connections.filter(c=>!c.closed).length,1);
 console.log('SSE OK: four slots, fallback poll and reconnect');
+
+// A delta only applies to its original filter and complete snapshot.
+const panesSource = fs.readFileSync('ai_panel/web_assets/js/02_panes_and_views.js', 'utf8');
+const nodeFilter = {value:'all'};
+const diff = {
+  document:{getElementById:()=>nodeFilter}, paneBaseSig:'a', paneFilter:'all', paneLoad:null,
+  allSessionPanes:[{remote_key:'local::%1',status:'running'}, {remote_key:'old::%1'}],
+  applyPaneList(data){diff.allSessionPanes=data.panes;}
+};
+vm.runInNewContext(panesSource.slice(panesSource.indexOf('function applyPaneDelta('),
+                                    panesSource.indexOf('function fetchPanes(')),diff);
+const update = {sig:'b',delta:{base:'a',removed:['old::%1'],upsert:[
+  {remote_key:'local::%1',status:'done',node_id:'local'},{remote_key:'new::%9', node_id:'new'}
+]}};
+nodeFilter.value='local';
+assert.equal(diff.applyPaneDelta(update),false);
+nodeFilter.value='all';
+diff.paneLoad={};
+assert.equal(diff.applyPaneDelta(update),false);
+diff.paneLoad=null;
+assert.equal(diff.applyPaneDelta(update),true);
+assert.equal(diff.paneBaseSig,'b');
+assert.equal(diff.allSessionPanes[0].status,'done');
+assert.equal(diff.allSessionPanes[1].remote_key,'new::%9');
+assert.equal(diff.applyPaneDelta(update),false);
+assert.equal(diff.applyPaneDelta({sig:'c',delta:{base:'b',removed:['local::%1'],upsert:[]}}),false);
+assert.equal(diff.paneBaseSig,'b');
+assert.equal(ctx.currentPollInterval(),15000);
+console.log('SSE delta merge, stale cursor, filter change and local shell fallback OK');

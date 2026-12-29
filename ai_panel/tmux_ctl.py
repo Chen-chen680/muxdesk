@@ -2,7 +2,7 @@
 
 import os
 import subprocess
-from .agent_shared import inject_input
+from .agent_shared import capture_batches, inject_input
 from typing import Dict, List, Optional, Tuple
 
 _SEP = "<<<AIP>>>"
@@ -156,6 +156,10 @@ def capture_pane(target: str, lines: int = 120) -> Tuple[bool, str]:
     if rc != 0:
         return False, err.strip() or "capture-pane failed"
     return True, out
+
+
+def capture_many(panes, lines, size, stats):
+    return capture_batches(_run, panes, lines, capture_pane, join=True, batch_size=size, stats=stats)
 
 
 def _parse_pane_meta(meta_str: str) -> Tuple[int, int, bool, bool, int]:

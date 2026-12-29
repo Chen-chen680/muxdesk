@@ -1060,6 +1060,8 @@
   .sw-tab.active { border-color: var(--border-strong); background: var(--card-active); color: var(--heading); font-weight: 500; }
 
   /* Reading viewport */
+  #viewNotice:not([hidden]) { display:flex; align-items:center; gap:10px; position:absolute; top:8px; left:50%; transform:translateX(-50%); background:var(--panel); border:1px solid var(--border); color:var(--text); border-radius:10px; padding:5px 10px; font-size:13px; z-index:8; width:max-content; max-width:94%; }
+  #viewNotice button { min-height:40px; }
   .viewer-wrap { flex: 1 1 auto; position: relative; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
   .viewer {
     flex: 1; overflow-y: auto; overflow-x: auto; min-height: 0;

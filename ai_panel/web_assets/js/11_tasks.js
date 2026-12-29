@@ -95,6 +95,15 @@ function startTasks() {
         const tr = element(table,'tr');
         for (const v of [names[key] || key, row.samples, row.p50_ms, row.p95_ms, row.p99_ms]) element(tr,'td',v);
       }
+      const rows = viewTimingRows();
+      if (rows.length) {
+        const ui = element(table,'tbody');
+        element(element(ui,'tr'),'th','本页会话切换 · 每项最近 100 次 · 仅本机').colSpan = 5;
+        for (const row of rows) {
+          const tr = element(ui,'tr');
+          for (const value of row) element(tr,'td',value);
+        }
+      }
     } catch (_) { box.textContent = '暂时无法读取指标，请刷新。'; }
   }
   function template(specs, name, parallel) {

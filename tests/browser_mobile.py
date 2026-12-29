@@ -7,7 +7,7 @@ from playwright.sync_api import sync_playwright
 from ai_panel.web_static import APP_CSS, APP_HTML_SPLIT, BOOT_JS, FEATURE_JS
 
 
-def exercise(page):
+def exercise(page, scenario=None):
     requests, errors = Counter(), []
     files = {"/": ("text/html", APP_HTML_SPLIT),
              "/static/app.js": ("application/javascript", BOOT_JS),
@@ -54,6 +54,10 @@ def exercise(page):
     page.goto("http://phone.test/")
     page.wait_for_function("() => allSessionPanes.length === 50 && !paneLoad")
     page.set_default_timeout(8000)
+    if scenario:
+        scenario(page, requests, panes, messages)
+        assert not errors and not requests["/api/command"], errors
+        return
 
     def layer(name):
         page.wait_for_function("name => history.state?.muxLayer === name && !_mobPopping", arg=name)

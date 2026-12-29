@@ -26,6 +26,7 @@ def delayed_send(page):
             changeSendMode(el);
             getCurPendingImgs().push({id:'old', path:'old.png', status:'ready'});
         }""")
+        page.wait_for_function("() => !waitingView")
         text.fill("submitted")
         with page.expect_request("**/api/command"):
             page.evaluate("() => { window.sending = sendPrompt(); }")

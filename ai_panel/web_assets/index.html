@@ -306,6 +306,7 @@
 
       <!-- Reading-first viewport with floating jump button -->
       <div class="viewer-wrap">
+        <div id="viewNotice" role="status" hidden><span></span><button type="button" class="btn btn-sm" onclick="retryView()">重试</button></div>
         <div class="term-search-bar" id="termSearchBar">
           <input class="input" id="termSearchInput" placeholder="查找终端文本..." oninput="applyTermSearch(true)">
           <span class="term-search-cnt" id="termSearchCnt">0/0</span>

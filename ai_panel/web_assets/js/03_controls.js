@@ -1271,6 +1271,7 @@ function refreshActiveTab(){
   else if(activeTab==='queue') fetchQueue();
 }
 async function sendPrompt(){
+  if (typeof viewIsLocked === 'function' && viewIsLocked(currentPane())) { toast('会话正在更新，草稿已保留',true); return; }
   const p=currentPane(); if(!p)return;
   const ta=document.getElementById('sendText');
   const rawTxt = ta.value;

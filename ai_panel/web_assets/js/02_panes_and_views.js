@@ -6,6 +6,12 @@ async function apiGet(url, signal) {
 async function apiCmd(cmd, args, nodeOverride, silent) {
   const p = currentPane();
   const node = nodeOverride || (p ? p.node_id : 'local');
+  if (p && args?.target === p.pane_id && node === p.node_id && viewIsLocked(p) &&
+      ['send','send_key','approve','cancel'].includes(cmd)) {
+    const error = '会话尚未确认，请更新后重试';
+    if (!silent) toast(error,true);
+    return {ok:false,error};
+  }
   if (cmd === 'send' && args && !args.instance) {
     const dest = allSessionPanes.find(x => x.node_id === node && x.pane_id === args.target);
     if (dest && dest.instance) args = {...args, instance:dest.instance};
@@ -26,6 +32,7 @@ function currentPane() {
 
 function toggleKeypad(forceState) {
   keypadOpen = (typeof forceState === 'boolean') ? forceState : !keypadOpen;
+  if (keypadOpen && !toolInfoCache) fetchToolInfo();
   document.getElementById('keypadBar').classList.toggle('open', keypadOpen);
   document.getElementById('keypadToggleBtn').classList.toggle('btn-active', keypadOpen);
 }
@@ -504,6 +511,11 @@ function paintPaneList() {
   if (mwp && mwc) { mwc.textContent = wc + ec; mwp.style.display = (wc + ec > 0) ? 'inline-flex' : 'none'; }
   renderList();
   if (!detailHidden()) {
+    const pane = currentPane();
+    if (pane && activeVisit && activeVisit.id !== previewKey(pane,activeVisit.kind)) {
+      selectPane(selectedKey);
+      return;
+    }
     updateDetailHeader();
     updateMobileBackBadge();
   }
@@ -1090,6 +1102,8 @@ function renderList() {
 
 function mobileBackToList() {
   if (!document.body.classList.contains('mobile-detail')) return;
+  rememberPosition();
+  beginView(null);
   pendingMobileTranscript = null;
   if (document.activeElement?.closest('.composer')) document.activeElement.blur();
   for (const ctrl of viewReads.values()) ctrl.abort();
@@ -1105,10 +1119,12 @@ function selectPane(key) {
     mlAssignFocusedSlot(key);
     return;
   }
+  const started = performance.now();
   const prevKey = selectedKey;
-  const changed = selectedKey !== key;
+  const changed = selectedKey !== key || !!(activeVisit && currentPane() && activeVisit.id !== previewKey(currentPane(), activeVisit.kind));
   if (changed && typeof clearMemSuggestions === 'function') clearMemSuggestions();
   if (changed && prevKey) {
+    if (key !== prevKey) rememberPosition();
     const ta = document.getElementById('sendText');
     if (ta) saveComposerDraft(prevKey, ta.value);
   }
@@ -1145,6 +1161,10 @@ function selectPane(key) {
   }
   if (changed && p) {
     pendingMobileTranscript = null;
+    toolInfoCache = null;
+    skillCache = {commands:[],skills:[],tool:p.tool};
+    for (const id of ['toolShortcuts','toolInfoBox','quickCmds']) document.getElementById(id).replaceChildren();
+    document.getElementById('skillBadgeCount').textContent = '0';
     // Invalidate all in-flight requests from the previous session so zero stale data bleeds across panes.
     if (typeof cancelViewerScrollSettle === 'function') cancelViewerScrollSettle();
     for (const ctrl of viewReads.values()) ctrl.abort();
@@ -1196,10 +1216,12 @@ function selectPane(key) {
     toggleKeypad(p.status === 'waiting_input' || activeTab === 'tail');
   }
   if (typeof ensureWsTab === 'function') ensureWsTab(key);
+  beginView(p,activeTab,started);
   renderList(); updateDetailHeader(); updateMobileBackBadge(); renderPromptOutline(); updateComposerQueuePill(); switchTab(activeTab, true);
   if (typeof renderRightOverview === 'function') renderRightOverview();
   syncUrlHash();
-  fetchSkillsForCurrent(); fetchToolInfo();
+  fetchSkillsForCurrent();
+  if (keypadOpen || (rightPanelOpen && rightPanelTab === 'overview')) fetchToolInfo();
 }
 
 function renderSubwinBar() {
@@ -1246,6 +1268,8 @@ function updateDetailHeader() {
 function switchTab(tab, fromSelect) {
   const prevTab = activeTab;
   if (prevTab !== tab) {
+    rememberPosition();
+    beginView(currentPane(),tab,performance.now());
     pendingMobileTranscript = null;
     viewReads.get(prevTab)?.abort();
     cancelViewerScrollSettle();
@@ -1500,28 +1524,44 @@ function rememberView(p, kind, text) {
   const id = previewKey(p, kind);
   viewPreviews.delete(id);
   if (!text || p.stale || p.status === 'waiting_input') return;
-  viewPreviews.set(id, {ts:performance.now(), text:text.slice(-6000)});
+  viewPreviews.set(id, {ts:performance.now(), at:Date.now(), text:text.slice(-6000)});
   while (viewPreviews.size > 12) viewPreviews.delete(viewPreviews.keys().next().value);
 }
 function showViewPreview(p, kind, box) {
   if (!p.instance || p.stale || p.status === 'waiting_input') return;
-  const id = previewKey(p, kind), entry = viewPreviews.get(id);
+  const id = previewKey(p, kind), entry = cachedView(p,kind);
   if (!entry || performance.now() - entry.ts > 60000) { viewPreviews.delete(id); return; }
   const preview = document.createElement('span');
   preview.className = 'view-preview';
   preview.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)';
-  preview.textContent = '上次查看的片段 · 正在更新\n\n' + entry.text;
+  preview.textContent = '上次查看的片段 · 正在更新\n\n' + (savedPosition(p,kind)?.preview || entry.text);
   box.replaceChildren(preview);
+  const visit = activeVisit;
+  requestAnimationFrame(() => {
+    if (visit && visit === activeVisit && preview.isConnected) recordViewTime(visit.group,'预览',performance.now()-visit.start);
+  });
 }
 const viewReads = new Map();
-async function readView(kind, url) {
+function readView(kind, url) {
+  const id = previewKey(currentPane(),kind);
   const old = viewReads.get(kind);
-  if (old) old.abort();
+  if (old && !old.signal.aborted && old.url === url && old.id === id) return old.result;
+  old?.abort();
   const ctrl = new AbortController();
-  viewReads.set(kind, ctrl);
-  try { return await apiGet(url, ctrl.signal); }
-  catch (err) { return err.name === 'AbortError' ? null : {ok:false, error:'连接中断，请刷新重试'}; }
-  finally { if (viewReads.get(kind) === ctrl) viewReads.delete(kind); }
+  viewReads.set(kind,ctrl);
+  ctrl.url = url;
+  ctrl.id = id;
+  ctrl.result = apiGet(url,ctrl.signal).then(data => {
+    if (ctrl.signal.aborted || !currentPane() || previewKey(currentPane(),kind) !== id) return null;
+    const visit = activeVisit;
+    if (visit?.id === id && !visit.done && !visit.received) {
+      visit.received = performance.now();
+      recordViewTime(visit.group,'请求完成',visit.received-visit.start);
+    }
+    return data;
+  }).catch(err => err.name === 'AbortError' ? null : {ok:false, error:'连接中断，请刷新重试'})
+    .finally(() => { if (viewReads.get(kind) === ctrl) viewReads.delete(kind); });
+  return ctrl.result;
 }
 async function fetchTail(isPoll) {
   const p = currentPane(); if (!p) return;
@@ -1533,6 +1573,8 @@ async function fetchTail(isPoll) {
     const prevSig = (isPoll && key === lastRenderedTailKey && lastTailServerSigMap[key]) ? `&if_sig=${encodeURIComponent(lastTailServerSigMap[key])}` : '';
     const data = await readView('tail', `/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=${lines}${prevSig}`);
     if (!data || seq !== tailReqSeq || selectedKey !== key || detailHidden()) return;
+    if (!data.ok || data.unchanged) finishView(p,'tail',data.ok);
+    if (!data.ok && lastRenderedTailKey === key) { renderInteractivePrompt(null,key); return; }
     if (data.ok && data.unchanged) {
       if (forceTailBottom) {
         const v0 = document.getElementById('viewerArea');
@@ -1541,11 +1583,12 @@ async function fetchTail(isPoll) {
       }
       return;
     }
-    rememberView(p, 'tail', data.ok && data.text);
+    if (data.ok) rememberView(p, 'tail', data.text);
     if (data.ok && data.sig) lastTailServerSigMap[key] = data.sig;
     const pre = document.getElementById('tailPre'), dim = document.getElementById('dimBadge'), v = document.getElementById('viewerArea');
     const wasNearBottom = isViewerNearBottom(), prevScrollTop = v.scrollTop;
     if (data.ok) {
+      const restore = key !== lastRenderedTailKey;
       lastPlainTail = data.text || ''; lastPaneCols = data.pane_width || 0;
       currentAltScreen = !!data.alternate_on; currentScrolledHint = !!data.scrolled_hint;
       renderInteractivePrompt(parseInteractivePromptClient(lastPlainTail), key);
@@ -1567,6 +1610,8 @@ async function fetchTail(isPoll) {
         else v.scrollTop = prevScrollTop;
         forceTailBottom = false;
       }
+      if (restore) restorePosition(p,'tail',v);
+      finishView(p,'tail',true);
       updateJumpPill();
     } else {
       currentAltScreen = false; currentScrolledHint = false;
@@ -1699,6 +1744,7 @@ async function fetchTranscript(manual) {
     if (seq === transcriptReqSeq) transcriptBusy = false;
   }
   if (!data || seq !== transcriptReqSeq || selectedKey !== key || detailHidden()) return;
+  if (!data.ok || data.unchanged) finishView(p,'transcript',data.ok);
   if (data.ok && data.unchanged) {
     if (forceTranscriptBottom) {
       forceTranscriptBottom = false;
@@ -1711,12 +1757,12 @@ async function fetchTranscript(manual) {
   }
   if (data.ok && data.sig) lastTranscriptServerSigMap[key] = data.sig;
   const recent = data.ok && (data.messages || []).slice(-4).filter(m => m.role === 'user' || m.role === 'assistant');
-  rememberView(p, 'transcript', recent && recent.map(m => (m.text || '').slice(-3000)).join('\n\n'));
+  if (data.ok) rememberView(p, 'transcript', recent && recent.map(m => (m.text || '').slice(-3000)).join('\n\n'));
   const reading = !manual && !isNew && !forceTranscriptBottom && pendingJumpIdx === null
     && activeTab === 'transcript' && isMobileUI() && !isViewerNearBottom() && lastTranscriptMsgCount > 0;
   if (!data.ok) {
     renderInteractivePrompt(null, key);
-    if (reading) return;
+    if (reading || (!isNew && lastTranscriptMsgCount)) return;
     pendingMobileTranscript = null;
     box.innerHTML = `<div class="empty">${esc(data.error||'读取失败')}</div>`;
     return;
@@ -1733,6 +1779,7 @@ async function fetchTranscript(manual) {
   }
   pendingMobileTranscript = null;
   drawTranscript(data, p, key, manual, isNew, box, v, false);
+  finishView(p,'transcript',true);
 }
 
 function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
@@ -1920,6 +1967,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
   const sameHead = !isNew && _txPatchState.firstSig === curMsgSigs[0];
   const start = compact ? Math.min(Math.max(0, msgs.length - 24),
     sameHead ? (_txPatchState.start ?? msgs.length) : msgs.length,
+    isNew ? (savedPosition(p,'transcript')?.pos ?? msgs.length) : msgs.length,
     unreadIdx > 0 ? unreadIdx : msgs.length, pendingJumpIdx ?? msgs.length) : 0;
   expandEarlierMessages = start ? () => {
     if (selectedKey !== key || currentPane()?.instance !== p.instance) return;
@@ -2031,7 +2079,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     const roleHdr = !isUser
       ? `<div class="msg-role-hdr"><span class="msg-role-dot"></span><span class="msg-role-name">${esc(String(data.tool || p.tool || 'AI').toUpperCase())}</span>${ts ? `<span class="msg-role-ts">${esc(ts)}</span>` : ''}</div>`
       : '';
-    cardsArr.push(`${dividerHtml}<div${msgIdAttr} data-msig="${esc(_mSig)}" class="msg-card${isUser?' user':''}">${roleHdr}${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`);
+    cardsArr.push(`${dividerHtml}<div${msgIdAttr} data-row="${idx}" data-mid="${esc(m.mid || '')}" data-msig="${esc(_mSig)}" class="msg-card${isUser?' user':''}">${roleHdr}${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`);
     nextSigs.push(_mSig);
     nextMsgEnds.push(msgCopyStore.length);
     nextCodeEnds.push(codeCopyStore.length);
@@ -2135,6 +2183,9 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     else if (divEl) requestAnimationFrame(() => divEl.scrollIntoView({ block: 'start' }));
     else if (typeof scrollViewerToBottomSettled === 'function') scrollViewerToBottomSettled(v, key);
     else v.scrollTop = v.scrollHeight;
+  } else if (isNew && restorePosition(p,'transcript',v)) {
+    pendingReadState = null;
+    forceTranscriptBottom = false;
   } else if (isNew || forceTranscriptBottom || (optActive && optimisticMsg.ts !== window._lastScrolledOptTs) || (document.getElementById('autoScroll').checked && wasNearBottom)) {
     if (optActive) window._lastScrolledOptTs = optimisticMsg.ts;
     pendingReadAnchor = 0;
@@ -2360,8 +2411,14 @@ async function fetchSkillsForCurrent() {
   const p = currentPane(); if (!p) return;
   const t = ['claude','codex','agy','agent'].includes(p.tool) ? p.tool : '';
   if (!t) { skillCache = { commands:[], skills:[], tool:p.tool }; document.getElementById('skillBadgeCount').textContent='0'; document.getElementById('quickCmds').innerHTML=''; return; }
-  const data = await apiGet(`/api/skills?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(t)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}`);
+  const id = previewKey(p,'skills'), prior = paneSkills.get(id);
+  const data = p.instance && prior && prior.until > Date.now() ? prior.data : await readView('skills',`/api/skills?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(t)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}`);
   if (selectedKey !== p.remote_key || !data || !data.ok || !data.data) return;
+  if (!sameView(p)) return;
+  if (p.instance && prior?.data !== data) {
+    paneSkills.set(id,{data,until:Date.now()+60000});
+    if (paneSkills.size > 12) paneSkills.delete(paneSkills.keys().next().value);
+  }
   skillCache = { tool: t, commands: data.data.commands || [], skills: data.data.skills || [] };
   document.getElementById('skillBadgeCount').textContent = String(skillCache.commands.length + skillCache.skills.length);
   const _hideQuick = new Set(['/model', '/effort', '/status', '/usage']);
@@ -2370,8 +2427,9 @@ async function fetchSkillsForCurrent() {
 }
 async function fetchToolInfo() {
   const p = currentPane(); if (!p) return;
-  const data = await apiGet(`/api/tool_info?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}`);
+  const data = await readView('tool_info',`/api/tool_info?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}`);
   if (selectedKey !== p.remote_key || !data || !data.ok || !data.data) return;
+  if (!sameView(p)) return;
   toolInfoCache = data.data;
   document.getElementById('toolShortcuts').innerHTML = (toolInfoCache.shortcuts||[]).map(s => `<button class="kbtn tool" title="${esc(s.desc||'')}" onclick="sendKey('${esc(s.key)}')">${esc(s.label)}</button>`).join('');
   let h = '';
@@ -3045,6 +3103,7 @@ async function openKuDoc(url, title, skipConfirm, docId, autoEdit) {
 let overviewLoadPending = false;
 function renderRightOverview(force) {
   if (!rightPanelOpen || rightPanelTab !== 'overview') return;
+  if (!toolInfoCache && currentPane() && !viewReads.has('tool_info')) fetchToolInfo();
   if (typeof drawRightOverview === 'function') return drawRightOverview(force);
   if (overviewLoadPending) return;
   overviewLoadPending = true;

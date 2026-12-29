@@ -358,7 +358,7 @@ function _saveReadPosMap() {
   }
 }
 function markCurrentTranscriptRead() {
-  if (!selectedKey || lastTranscriptMsgCount <= 0) return;
+  if (!selectedKey || lastTranscriptMsgCount <= 0 || detailHidden()) return;
   const prev = readPosMap[selectedKey] || {};
   const nextSig = (lastTranscriptTailInfo && lastTranscriptTailInfo.sig) || '';
   const nextTot = lastTranscriptTotalCount || lastTranscriptMsgCount;
@@ -443,11 +443,13 @@ async function refreshPaneList() {
   paneFilter = nf;
   if (lastSseSig && lastSseSig !== base && paneBaseSig !== lastSseSig && paneLoad) paneLoad.again = true;
 }
+let paneFrame = 0, pendingPaneCounts;
 function applyPaneList(fullData) {
   const all = document.getElementById('includeAll').checked ? '1' : '0';
   allSessionPanes = (fullData.panes || []).map(p => { p.node_id = p.node_id || 'local'; p.remote_key = p.remote_key || `${p.node_id}::${p.pane_id}`; return p; });
   const incoming = all === '1' ? allSessionPanes : allSessionPanes.filter(p => p.tracked !== false && p.status !== 'shell');
   const firstRun = prevStates.size === 0;
+  const viewing = detailHidden() ? null : selectedKey;
   let seenChanged = false;
   for (const p of incoming) {
     const rk = p.remote_key;
@@ -457,7 +459,7 @@ function applyPaneList(fullData) {
     if (!seenSeeded) {
       seenPaneSigMap[rk] = paneSig;
       seenChanged = true;
-    } else if (rk === selectedKey) {
+    } else if (rk === viewing) {
       if (prevSig !== paneSig) { seenPaneSigMap[rk] = paneSig; seenChanged = true; }
     } else if (prevSig && prevSig !== paneSig) {
       if (p.status === 'done' || p.status === 'waiting_input' || p.status === 'error') {
@@ -476,7 +478,22 @@ function applyPaneList(fullData) {
   if (!seenSeeded && incoming.length) seenSeeded = true;
   if (seenChanged) _saveSeenMap();
   panes = incoming;
-  const c = fullData.counts || {}, wc = c.waiting_input || 0, ec = c.error || 0;
+  if (selectedKey && !currentPane()) {
+    selectedKey = null;
+    if (isMobileUI() && !detailHidden()) mobileBackToList();
+  }
+  // Keep every status transition for notifications, paint only the latest snapshot.
+  pendingPaneCounts = fullData.counts || {};
+  if (isMobileUI()) {
+    if (!paneFrame) paneFrame = requestAnimationFrame(paintPaneList);
+  } else {
+    if (paneFrame) cancelAnimationFrame(paneFrame);
+    paintPaneList();
+  }
+}
+function paintPaneList() {
+  paneFrame = 0;
+  const c = pendingPaneCounts, wc = c.waiting_input || 0, ec = c.error || 0;
   document.getElementById('cWait').textContent = wc;
   document.getElementById('cRun').textContent = c.running || 0;
   document.getElementById('cDone').textContent = c.done || 0;
@@ -485,10 +502,13 @@ function applyPaneList(fullData) {
   if (wc + ec > 0) { ib.style.display = 'inline-block'; ib.textContent = wc + ec; } else ib.style.display = 'none';
   const mwp = document.getElementById('mobWaitPill'), mwc = document.getElementById('mobWaitCnt');
   if (mwp && mwc) { mwc.textContent = wc + ec; mwp.style.display = (wc + ec > 0) ? 'inline-flex' : 'none'; }
-  if (selectedKey && !currentPane()) selectedKey = null;
-  renderList(); updateDetailHeader(); updateMobileBackBadge();
+  renderList();
+  if (!detailHidden()) {
+    updateDetailHeader();
+    updateMobileBackBadge();
+  }
   if (typeof updateTabTitleAndFavicon === 'function') updateTabTitleAndFavicon(c);
-  if (typeof syncMultiLayoutMeta === 'function') syncMultiLayoutMeta();
+  if (typeof syncMultiLayoutMeta === 'function' && (!isMobileUI() || multiLayoutActive)) syncMultiLayoutMeta();
 }
 
 const _DRAFT_KEY = 'aip_drafts_v1';
@@ -603,7 +623,7 @@ function syncUrlHash() {
   try {
     localStorage.setItem('aip_last_pane', selectedKey);
     const nextHash = '#' + encodeURIComponent(selectedKey) + '/' + encodeURIComponent(activeTab || 'transcript');
-    if (location.hash !== nextHash) history.replaceState(null, '', nextHash);
+    if (location.hash !== nextHash) history.replaceState(history.state, '', nextHash);
   } catch (_) {}
 }
 function parseUrlHash() {
@@ -840,7 +860,7 @@ function getGroupedSortedPanes() {
       if (p.status === 'waiting_input' || p.status === 'error') { urgent.push(p); return; }
       if (p.status === 'shell') { shells.push(p); return; }
       if (p.status === 'exited') { rest.push(p); return; }
-      const isUnread = !!(unreadPanesMap[rk] && rk !== selectedKey);
+      const isUnread = !!(unreadPanesMap[rk] && (rk !== selectedKey || detailHidden()));
       const actAge = nowSec - _paneActivityTs(p);
       if (p.status === 'running' || isUnread || sessionGraceActive.has(rk) || (_paneActivityTs(p) > 0 && actAge < 7200)) {
         active.push(p);
@@ -936,7 +956,12 @@ function _updateCardEl(el, p, sibCount) {
   const isActive = rk === selectedKey;
   const pinned = isPanePinned(rk);
   const hasDraft = hasComposerDraft(rk);
-  const isUnread = !!(unreadPanesMap[rk] && rk !== selectedKey);
+  const isUnread = !!(unreadPanesMap[rk] && (rk !== selectedKey || detailHidden()));
+  const age = fmtCardAge(p) + (p.muted ? ' · 静音' : '');
+  const fields = [p.session, p.title, p.status, p.node_id, p.pane_id, p.tool, sibCount,
+                  age, isActive, pinned, hasDraft, isUnread, !!p.stale];
+  if (el._fields && fields.every((value, i) => value === el._fields[i])) return;
+  el._fields = fields;
   el.classList.toggle('active', isActive);
   const ud = el.querySelector('.unread-glow');
   if (ud) ud.style.display = isUnread ? 'inline-block' : 'none';
@@ -959,7 +984,7 @@ function _updateCardEl(el, p, sibCount) {
     const dCls = 'dot ' + st;
     if (dt && dt.className !== dCls) dt.className = dCls;
     const bt = bg.querySelector('.badge-txt');
-    const bTxt = STATE_LABEL[st] || st;
+    const bTxt = p.stale ? '已过期' : (STATE_LABEL[st] || st);
     if (bt && bt.textContent !== bTxt) bt.textContent = bTxt;
   }
   const nt = el.querySelector('.node-tag');
@@ -986,10 +1011,7 @@ function _updateCardEl(el, p, sibCount) {
   const df = el.querySelector('.draft-tag');
   if (df) df.style.display = hasDraft ? '' : 'none';
   const ag = el.querySelector('.age-txt');
-  if (ag) {
-    const aTxt = fmtCardAge(p) + (p.muted ? ' · 静音' : '');
-    if (ag.textContent !== aTxt) ag.textContent = aTxt;
-  }
+  if (ag && ag.textContent !== age) ag.textContent = age;
   const tl = el.querySelector('.card-title');
   if (tl) {
     if (p.title) {
@@ -1000,10 +1022,15 @@ function _updateCardEl(el, p, sibCount) {
   el.dataset.node = p.node_id || 'local';
   el.dataset.pane = p.pane_id || '';
   const qaRow = el.querySelector('.card-qa-row');
-  if (qaRow) qaRow.classList.toggle('is-open', st === 'waiting_input');
+  if (qaRow) qaRow.classList.toggle('is-open', st === 'waiting_input' && !p.stale);
 }
 
+function detailHidden() {
+  return isMobileUI() && !document.body.classList.contains('mobile-detail');
+}
 function renderList() {
+  // Pane data and badges stay current. Reconcile hidden cards once on return.
+  if (isMobileUI() && document.body.classList.contains('mobile-detail')) return;
   syncQuickChipUI();
   syncSortModeUI();
   const box = document.getElementById('sessionList');
@@ -1062,16 +1089,16 @@ function renderList() {
 }
 
 function mobileBackToList() {
-  if (typeof haptic === 'function') haptic(8);
-  if (typeof isMobileUI === 'function' && isMobileUI() && typeof _mobInPopstate !== 'undefined' && !_mobInPopstate && history.state && history.state.muxLayer === 'detail') {
-    try { history.back(); return; } catch (_) {}
-  }
+  if (!document.body.classList.contains('mobile-detail')) return;
+  if (document.activeElement?.closest('.composer')) document.activeElement.blur();
+  for (const ctrl of viewReads.values()) ctrl.abort();
+  cancelViewerScrollSettle();
   document.body.classList.remove('mobile-detail');
+  renderList();
+  const list = document.getElementById('sessionList');
+  list.scrollTop = list._returnScroll || 0;
+  mobPopLayer('detail');
 }
-window.addEventListener('resize', () => {
-  if (window.innerWidth > 860) document.body.classList.remove('mobile-detail');
-});
-
 function selectPane(key) {
   if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof mlAssignFocusedSlot === 'function') {
     mlAssignFocusedSlot(key);
@@ -1091,7 +1118,17 @@ function selectPane(key) {
       try { actEl.blur(); } catch (_) {}
     }
     const wasDetail = document.body.classList.contains('mobile-detail');
+    if (!wasDetail) {
+      const list = document.getElementById('sessionList');
+      list._returnScroll = list.scrollTop;
+    }
     document.body.classList.add('mobile-detail');
+    if (!wasDetail && !changed && unreadPanesMap[key]) {
+      delete unreadPanesMap[key];
+      lastTranscriptKey = '';
+      pendingReadState = readPosMap[key] || null;
+      _suppressAutoReadUntil = Date.now() + 600;
+    }
     if (!wasDetail && typeof mobPushLayer === 'function') mobPushLayer('detail');
   }
   const p = currentPane();
@@ -1118,6 +1155,7 @@ function selectPane(key) {
     currentAltScreen = false; currentScrolledHint = false;
     document.getElementById('dimBadge').textContent = '';
     document.getElementById('tailPre').textContent = '';
+    expandEarlierMessages = null;
     lastTranscriptKey = ''; lastTranscriptSig = ''; lastEventsSig = ''; activeDiffFile = ''; activeDiffMode = 'work'; activeDiffCommit = ''; lastGitDiffText = '';
     histIdx = -1; histDraft = ''; histItems = [];
     lastTranscriptPrompts = []; lastTranscriptAssistant = ''; activePromptIdx = -1; pendingJumpIdx = null; lastPromptsSig = '';
@@ -1205,6 +1243,10 @@ function updateDetailHeader() {
 
 function switchTab(tab, fromSelect) {
   const prevTab = activeTab;
+  if (prevTab !== tab) {
+    viewReads.get(prevTab)?.abort();
+    cancelViewerScrollSettle();
+  }
   const viewerEl = document.getElementById('viewerArea');
   // Preserve per-pane scroll state per tab because transcript/tail share #viewerArea
   // (otherwise switching to a shorter terminal clamps scrollTop into ancient chat history).
@@ -1387,6 +1429,7 @@ function applyTermSearch(shouldScroll) {
     const box = document.getElementById('transcriptBox');
     const cnt = document.getElementById('termSearchCnt');
     if (!box) return;
+    if (q && expandEarlierMessages) expandEarlierMessages();
     box.querySelectorAll('.msg-card.chat-hit').forEach(el => el.classList.remove('chat-hit', 'chat-hit-cur'));
     chatSearchHits = [];
     if (!q) { if (cnt) cnt.textContent = '0/0'; return; }
@@ -1479,14 +1522,14 @@ async function readView(kind, url) {
 }
 async function fetchTail(isPoll) {
   const p = currentPane(); if (!p) return;
-  if (isPoll && tailBusy) return;
+  if (detailHidden() || (isPoll && tailBusy)) return;
   const key = p.remote_key, seq = ++tailReqSeq; tailBusy = true;
   if (key !== lastRenderedTailKey) showViewPreview(p, 'tail', document.getElementById('tailPre'));
   const lines = document.getElementById('tailLines').value;
   try {
     const prevSig = (isPoll && key === lastRenderedTailKey && lastTailServerSigMap[key]) ? `&if_sig=${encodeURIComponent(lastTailServerSigMap[key])}` : '';
     const data = await readView('tail', `/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=${lines}${prevSig}`);
-    if (!data || seq !== tailReqSeq || selectedKey !== key) return;
+    if (!data || seq !== tailReqSeq || selectedKey !== key || detailHidden()) return;
     if (data.ok && data.unchanged) {
       if (forceTailBottom) {
         const v0 = document.getElementById('viewerArea');
@@ -1590,6 +1633,7 @@ function jumpToQuotedSource(needle) {
   if (!q || q.length < 4) return;
   const box = document.getElementById('transcriptBox');
   if (!box) return;
+  if (expandEarlierMessages) expandEarlierMessages();
   const cards = box.querySelectorAll('.msg-card:not(.user)');
   for (let i = cards.length - 1; i >= 0; i--) {
     const txt = (cards[i].textContent || '').replace(/\s+/g, ' ').toLowerCase();
@@ -1604,14 +1648,15 @@ function jumpToQuotedSource(needle) {
   toast('未在当前已加载回复中找到原文', true);
 }
 
+let expandEarlierMessages = null;
 async function fetchTranscript(manual) {
   const p = currentPane(); if (!p) return;
-  if (!manual && transcriptBusy) return;
+  if (detailHidden() || (!manual && transcriptBusy)) return;
   const key = p.remote_key, seq = ++transcriptReqSeq;
   transcriptBusy = true;
   const box = document.getElementById('transcriptBox'), v = document.getElementById('viewerArea');
   const isNew = key !== lastTranscriptKey;
-  if (isNew) { actDetailsOpen = false; lastTranscriptUserMsgs = []; lastTranscriptPrompts = []; activePromptIdx = -1; lastPromptsSig = ''; renderPromptOutline(); box.innerHTML = `<div class="msg-card"><div class="skel" style="width:28%"></div><div class="skel" style="width:92%"></div><div class="skel" style="width:84%"></div><div class="skel" style="width:65%"></div></div>`; }
+  if (isNew) { expandEarlierMessages = null; actDetailsOpen = false; lastTranscriptUserMsgs = []; lastTranscriptPrompts = []; activePromptIdx = -1; lastPromptsSig = ''; renderPromptOutline(); box.innerHTML = `<div class="msg-card"><div class="skel" style="width:28%"></div><div class="skel" style="width:92%"></div><div class="skel" style="width:84%"></div><div class="skel" style="width:65%"></div></div>`; }
   if (isNew) showViewPreview(p, 'transcript', box);
   let data = null;
   try {
@@ -1622,7 +1667,7 @@ async function fetchTranscript(manual) {
   } finally {
     if (seq === transcriptReqSeq) transcriptBusy = false;
   }
-  if (!data || seq !== transcriptReqSeq || selectedKey !== key) return;
+  if (!data || seq !== transcriptReqSeq || selectedKey !== key || detailHidden()) return;
   if (data.ok && data.unchanged) {
     if (forceTranscriptBottom) {
       forceTranscriptBottom = false;
@@ -1637,6 +1682,10 @@ async function fetchTranscript(manual) {
   const recent = data.ok && (data.messages || []).slice(-4).filter(m => m.role === 'user' || m.role === 'assistant');
   rememberView(p, 'transcript', recent && recent.map(m => (m.text || '').slice(-3000)).join('\n\n'));
   if (!data.ok) { renderInteractivePrompt(null, key); box.innerHTML = `<div class="empty">${esc(data.error||'读取失败')}</div>`; return; }
+  drawTranscript(data, p, key, manual, isNew, box, v, false);
+}
+
+function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
   const msgs = data.messages || [];
   lastTranscriptUserMsgs = msgs.filter(m => m.role === 'user' && (m.text||'').trim()).map(m => m.text.trim()).slice(-20).reverse();
   const nextPrompts = [];
@@ -1788,7 +1837,7 @@ async function fetchTranscript(manual) {
   const optSig = optActive ? `${optimisticMsg.ts}:${optimisticMsg.state}` : '';
   const qSig = qItems.map(it => `${it.id}:${(it.text||'').length}:${(it.text||'').slice(0,24)}`).join('|');
   const tokSig = tok ? `${tok.input||0}/${tok.output||0}/${tok.cache||0}` : '';
-  const sig = `${key}|${p.status}|${data.source_file||''}|${msgs.length}|${lastMsg?(lastMsg.text||'').length:0}|${lastMsg?(lastMsg.tools||[]).length:0}|${actSig}|${lsSig}|${optSig}|${qSig}|${meta.model||''}|${tokSig}`;
+  const sig = `${key}|${p.status}|${data.sig || ''}|${data.source_file||''}|${msgs.length}|${lastMsg?(lastMsg.text||'').length:0}|${lastMsg?(lastMsg.tools||[]).length:0}|${actSig}|${lsSig}|${optSig}|${qSig}|${meta.model||''}|${tokSig}`;
   if (!manual && !isNew && sig === lastTranscriptSig) {
     if (forceTranscriptBottom) {
       forceTranscriptBottom = false;
@@ -1809,12 +1858,13 @@ async function fetchTranscript(manual) {
     else expandedToolFolds.delete(tk);
   });
   const wasNearBottom = isViewerNearBottom(), prevScrollTop = v.scrollTop;
-  let anchorSig = '', anchorDelta = 0;
-  if (!isNew && !forceTranscriptBottom && !wasNearBottom) {
+  let anchorSig = '', anchorDelta = 0, anchorIndex = -1;
+  if (!isNew && !forceTranscriptBottom && (!wasNearBottom || expand)) {
     const _cardsEl = box.querySelectorAll(':scope > .msg-card[data-msig]');
     for (let _ai = 0; _ai < _cardsEl.length; _ai++) {
       const _el = _cardsEl[_ai];
       if (_el.offsetTop + _el.offsetHeight > prevScrollTop + 2) {
+        anchorIndex = (_txPatchState.start || 0) + _ai;
         anchorSig = _el.getAttribute('data-msig') || '';
         anchorDelta = _el.offsetTop - prevScrollTop;
         break;
@@ -1824,15 +1874,26 @@ async function fetchTranscript(manual) {
   const curMsgSigs = msgs.map(_txMsgSig);
   const unreadIdx = isNew ? _resolveUnreadAnchorIndex(msgs, curMsgSigs, pendingReadState, lastTranscriptTotalCount) : -1;
   const unreadCnt = (unreadIdx > 0 && unreadIdx < msgs.length) ? (msgs.length - unreadIdx) : 0;
-  const canPatch = !isNew
+  // Keep the full response for search, copy and navigation. Only build
+  // recent cards until history is requested or an older unread item needs it.
+  const compact = isMobileUI() && !expand && (isNew || !_txPatchState.expanded);
+  const sameHead = !isNew && _txPatchState.firstSig === curMsgSigs[0];
+  const start = compact ? Math.min(Math.max(0, msgs.length - 24),
+    sameHead ? (_txPatchState.start ?? msgs.length) : msgs.length,
+    unreadIdx > 0 ? unreadIdx : msgs.length, pendingJumpIdx ?? msgs.length) : 0;
+  expandEarlierMessages = start ? () => {
+    if (selectedKey !== key || currentPane()?.instance !== p.instance) return;
+    drawTranscript(data, currentPane(), key, true, false, box, v, true);
+  } : null;
+  const canPatch = !isNew && _txPatchState.start === start
     && _txPatchState.key === key
     && !box.querySelector('#unreadDivider')
     && !!box.querySelector(':scope > .chat-meta-bar');
   const existingCards = canPatch ? box.querySelectorAll(':scope > .msg-card[data-msig]') : [];
   let prefixLen = 0;
   if (canPatch && existingCards.length > 0) {
-    const maxP = Math.min(msgs.length, _txPatchState.sigs.length, existingCards.length);
-    while (prefixLen < maxP && _txPatchState.sigs[prefixLen] === curMsgSigs[prefixLen]) {
+    const maxP = Math.min(msgs.length - start, _txPatchState.sigs.length, existingCards.length);
+    while (prefixLen < maxP && _txPatchState.sigs[prefixLen] === curMsgSigs[start + prefixLen]) {
       prefixLen++;
     }
   }
@@ -1855,9 +1916,10 @@ async function fetchTranscript(manual) {
     metaParts.push(`${fmtTok(tok.input)} / ${fmtTok(tok.output)} tok`);
   }
   const metaInnerHtml = metaParts.join('<span class="meta-sep">·</span>');
-  const hdr = `<div class="chat-meta-bar"><div class="meta-line">${metaInnerHtml}</div><button class="meta-link" onclick="switchTab('tail')">终端</button></div>`;
+  const older = start ? '<button type="button" class="chat-older btn" onclick="expandEarlierMessages?.()">查看更早的 ' + start + ' 条消息</button>' : '';
+  const hdr = older + `<div class="chat-meta-bar"><div class="meta-line">${metaInnerHtml}</div><button class="meta-link" onclick="switchTab('tail')">终端</button></div>`;
   const cardsArr = [];
-  for (let idx = prefixLen; idx < msgs.length; idx++) {
+  for (let idx = start + prefixLen; idx < msgs.length; idx++) {
     const m = msgs[idx];
     const isUser = m.role === 'user';
     const mid = msgCopyStore.length; msgCopyStore.push(m.text || '');
@@ -1935,7 +1997,7 @@ async function fetchTranscript(manual) {
     nextCodeEnds.push(codeCopyStore.length);
   }
   const cards = cardsArr.join('');
-  _txPatchState = { key, sigs: nextSigs, msgEnds: nextMsgEnds, codeEnds: nextCodeEnds };
+  _txPatchState = { key, start, expanded: !compact, firstSig: curMsgSigs[0], sigs: nextSigs, msgEnds: nextMsgEnds, codeEnds: nextCodeEnds };
 
   let optHtml = '';
   if (optActive) {
@@ -2042,16 +2104,11 @@ async function fetchTranscript(manual) {
     else v.scrollTop = v.scrollHeight;
     markCurrentTranscriptRead();
   } else if (anchorSig) {
-    let restored = false;
-    const _afterCards = box.querySelectorAll(':scope > .msg-card[data-msig]');
-    for (let _ai = 0; _ai < _afterCards.length; _ai++) {
-      if ((_afterCards[_ai].getAttribute('data-msig') || '') === anchorSig) {
-        v.scrollTop = Math.max(0, _afterCards[_ai].offsetTop - anchorDelta);
-        restored = true;
-        break;
-      }
-    }
-    if (!restored) v.scrollTop = prevScrollTop;
+    // Repeated prompts can have identical signatures. Prefer the original row.
+    const after = box.querySelectorAll(':scope > .msg-card[data-msig]');
+    let anchor = after[anchorIndex - start];
+    if (anchor?.dataset.msig !== anchorSig) anchor = Array.from(after).find(el => el.dataset.msig === anchorSig);
+    v.scrollTop = anchor ? Math.max(0, anchor.offsetTop - anchorDelta) : prevScrollTop;
   } else {
     v.scrollTop = prevScrollTop;
   }
@@ -2064,6 +2121,7 @@ function togglePromptsPanel() {
   else openRightPanel('prompts');
 }
 function renderPromptOutline(fromSearch) {
+  if (isMobileUI() && (!rightPanelOpen || rightPanelTab !== 'prompts')) return;
   const list = document.getElementById('promptList');
   const cnt = document.getElementById('promptCount');
   if (!list || !cnt) return;
@@ -2108,6 +2166,7 @@ function jumpToPrompt(idx) {
     if (rightPanelOpen) closeRightPanel();
     document.body.classList.add('mobile-detail');
   }
+  if (expandEarlierMessages && !document.getElementById('umsg_' + idx)) expandEarlierMessages();
   if (activeTab !== 'transcript') {
     pendingJumpIdx = idx;
     switchTab('transcript');
@@ -2122,6 +2181,7 @@ function jumpToPrompt(idx) {
 function scrollToPromptNode(idx) {
   const el = document.getElementById('umsg_' + idx);
   if (!el) return;
+  cancelViewerScrollSettle();
   forceTailBottom = false;
   forceTranscriptBottom = false;
   activePromptIdx = idx;
@@ -2134,20 +2194,22 @@ function scrollToPromptNode(idx) {
 }
 let _promptSyncRaf = 0;
 function syncActivePromptOnScroll() {
-  if (activeTab !== 'transcript' || !lastTranscriptPrompts.length) return;
+  if (!rightPanelOpen || rightPanelTab !== 'prompts' || activeTab !== 'transcript' || !lastTranscriptPrompts.length) return;
   if (_promptSyncRaf) return;
   _promptSyncRaf = requestAnimationFrame(() => {
     _promptSyncRaf = 0;
+    if (!rightPanelOpen || rightPanelTab !== 'prompts' || activeTab !== 'transcript' || !lastTranscriptPrompts.length) return;
     const v = document.getElementById('viewerArea');
-    if (!v) return;
     const vTop = v.getBoundingClientRect().top + 52;
-    let bestIdx = lastTranscriptPrompts[lastTranscriptPrompts.length - 1].idx;
-    for (let i = lastTranscriptPrompts.length - 1; i >= 0; i--) {
-      const it = lastTranscriptPrompts[i];
-      const el = document.getElementById('umsg_' + it.idx);
-      if (!el) continue;
-      if (el.getBoundingClientRect().top <= vTop) bestIdx = it.idx;
+    // Prompts are ordered newest-first. Older cards may not be mounted yet.
+    let lo = 0, hi = lastTranscriptPrompts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const el = document.getElementById('umsg_' + lastTranscriptPrompts[mid].idx);
+      if (!el || el.getBoundingClientRect().top <= vTop) hi = mid;
+      else lo = mid + 1;
     }
+    const bestIdx = lastTranscriptPrompts[lo]?.idx ?? -1;
     if (bestIdx !== activePromptIdx) {
       activePromptIdx = bestIdx;
       renderPromptOutlineActive();
@@ -2188,10 +2250,11 @@ async function fetchGitDiff(filePath) {
 }
 
 async function fetchEvents() {
+  if (detailHidden()) return;
   const p = currentPane();
   const q = p && p.node_id === 'local' ? '&pane_id=' + encodeURIComponent(p.pane_id) : '';
   const data = await apiGet('/api/events?limit=60' + q);
-  if (!data || !data.ok) return;
+  if (!data || !data.ok || detailHidden() || p?.remote_key !== currentPane()?.remote_key) return;
   const items = data.events || [], sig = items.length ? `${p?p.remote_key:''}|${items[0].id}|${items.length}` : 'empty';
   if (sig === lastEventsSig) return; lastEventsSig = sig;
   document.getElementById('eventsBox').innerHTML = items.length ? items.map(e => `<div class="ev-item"><div class="ev-top"><span>[${esc(e.kind)}] ${esc(e.old_status)} → ${esc(e.new_status)} (${esc(e.source)})</span><span>${new Date((e.ts||0)*1000).toLocaleTimeString()}</span></div><div style="white-space:pre-wrap;color:var(--text-soft)">${esc((e.message||'').slice(0,400))}</div></div>`).join('') : '<div class="empty">暂无事件</div>';
@@ -2258,7 +2321,7 @@ async function fetchSkillsForCurrent() {
   const t = ['claude','codex','agy','agent'].includes(p.tool) ? p.tool : '';
   if (!t) { skillCache = { commands:[], skills:[], tool:p.tool }; document.getElementById('skillBadgeCount').textContent='0'; document.getElementById('quickCmds').innerHTML=''; return; }
   const data = await apiGet(`/api/skills?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(t)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}`);
-  if (!data || !data.ok || !data.data) return;
+  if (selectedKey !== p.remote_key || !data || !data.ok || !data.data) return;
   skillCache = { tool: t, commands: data.data.commands || [], skills: data.data.skills || [] };
   document.getElementById('skillBadgeCount').textContent = String(skillCache.commands.length + skillCache.skills.length);
   const _hideQuick = new Set(['/model', '/effort', '/status', '/usage']);
@@ -2268,7 +2331,7 @@ async function fetchSkillsForCurrent() {
 async function fetchToolInfo() {
   const p = currentPane(); if (!p) return;
   const data = await apiGet(`/api/tool_info?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}`);
-  if (!data || !data.ok || !data.data) return;
+  if (selectedKey !== p.remote_key || !data || !data.ok || !data.data) return;
   toolInfoCache = data.data;
   document.getElementById('toolShortcuts').innerHTML = (toolInfoCache.shortcuts||[]).map(s => `<button class="kbtn tool" title="${esc(s.desc||'')}" onclick="sendKey('${esc(s.key)}')">${esc(s.label)}</button>`).join('');
   let h = '';
@@ -2324,7 +2387,7 @@ function openRightPanel(tab) {
   if (!wasOpen && typeof mobPushLayer === 'function') mobPushLayer('reader');
   if (typeof syncMobNavUI === 'function') syncMobNavUI();
   if (rightPanelTab === 'overview') renderRightOverview();
-  else if (rightPanelTab === 'prompts') renderPromptOutline();
+  else if (rightPanelTab === 'prompts') { renderPromptOutline(); syncActivePromptOnScroll(); }
   else if (rightPanelTab === 'memory' && typeof renderMemoryPanel === 'function') renderMemoryPanel();
 }
 function closeRightPanel() {
@@ -2334,9 +2397,7 @@ function closeRightPanel() {
   try { localStorage.setItem('aip_rp_open', '0'); } catch (_) {}
   _syncRightPanelClasses();
   if (typeof syncMobNavUI === 'function') syncMobNavUI();
-  if (wasOpen && typeof isMobileUI === 'function' && isMobileUI() && typeof _mobInPopstate !== 'undefined' && !_mobInPopstate && history.state && history.state.muxLayer === 'reader') {
-    try { history.back(); } catch (_) {}
-  }
+  if (wasOpen) mobPopLayer('reader');
 }
 function toggleRightPanel() {
   if (rightPanelOpen) closeRightPanel();
@@ -2346,7 +2407,7 @@ function switchRightTab(tab) {
   rightPanelTab = (tab === 'reader' || tab === 'prompts' || tab === 'memory') ? tab : 'overview';
   _syncRightPanelClasses();
   if (rightPanelTab === 'overview') renderRightOverview();
-  else if (rightPanelTab === 'prompts') renderPromptOutline();
+  else if (rightPanelTab === 'prompts') { renderPromptOutline(); syncActivePromptOnScroll(); }
   else if (rightPanelTab === 'memory' && typeof renderMemoryPanel === 'function') renderMemoryPanel();
 }
 function toggleRightWide() {
@@ -2941,198 +3002,17 @@ async function openKuDoc(url, title, skipConfirm, docId, autoEdit) {
   }
 }
 
+let overviewLoadPending = false;
 function renderRightOverview(force) {
-  const box = document.getElementById('rpOverviewBody');
-  const p = currentPane();
-  if (!box) return;
-  // Never clobber active typing inside ku-doc search or URL mount inputs during live transcript polls.
-  if (!force) {
-    const ae = document.activeElement;
-    if (ae && box.contains(ae) && (ae.id === 'kuSearchInput' || ae.id === 'kuUrlInput' || ae.id === 'kuTitleInput')) return;
-  }
-  if (!p) { box.innerHTML = '<div class="rp-empty">请选择一个会话以查看产物与知识库</div>'; return; }
-  const parts = [];
-
-  // 1) Live activity & subagents
-  const act = lastLiveActivity || null;
-  const subagents = (toolInfoCache && Array.isArray(toolInfoCache.subagents)) ? toolInfoCache.subagents : [];
-  let actHtml = `<div class="rp-sec"><div class="rp-sec-title"><span>运行与子 Agent</span><span style="font-variant-numeric:tabular-nums">${esc(STATE_LABEL[p.status]||p.status)}</span></div>`;
-  if (act && (act.active || (act.recent_tools || []).length)) {
-    const stepTxt = act.current_tool || (act.recent_tools && act.recent_tools[act.recent_tools.length - 1]) || '';
-    actHtml += `<div class="rp-item" style="cursor:default"><div class="rp-item-title">${act.active ? '正在执行' : '最近活动'} · ${act.tool_count || 0} 步</div>${stepTxt ? `<div class="rp-item-sub">${esc(stepTxt)}</div>` : ''}${act.thinking ? `<div class="rp-item-sub" style="white-space:normal;margin-top:4px;font-family:inherit">${esc(act.thinking.slice(0, 140))}</div>` : ''}</div>`;
-  }
-  if (subagents.length) {
-    actHtml += subagents.slice(0, 8).map(sa => `<div class="rp-item" onclick="switchTab('tool_info')"><div class="rp-item-title">${esc(sa.id)}</div><div class="rp-item-sub">${esc(sa.type || 'subagent')} · ${esc(sa.project || '')}</div></div>`).join('');
-  }
-  if (!act && !subagents.length) actHtml += '<div class="rp-empty">暂无活跃子 Agent 或工具调用</div>';
-  actHtml += '</div>';
-  parts.push(actHtml);
-
-  // 2) Categorized workspace artifacts (docs / data / media expanded; code collapsed by default!)
-  const buckets = { docs: [], data: [], media: [], code: [] };
-  sessionFileRefs.forEach(rf => {
-    const meta = _classifyFileRef(rf.path);
-    buckets[meta.cat].push({ label: rf.label, path: rf.path, tag: meta.tag, cls: meta.cls });
+  if (!rightPanelOpen || rightPanelTab !== 'overview') return;
+  if (typeof drawRightOverview === 'function') return drawRightOverview(force);
+  if (overviewLoadPending) return;
+  overviewLoadPending = true;
+  document.getElementById('rpOverviewBody').textContent = '正在加载概览…';
+  loadFeature('overview').then(ok => {
+    overviewLoadPending = false;
+    if (ok && typeof drawRightOverview === 'function') renderRightOverview();
   });
-  const catDefs = [
-    { key: 'docs', label: '文档与报告', empty: '' },
-    { key: 'data', label: '数据与表格', empty: '' },
-    { key: 'media', label: '图片与图表', empty: '' },
-    { key: 'code', label: '代码文件', empty: '' },
-  ];
-  let refHtml = `<div class="rp-sec"><div class="rp-sec-title"><span>会话文件 (${sessionFileRefs.length})</span><button type="button" class="btn btn-sm btn-ghost" style="height:20px;padding:0 6px;font-size:10.5px" onclick="switchTab('git_diff')">改动</button></div>`;
-  if (!sessionFileRefs.length) {
-    refHtml += '<div class="rp-empty">回复中引用的文档、表格、JSON、HTML、代码会自动分类汇总到这里</div>';
-  } else {
-    catDefs.forEach(cd => {
-      const list = buckets[cd.key];
-      if (!list.length) return;
-      const collapsed = !!rpCollapsedCats[cd.key];
-      refHtml += `<button type="button" class="rp-cat-hdr" onclick="toggleRpCat('${cd.key}')"><span>${cd.label} <span class="lg-cnt">${list.length}</span></span><span class="lg-chev">${collapsed ? '▸' : '▾'}</span></button>`;
-      if (collapsed) return;
-      refHtml += list.map(it => {
-        const safeP = it.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-        return `<button type="button" class="rp-item" onclick="openWorkspaceFile('${esc(safeP)}')"><div class="rp-item-row"><span class="ft-badge ${it.cls}">${esc(it.tag)}</span><span class="rp-item-title">${esc(it.label)}</span></div><div class="rp-item-sub">${esc(it.path)}</div></button>`;
-      }).join('');
-    });
-  }
-  refHtml += '</div>';
-  parts.push(refHtml);
-
-  // 3) Tool artifacts (agy brain artifacts / Claude Plans)
-  const convs = (toolInfoCache && Array.isArray(toolInfoCache.conversations)) ? toolInfoCache.conversations : [];
-  const curConv = convs.find(c => c.current) || null;
-  const agyArts = curConv ? (curConv.artifacts_detail || []) : [];
-  const plans = (toolInfoCache && Array.isArray(toolInfoCache.plans)) ? toolInfoCache.plans : [];
-  if (p.tool === 'agy' || p.tool === 'claude') {
-    let aHtml = `<div class="rp-sec"><div class="rp-sec-title"><span>${p.tool === 'claude' ? 'Plans' : '会话产物'}</span><button type="button" class="btn btn-sm btn-ghost" style="height:20px;padding:0 6px;font-size:10.5px" onclick="openArtifactBrowser()">全部</button></div>`;
-    if (p.tool === 'agy' && agyArts.length) {
-      aHtml += agyArts.map(a => {
-        const m = _classifyFileRef(a.name);
-        return `<button type="button" class="rp-item" onclick="openArtifact('agy_artifact','${esc(a.name)}','${esc(curConv.id)}')"><div class="rp-item-row"><span class="ft-badge ${m.cls}">${esc(m.tag)}</span><span class="rp-item-title">${esc(a.name)}${a.request_feedback?' · 待确认':''}</span></div>${a.summary?`<div class="rp-item-sub" style="font-family:inherit">${esc(a.summary)}</div>`:''}</button>`;
-      }).join('');
-    } else if (p.tool === 'claude' && plans.length) {
-      aHtml += plans.slice(0, 8).map(pl => `<button type="button" class="rp-item" onclick="openArtifact('claude_plan','${esc(pl.name)}','')"><div class="rp-item-row"><span class="ft-badge ft-md">PLAN</span><span class="rp-item-title">${esc(pl.name)}</span></div>${pl.preview?`<div class="rp-item-sub" style="font-family:inherit">${esc(pl.preview)}</div>`:''}</button>`).join('');
-    } else {
-      aHtml += '<div class="rp-empty">暂无独立产物（点「全部」浏览历史对话产物）</div>';
-    }
-    aHtml += '</div>';
-    parts.push(aHtml);
-  }
-
-  // 4) Unified ku-doc knowledge base section (pinned + backend untruncated tool/chat ku_refs + frontend fallback)
-  const pinnedKu = Array.isArray(kuPinnedMap[p.remote_key]) ? kuPinnedMap[p.remote_key] : [];
-  const mergedMap = new Map();
-  const mergedKu = [];
-  const _srcPrio = { user: 1, assistant: 2, agent_read: 3 };
-  const _mergeKu = (raw, isPinned) => {
-    if (!raw) return;
-    const ci = _kuCanonInfo(raw);
-    if (!ci.key) return;
-    const cached = _lookupKuMeta(raw);
-    const bestUrl = ci.url || (cached && cached.url) || '';
-    const bestDid = ci.docId || (cached && cached.doc_id) || '';
-    const rawTitle = String(raw.title || '').trim();
-    const cachedName = cached ? cached.name : '';
-    const bestTitle = (!isPinned && cachedName) ? cachedName : (rawTitle && !_kuLooksLikeRawId(rawTitle, bestDid) ? rawTitle : (cachedName || rawTitle || bestDid || bestUrl));
-    const prev = mergedMap.get(ci.key);
-    if (!prev) {
-      const obj = {
-        key: ci.key,
-        url: bestUrl,
-        doc_id: bestDid,
-        title: bestTitle,
-        kind: ci.kind,
-        repo_name: raw.repo_name || (cached && cached.repo_name) || '',
-        updated: raw.updated || (cached && cached.updated) || '',
-        summary: raw.summary || '',
-        source: raw.source || (isPinned ? 'pinned' : 'assistant'),
-        pinned: !!isPinned,
-      };
-      mergedMap.set(ci.key, obj);
-      mergedKu.push(obj);
-      return;
-    }
-    if (isPinned) prev.pinned = true;
-    if (bestUrl && !prev.url) prev.url = bestUrl;
-    if (bestDid && !prev.doc_id) prev.doc_id = bestDid;
-    if (bestTitle && _kuLooksLikeRawId(prev.title, prev.doc_id) && !_kuLooksLikeRawId(bestTitle, prev.doc_id)) prev.title = bestTitle;
-    if (raw.repo_name && !prev.repo_name) prev.repo_name = raw.repo_name;
-    if (raw.updated && !prev.updated) prev.updated = raw.updated;
-    if (raw.summary && !prev.summary) prev.summary = raw.summary;
-    if ((_srcPrio[raw.source] || 0) > (_srcPrio[prev.source] || 0)) prev.source = raw.source;
-  };
-  pinnedKu.forEach(x => _mergeKu(x, true));
-  sessionBackendKuRefs.forEach(x => _mergeKu(x, false));
-  sessionKuDocs.forEach(x => _mergeKu(x, false));
-  const renderKuItem = (it, canDel) => {
-    const rawU = String(it.url || '').trim();
-    const rawDid = String(it.doc_id || '').trim();
-    const safeHref = /^https?:\/\//i.test(rawU) ? rawU : '';
-    const safeU = rawU.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    const safeDid = rawDid.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    const safeT = String(it.title || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    const safeK = String(it.kind || 'doc').replace(/'/g, '');
-    const badge = it.kind === 'datasheet' ? '<span class="ft-badge ft-xls">表</span>' : '<span class="ft-badge ft-ku">KU</span>';
-    let srcPill = '';
-    if (it.pinned) srcPill = '<span class="ku-src-pill pinned">已固定</span>';
-    else if (it.source === 'agent_read') srcPill = '<span class="ku-src-pill agent" title="Agent 通过工具读取或引用过此文档">Agent已读</span>';
-    else if (it.source === 'user' || it.source === 'assistant') srcPill = '<span class="ku-src-pill chat" title="对话中提及的文档">对话提及</span>';
-    const subTxt = [it.repo_name, it.updated, it.summary].filter(Boolean).join(' · ') || rawU || (rawDid ? `doc_id: ${rawDid}` : '');
-    const pinBtn = `<button type="button" class="rp-icon-btn${it.pinned ? ' is-pinned' : ''}" onclick="togglePinKuItem('${esc(safeU)}','${esc(safeDid)}','${esc(safeT)}','${esc(safeK)}')" title="${it.pinned ? '取消固定' : '固定到当前会话'}">${it.pinned ? '★' : '☆'}</button>`;
-    const editBtn = it.kind !== 'datasheet' ? `<button type="button" class="rp-icon-btn" onclick="openKuDocAndEdit('${esc(safeU)}','${esc(safeT)}','${esc(safeDid)}')" title="打开并编辑">✎</button>` : '';
-    return `<div class="rp-item rp-ku-item">
-      <button type="button" class="rp-ku-main" onclick="openKuDoc('${esc(safeU)}','${esc(safeT)}',false,'${esc(safeDid)}')">
-        <div class="rp-item-row">${badge}<span class="rp-item-title">${esc(it.title || rawDid || rawU)}</span>${srcPill}</div>
-        <div class="rp-item-sub">${esc(subTxt)}</div>
-      </button>
-      <div class="rp-ku-acts">
-        ${pinBtn}
-        ${editBtn}
-        ${safeHref ? `<a class="rp-icon-btn" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" title="新标签打开">↗</a>` : ''}
-        ${canDel ? `<button type="button" class="rp-icon-btn" onclick="removePinnedKuDoc('${esc(safeU)}','${esc(safeDid)}')" title="移除挂载">×</button>` : ''}
-      </div>
-    </div>`;
-  };
-  if (!kuGlobalStatus.loaded && !kuGlobalStatus.busy) ensureKuStatusLoaded(false);
-  const kuBadgeHtml = !kuGlobalStatus.loaded
-    ? `<span class="ku-managed-pill" id="kuManagedBadge">检测中</span>`
-    : (kuGlobalStatus.connected
-      ? `<span class="ku-managed-pill ok" id="kuManagedBadge" title="Hub 全局托管连接（所有会话免终端登录）">全局已托管</span>`
-      : `<button type="button" class="ku-managed-pill warn" id="kuManagedBadge" onclick="ensureKuStatusLoaded(true)" title="${esc(kuGlobalStatus.error || '点击重新检测全局连接')}">未连接 · 重连</button>`);
-  let kuHtml = `<div class="rp-sec">
-    <div class="rp-sec-title">
-      <span class="row" style="gap:2px;min-width:0"><span>ku-doc 知识库${mergedKu.length ? ` (${mergedKu.length})` : ''}</span>${kuBadgeHtml}</span>
-      <span class="row" style="gap:2px">
-        <button type="button" class="btn btn-sm btn-ghost${kuPanelMode==='recent'?' btn-active':''}" style="height:20px;padding:0 5px;font-size:10.5px" onclick="toggleKuPanelMode('recent')">最近</button>
-        <button type="button" class="btn btn-sm btn-ghost${kuPanelMode==='search'?' btn-active':''}" style="height:20px;padding:0 5px;font-size:10.5px" onclick="toggleKuPanelMode('search')">搜索</button>
-        <button type="button" class="btn btn-sm btn-ghost${kuPanelMode==='add'?' btn-active':''}" style="height:20px;padding:0 5px;font-size:10.5px" onclick="toggleKuPanelMode('add')">+ 挂载</button>
-      </span>
-    </div>`;
-  if (kuPanelMode === 'add') {
-    kuHtml += `<div class="ku-form">
-      <input class="input" id="kuUrlInput" placeholder="粘贴 ku-doc 链接 (https://...)">
-      <input class="input" id="kuTitleInput" placeholder="标题（可选）" onkeydown="if(event.key==='Enter')addPinnedKuDoc()">
-      <button type="button" class="btn btn-sm btn-primary" onclick="addPinnedKuDoc()">挂载到会话</button>
-    </div>`;
-  } else if (kuPanelMode === 'search') {
-    kuHtml += `<div class="ku-form row" style="gap:4px">
-      <input class="input" id="kuSearchInput" value="${esc(kuLastQuery)}" placeholder="输入关键词（逗号分隔多词），Enter 搜索" oninput="kuLastQuery=this.value" onkeydown="if(event.key==='Enter'){event.preventDefault();searchKuDocs();}">
-      <button type="button" class="btn btn-sm btn-primary" style="flex:0 0 auto" onclick="searchKuDocs()">搜</button>
-    </div>`;
-  }
-  if (kuPanelMode === 'recent' || kuPanelMode === 'search') {
-    if (kuPanelBusy) kuHtml += '<div class="rp-empty">正在查询 ku-doc...</div>';
-    else if (kuPanelMsg) kuHtml += `<div class="dv-notice warn" style="margin-bottom:6px">${esc(kuPanelMsg)}</div>`;
-    else if (kuPanelResults.length) kuHtml += kuPanelResults.map(it => renderKuItem({ ...it, source: '' }, false)).join('');
-  }
-  if (mergedKu.length) kuHtml += mergedKu.map(it => renderKuItem(it, !!it.pinned)).join('');
-  else if (!kuPanelMode) kuHtml += '<div class="rp-empty">对话中发送或由 Agent 读取的 ku-doc 会自动汇总到这里，也可点「+ 挂载」固定常用文档</div>';
-  kuHtml += '</div>';
-  parts.push(kuHtml);
-
-  box.innerHTML = parts.join('');
-  _scheduleKuMetaResolve(mergedKu);
 }
 const _RP_W_KEY = 'aip_rp_w_v1';
 let curRightPanelW = (function(){
@@ -3340,7 +3220,7 @@ let inboxActiveTab = 'urgent';
 function isPaneUnread(p) {
   if (!p) return false;
   const rk = p.remote_key || `${p.node_id || 'local'}::${p.pane_id}`;
-  return !!(unreadPanesMap[rk] && rk !== selectedKey);
+  return !!(unreadPanesMap[rk] && (rk !== selectedKey || detailHidden()));
 }
 function markPaneRead(rk) {
   if (!rk) return;
@@ -3481,7 +3361,10 @@ function closeModelPop() {
   const pop = document.getElementById('modelPop');
   const bd = document.getElementById('modelBackdrop');
   const btn = document.getElementById('modelPickBtn');
-  if (pop) pop.classList.remove('open');
+  if (pop?.classList.contains('open')) {
+    pop.classList.remove('open');
+    mobPopLayer('models');
+  }
   if (bd) bd.classList.remove('open');
   if (btn) btn.classList.remove('btn-active');
 }
@@ -3515,7 +3398,7 @@ function openNativeSlashInTerm(cmdTxt) {
 async function openModelPop() {
   const p = currentPane(); if (!p) return;
   if (typeof renderModelPop !== 'function' && !await loadFeature('models')) return;
-  if (selectedKey !== p.remote_key) return;
+  if (selectedKey !== p.remote_key || detailHidden()) return;
   closeMoreMenu(); closeAc();
   const pop = document.getElementById('modelPop');
   const bd = document.getElementById('modelBackdrop');
@@ -3531,6 +3414,7 @@ async function openModelPop() {
   document.getElementById('modelPopTool').textContent = String(p.tool || 'CLI').toUpperCase();
   document.getElementById('modelPopTool').setAttribute('data-tool', String(p.tool || '').toLowerCase());
   pop.classList.add('open');
+  mobPushLayer('models');
   if (bd) bd.classList.add('open');
   if (btn) btn.classList.add('btn-active');
   positionModelPop();

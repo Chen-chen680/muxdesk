@@ -21,6 +21,7 @@ _JS_MODULES = (
     "09_ku_studio.js",
     "10_ku_editor.js",
     "16_models.js",
+    "17_overview.js",
     "11_tasks.js",
     "12_git_diff.js",
     "13_memory_audit.js",
@@ -93,6 +94,7 @@ APP_JS = load_app_js()
 CSS_HASH = hashlib.sha1(APP_CSS.encode("utf-8")).hexdigest()[:12]
 _FEATURES = {
     "models": ("16_models.js",),
+    "overview": ("17_overview.js",),
     "viewer": ("05_data_viewer.js",),
     "editor": ("09_ku_studio.js", "10_ku_editor.js"),
     "tasks": ("11_tasks.js",),

@@ -884,6 +884,7 @@ function connectEventStream() {
 
 function currentPollInterval() {
   if (Date.now() < fastPollUntil) return 850;
+  if (sseLive && typeof detailHidden === 'function' && detailHidden()) return 15000;
   let hot = false;
   if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof _mlActiveLayout === 'function') {
     const lay = _mlActiveLayout();

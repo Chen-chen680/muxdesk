@@ -1857,18 +1857,29 @@ function buildRecallItems(p) {
 }
 
 const sendTa = document.getElementById('sendText');
+sendTa.addEventListener('compositionstart', () => { sendTa.isComposing = true; });
+sendTa.addEventListener('compositionend', () => {
+  sendTa.isComposing = false;
+  autoSizeComposer();
+  updateAutocomplete();
+});
 function autoSizeComposer() {
   if (!sendTa) return;
   if (typeof memSuggestInput !== 'undefined' && memSuggestInput && sendTa.value !== memSuggestInput) clearMemSuggestions();
   const isMob = window.matchMedia && window.matchMedia('(max-width: 860px)').matches;
   const minH = 44, maxH = isMob ? 120 : 160;
-  sendTa.style.height = minH + 'px';
-  if (sendTa.value && sendTa.scrollHeight > minH) {
-    sendTa.style.height = Math.min(sendTa.scrollHeight, maxH) + 'px';
+  if (isMob && window.CSS?.supports('field-sizing', 'content')) {
+    sendTa.style.removeProperty('height');
+  } else {
+    sendTa.style.height = minH + 'px';
+    if (sendTa.value) {
+      const height = sendTa.scrollHeight;
+      if (height > minH) sendTa.style.height = Math.min(height + 2, maxH) + 'px';
+    }
   }
   const mdHl = document.getElementById('sendMdHl');
   if (mdHl && typeof syncInlineMdBackdrop === 'function') {
-    if (mdPreviewOn || !sendTa.value.trim()) {
+    if (mdPreviewOn || !sendTa.value.trim() || (isMob && (sendTa.isComposing || sendTa.value.length > 4000))) {
       if (typeof clearAutoMdPreview === 'function') clearAutoMdPreview(mdHl, sendTa);
     } else {
       syncInlineMdBackdrop(sendTa, mdHl);
@@ -1978,7 +1989,7 @@ applyMdBarState();
 sendTa.addEventListener('input', () => {
   histIdx = -1;
   autoSizeComposer();
-  updateAutocomplete();
+  if (!sendTa.isComposing) updateAutocomplete();
   if (selectedKey && typeof syncPasteChips === 'function') syncPasteChips(selectedKey, sendTa, 'sendPasteStrip');
   const rk = selectedKey, val = sendTa.value;
   if (rk) {

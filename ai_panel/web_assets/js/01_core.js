@@ -195,10 +195,10 @@ function updateJumpPill() {
   const btn = document.getElementById('jumpBottomBtn');
   if (!btn) return;
   if (activeTab === 'tail' && currentScrolledHint) {
-    btn.textContent = '↓ Back to bottom (Esc)';
+    if (btn.textContent !== '↓ 返回终端底部') btn.textContent = '↓ 返回终端底部';
     btn.classList.add('show');
   } else if ((activeTab === 'transcript' || activeTab === 'tail') && !isViewerNearBottom()) {
-    btn.textContent = '↓ 回到最新';
+    if (btn.textContent !== '↓ 回到最新') btn.textContent = '↓ 回到最新';
     btn.classList.add('show');
   } else {
     btn.classList.remove('show');
@@ -1093,7 +1093,7 @@ function renderInlineMdHighlight(raw) {
 
 function clearAutoMdPreview(hlEl, taEl) {
   if (hlEl) {
-    hlEl.innerHTML = '';
+    if (hlEl.firstChild) hlEl.replaceChildren();
     hlEl.removeAttribute('data-md-sig');
     hlEl.style.display = 'none';
     const host = taEl || (hlEl.parentElement ? hlEl.parentElement.querySelector('textarea') : null);

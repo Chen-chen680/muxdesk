@@ -1031,7 +1031,7 @@ function selectPane(key) {
     lastTranscriptPrompts = []; lastTranscriptAssistant = ''; activePromptIdx = -1; pendingJumpIdx = null; lastPromptsSig = '';
     lastTranscriptMsgCount = 0; lastTranscriptTotalCount = 0; lastTranscriptTailInfo = null;
     lastLiveActivity = null; sessionFileRefs = []; activeDiffCount = 0;
-    sessionKuDocs = []; kuPanelResults = []; kuPanelMsg = ''; kuPanelMode = ''; kuPanelBusy = false; kuLastQuery = '';
+    sessionKuDocs = []; sessionBackendKuRefs = []; kuPanelResults = []; kuPanelMsg = ''; kuPanelMode = ''; kuPanelBusy = false; kuLastQuery = '';
     expandedUserFolds.clear(); expandedToolFolds.clear();
     if (typeof syncBtwDrawerForSelectedPane === 'function') syncBtwDrawerForSelectedPane(key);
     const _prevRead = readPosMap[key];
@@ -1552,28 +1552,66 @@ async function fetchTranscript(manual) {
     while ((bm = _bareRefRe.exec(stripped)) !== null) _pushRef('', bm[1]);
   });
   sessionFileRefs = _refs.reverse().slice(0, 40);
-  // Auto-extract wiki / ku-doc links (any https://.../knowledge/... URL or configured host) for the right panel.
-  const _seenKu = new Set();
-  const _kus = [];
-  const _kuMdRe = /\[([^\]]{1,90})\]\((https?:\/\/[^\s)]*\/knowledge\/[^\s)]*)\)/gi;
-  const _kuBareRe = /(?:^|[\s(>])(https?:\/\/[^\s<)]*\/knowledge\/[^\s<)]*)/gi;
-  const _pushKu = (url, label) => {
+  // Auto-extract wiki / ku-doc links across user prompts, assistant replies, and tool calls (plus backend untruncated ku_refs).
+  sessionBackendKuRefs = Array.isArray(data.ku_refs) ? data.ku_refs : [];
+  const _seenKuMap = new Map();
+  let _kuOrd = 0;
+  const _kuMdRe = /\[([^\]]{1,120})\]\((https?:\/\/[^\s)<>'"]*\/knowledge\/[^\s)<>'"]*)\)/gi;
+  const _kuBareRe = /(?:^|[\s(>"'`])(https?:\/\/[^\s<>"'`)]*\/knowledge\/[^\s<>"'`)]*)/gi;
+  const _kuDidRe = /-doc-id\s+["']?([A-Za-z0-9_-]{6,64})["']?/gi;
+  const _pushKu = (url, label, src, didHint) => {
     const cleanU = String(url || '').replace(/[.,;!?]+$/, '').trim();
-    if (!cleanU || _seenKu.has(cleanU)) return;
-    _seenKu.add(cleanU);
-    const kind = /[?&]type=dst\b/i.test(cleanU) && /[?&]tb=/i.test(cleanU) ? 'datasheet' : 'doc';
-    const fallbackTitle = cleanU.split('?')[0].split('/').filter(Boolean).pop() || cleanU;
-    _kus.push({ url: cleanU, title: String(label || fallbackTitle).trim().slice(0, 90), kind });
+    const meta = _kuCanonInfo({ url: cleanU, doc_id: didHint || '' });
+    if (!meta.key) return;
+    _kuOrd++;
+    const prio = { user: 1, assistant: 2, agent_read: 3 };
+    const cleanLbl = String(label || '').trim().slice(0, 120);
+    const prev = _seenKuMap.get(meta.key);
+    if (!prev) {
+      _seenKuMap.set(meta.key, {
+        url: cleanU,
+        doc_id: meta.docId,
+        title: cleanLbl,
+        kind: meta.kind,
+        source: src || 'assistant',
+        seen_by_user: src === 'user',
+        seen_by_agent: src === 'agent_read' || src === 'assistant',
+        order: _kuOrd,
+      });
+      return;
+    }
+    prev.order = _kuOrd;
+    if (cleanU && !prev.url) prev.url = cleanU;
+    if (meta.docId && !prev.doc_id) prev.doc_id = meta.docId;
+    if (cleanLbl && _kuLooksLikeRawId(prev.title, prev.doc_id)) prev.title = cleanLbl;
+    if (src === 'user') prev.seen_by_user = true;
+    if (src === 'agent_read' || src === 'assistant') prev.seen_by_agent = true;
+    if ((prio[src] || 0) > (prio[prev.source] || 0)) prev.source = src;
   };
   msgs.forEach(m => {
-    if (m.role !== 'assistant' || !m.text) return;
-    let km;
-    _kuMdRe.lastIndex = 0;
-    while ((km = _kuMdRe.exec(m.text)) !== null) _pushKu(km[2], km[1]);
-    _kuBareRe.lastIndex = 0;
-    while ((km = _kuBareRe.exec(m.text)) !== null) _pushKu(km[1], '');
+    const src = m.role === 'user' ? 'user' : 'assistant';
+    if (m.text) {
+      let km;
+      _kuMdRe.lastIndex = 0;
+      while ((km = _kuMdRe.exec(m.text)) !== null) _pushKu(km[2], km[1], src, '');
+      _kuBareRe.lastIndex = 0;
+      while ((km = _kuBareRe.exec(m.text)) !== null) _pushKu(km[1], '', src, '');
+    }
+    if (Array.isArray(m.tools)) {
+      m.tools.forEach(ts => {
+        const s = String(ts || '');
+        if (!s) return;
+        let km;
+        _kuBareRe.lastIndex = 0;
+        while ((km = _kuBareRe.exec(s)) !== null) _pushKu(km[1], '', 'agent_read', '');
+        if (/ku|query-content|edit-mdsl|publish-doc/i.test(s)) {
+          _kuDidRe.lastIndex = 0;
+          while ((km = _kuDidRe.exec(s)) !== null) _pushKu('', '', 'agent_read', km[1]);
+        }
+      });
+    }
   });
-  sessionKuDocs = _kus.reverse().slice(0, 20);
+  sessionKuDocs = Array.from(_seenKuMap.values()).sort((a, b) => (b.order || 0) - (a.order || 0)).slice(0, 24);
   if (rightPanelOpen && rightPanelTab === 'overview') renderRightOverview();
   renderPromptOutline();
   // Clear optimistic user bubble once the real message appears or after TTL (longer when queued/running).
@@ -2585,6 +2623,92 @@ async function openWorkspaceFile(rawPath, paneOverride) {
   });
 }
 let sessionKuDocs = [];
+let sessionBackendKuRefs = [];
+let kuMetaCache = (function(){
+  try {
+    const o = JSON.parse(localStorage.getItem('aip_ku_meta_v1') || '{}');
+    return (o && typeof o === 'object') ? o : {};
+  } catch (_) { return {}; }
+})();
+const _kuMetaPending = new Set();
+const _kuMetaFailedTs = {};
+function _kuCanonInfo(it) {
+  const rawU = String((it && it.url) || '').trim().replace(/[.,;!?]+$/, '');
+  let did = String((it && it.doc_id) || '').trim();
+  if (rawU) {
+    if (/[?&]type=dst\b/i.test(rawU) && /[?&]tb=/i.test(rawU)) {
+      const mTb = rawU.match(/[?&]tb=([^&#]+)/);
+      const dist = mTb ? mTb[1].split('_')[0] : rawU.split('#')[0].replace(/\/+$/, '');
+      return { key: 'dst:' + dist, docId: '', url: rawU, kind: 'datasheet' };
+    }
+    const mDoc = rawU.match(/\/knowledge\/[^/?#]+\/[^/?#]+\/([A-Za-z0-9_-]{6,64})(?:[/?#]|$)/);
+    if (mDoc) {
+      if (!did) did = mDoc[1];
+      return { key: 'doc:' + did, docId: did, url: rawU, kind: (it && it.kind) || 'doc' };
+    }
+    return { key: 'url:' + rawU.split('#')[0].replace(/\/+$/, ''), docId: did, url: rawU, kind: (it && it.kind) || 'doc' };
+  }
+  if (did) return { key: 'doc:' + did, docId: did, url: '', kind: (it && it.kind) || 'doc' };
+  return { key: '', docId: '', url: '', kind: 'doc' };
+}
+function _kuLooksLikeRawId(title, docId) {
+  const t = String(title || '').trim();
+  if (!t || t === '知识库文档' || (docId && t === docId)) return true;
+  if (/^https?:\/\//i.test(t)) return true;
+  return /^[A-Za-z0-9_-]{8,32}$/.test(t) && !/[\u4e00-\u9fa5\s]/.test(t);
+}
+function _saveKuMeta(docId, url, name, repoName, updated) {
+  const nm = String(name || '').trim();
+  const ci = _kuCanonInfo({ url, doc_id: docId });
+  if (!ci.key || !nm || _kuLooksLikeRawId(nm, ci.docId)) return;
+  const entry = { name: nm.slice(0, 120), url: ci.url || '', doc_id: ci.docId || '', repo_name: repoName || '', updated: updated || '', ts: Date.now() };
+  kuMetaCache[ci.key] = entry;
+  if (ci.docId) kuMetaCache['doc:' + ci.docId] = entry;
+  const keys = Object.keys(kuMetaCache);
+  if (keys.length > 140) {
+    keys.sort((a, b) => ((kuMetaCache[a] && kuMetaCache[a].ts) || 0) - ((kuMetaCache[b] && kuMetaCache[b].ts) || 0));
+    keys.slice(0, keys.length - 120).forEach(k => delete kuMetaCache[k]);
+  }
+  try { localStorage.setItem('aip_ku_meta_v1', JSON.stringify(kuMetaCache)); } catch (_) {}
+}
+function _lookupKuMeta(it) {
+  const ci = _kuCanonInfo(it);
+  if (ci.key && kuMetaCache[ci.key]) return kuMetaCache[ci.key];
+  if (ci.docId && kuMetaCache['doc:' + ci.docId]) return kuMetaCache['doc:' + ci.docId];
+  return null;
+}
+function _scheduleKuMetaResolve(list) {
+  if (!kuGlobalStatus.loaded || !kuGlobalStatus.connected) return;
+  const now = Date.now();
+  const todo = [];
+  for (let i = 0; i < list.length && todo.length < 3; i++) {
+    const it = list[i];
+    if (it.kind === 'datasheet') continue;
+    const ci = _kuCanonInfo(it);
+    if (!ci.key || _kuMetaPending.has(ci.key)) continue;
+    if (_kuMetaFailedTs[ci.key] && (now - _kuMetaFailedTs[ci.key]) < 300000) continue;
+    if (!_kuLooksLikeRawId(it.title, ci.docId) && it.url) continue;
+    if (!ci.url && !ci.docId) continue;
+    todo.push(ci);
+  }
+  todo.forEach(async (ci) => {
+    _kuMetaPending.add(ci.key);
+    try {
+      const qs = ci.url ? `url=${encodeURIComponent(ci.url)}` : `doc_id=${encodeURIComponent(ci.docId)}`;
+      const d = await apiGet(`/api/ku_doc?action=meta&${qs}`);
+      if (d && d.ok && d.name) {
+        _saveKuMeta(d.doc_id || ci.docId, d.url || ci.url, d.name, '', '');
+        if (rightPanelOpen && rightPanelTab === 'overview') renderRightOverview(false);
+      } else {
+        _kuMetaFailedTs[ci.key] = Date.now();
+      }
+    } catch (_) {
+      _kuMetaFailedTs[ci.key] = Date.now();
+    } finally {
+      _kuMetaPending.delete(ci.key);
+    }
+  });
+}
 let kuPanelResults = [];
 let kuPanelMsg = '';
 let kuPanelMode = ''; // '' | 'recent' | 'search' | 'add'
@@ -2672,6 +2796,7 @@ async function loadKuRecent(refresh) {
     kuGlobalStatus.auth_required = !!(d && d.auth_required);
   } else {
     kuPanelResults = d.items || [];
+    kuPanelResults.forEach(it => _saveKuMeta(it.doc_id || '', it.url || '', it.title || '', it.repo_name || '', it.updated || ''));
     kuGlobalStatus.loaded = true;
     kuGlobalStatus.connected = true;
     kuGlobalStatus.auth_required = false;
@@ -2694,6 +2819,7 @@ async function searchKuDocs() {
   } else {
     kuGlobalStatus.loaded = true; kuGlobalStatus.connected = true; kuGlobalStatus.auth_required = false;
     kuPanelResults = d.items || [];
+    kuPanelResults.forEach(it => _saveKuMeta(it.doc_id || '', it.url || '', it.title || '', it.repo_name || '', it.updated || ''));
     if (!kuPanelResults.length) kuPanelMsg = `未找到与「${q}」匹配的文档`;
   }
   renderRightOverview(true);
@@ -2717,12 +2843,41 @@ function addPinnedKuDoc() {
   renderRightOverview();
   toast('已挂载到当前会话');
 }
-function removePinnedKuDoc(url) {
+function removePinnedKuDoc(urlOrKey, docId) {
   const p = currentPane();
   if (!p || !Array.isArray(kuPinnedMap[p.remote_key])) return;
-  kuPinnedMap[p.remote_key] = kuPinnedMap[p.remote_key].filter(x => x.url !== url);
+  const target = _kuCanonInfo({ url: urlOrKey, doc_id: docId || '' });
+  kuPinnedMap[p.remote_key] = kuPinnedMap[p.remote_key].filter(x => {
+    if (!x) return false;
+    const xc = _kuCanonInfo(x);
+    return xc.key ? xc.key !== target.key : x.url !== urlOrKey;
+  });
   _saveKuPinned();
   renderRightOverview();
+}
+function togglePinKuItem(url, docId, title, kind) {
+  const p = currentPane();
+  if (!p) return;
+  const ci = _kuCanonInfo({ url, doc_id: docId, kind });
+  if (!ci.key) return;
+  const list = Array.isArray(kuPinnedMap[p.remote_key]) ? kuPinnedMap[p.remote_key] : [];
+  const exists = list.some(x => _kuCanonInfo(x).key === ci.key);
+  if (exists) {
+    kuPinnedMap[p.remote_key] = list.filter(x => _kuCanonInfo(x).key !== ci.key);
+    _saveKuPinned();
+    renderRightOverview();
+    toast('已取消固定');
+  } else {
+    const cleanT = String(title || ci.docId || ci.url || '知识库文档').trim().slice(0, 90);
+    list.unshift({ url: ci.url, doc_id: ci.docId, title: cleanT, kind: ci.kind });
+    kuPinnedMap[p.remote_key] = list.slice(0, 20);
+    _saveKuPinned();
+    renderRightOverview();
+    toast('已固定到当前会话');
+  }
+}
+function openKuDocAndEdit(url, title, docId) {
+  openKuDoc(url, title, false, docId, true);
 }
 let rpCurrentKuMeta = null;
 let kuEditorState = {
@@ -3641,9 +3796,10 @@ async function saveKuDoc(publish) {
   }
 }
 
-async function openKuDoc(url, title, skipConfirm) {
+async function openKuDoc(url, title, skipConfirm, docId, autoEdit) {
   const cleanU = String(url || '').trim();
-  if (!cleanU) return;
+  const cleanDid = String(docId || '').trim();
+  if (!cleanU && !cleanDid) return;
   if (!skipConfirm && kuEditorState.open && kuEditorState.dirty && !window.confirm('当前 ku-doc 有未保存改动，确定打开另一篇文档吗？')) return;
   if (kuEditorState.open) _hideKuEditorUI();
   openRightPanel('reader');
@@ -3656,35 +3812,46 @@ async function openKuDoc(url, title, skipConfirm) {
   if (modeBar) modeBar.style.display = 'none';
   if (editBtn) editBtn.style.display = 'none';
   rpCurrentKuMeta = null;
-  if (tEl) tEl.textContent = title || '知识库文档';
-  if (pEl) { pEl.style.display = 'block'; pEl.textContent = cleanU; }
+  if (tEl) tEl.textContent = title || cleanDid || '知识库文档';
+  if (pEl) { pEl.style.display = 'block'; pEl.textContent = cleanU || cleanDid; }
   if (mEl) { mEl.style.display = 'none'; }
   if (renEl) { renEl.style.display = 'block'; renEl.innerHTML = '<div style="color:var(--muted);padding:16px">正在读取 ku-doc 内容...</div>'; }
-  const d = await apiGet(`/api/ku_doc?action=read&url=${encodeURIComponent(cleanU)}`);
+  const qs = cleanU ? `url=${encodeURIComponent(cleanU)}` : `doc_id=${encodeURIComponent(cleanDid)}`;
+  const d = await apiGet(`/api/ku_doc?action=read&${qs}`);
   if (!d || !d.ok) {
     const errMsg = (d && d.error) || '读取失败';
     if (renEl) {
-      renEl.innerHTML = `<div class="dv-wrap" style="padding:10px 0"><div class="dv-notice warn">${esc(errMsg)}</div><div><a class="btn btn-sm btn-primary" href="${esc(cleanU)}" target="_blank" rel="noopener noreferrer">↗ 在浏览器中打开</a></div></div>`;
+      const extBtn = cleanU ? `<div><a class="btn btn-sm btn-primary" href="${esc(cleanU)}" target="_blank" rel="noopener noreferrer">↗ 在浏览器中打开</a></div>` : '';
+      renEl.innerHTML = `<div class="dv-wrap" style="padding:10px 0"><div class="dv-notice warn">${esc(errMsg)}</div>${extBtn}</div>`;
     }
     return;
   }
+  const finalU = d.url || cleanU;
+  const finalDid = d.doc_id || cleanDid;
+  if (d.name) {
+    _saveKuMeta(finalDid, finalU, d.name, '', '');
+    if (rightPanelOpen && rightPanelTab === 'overview') renderRightOverview(false);
+  }
   _showInRightReader({
-    title: d.name || title || '知识库文档',
-    path: cleanU,
+    title: d.name || title || finalDid || '知识库文档',
+    path: finalU || finalDid,
     content: d.content || '',
     file_type: d.file_type || 'markdown',
     lang: d.lang || 'markdown',
     truncated: !!d.truncated,
     table: d.table || null,
-    ku_meta: d.doc_id ? {
-      url: cleanU,
-      doc_id: d.doc_id,
+    ku_meta: finalDid ? {
+      url: finalU,
+      doc_id: finalDid,
       version: d.version,
       editable: d.editable !== false,
       cover_allowed: d.cover_allowed !== false,
       rich_warning: d.rich_warning || '',
     } : null,
   });
+  if (autoEdit && finalDid && d.editable !== false && typeof openKuEditor === 'function') {
+    openKuEditor();
+  }
 }
 
 function renderRightOverview(force) {
@@ -3766,26 +3933,77 @@ function renderRightOverview(force) {
     parts.push(aHtml);
   }
 
-  // 4) Mounted ku-doc knowledge base section
+  // 4) Unified ku-doc knowledge base section (pinned + backend untruncated tool/chat ku_refs + frontend fallback)
   const pinnedKu = Array.isArray(kuPinnedMap[p.remote_key]) ? kuPinnedMap[p.remote_key] : [];
+  const mergedMap = new Map();
   const mergedKu = [];
-  const seenKuU = new Set();
-  pinnedKu.forEach(x => { if (x && x.url && !seenKuU.has(x.url)) { seenKuU.add(x.url); mergedKu.push({ ...x, pinned: true }); } });
-  sessionKuDocs.forEach(x => { if (x && x.url && !seenKuU.has(x.url)) { seenKuU.add(x.url); mergedKu.push({ ...x, pinned: false }); } });
+  const _srcPrio = { user: 1, assistant: 2, agent_read: 3 };
+  const _mergeKu = (raw, isPinned) => {
+    if (!raw) return;
+    const ci = _kuCanonInfo(raw);
+    if (!ci.key) return;
+    const cached = _lookupKuMeta(raw);
+    const bestUrl = ci.url || (cached && cached.url) || '';
+    const bestDid = ci.docId || (cached && cached.doc_id) || '';
+    const rawTitle = String(raw.title || '').trim();
+    const cachedName = cached ? cached.name : '';
+    const bestTitle = (!isPinned && cachedName) ? cachedName : (rawTitle && !_kuLooksLikeRawId(rawTitle, bestDid) ? rawTitle : (cachedName || rawTitle || bestDid || bestUrl));
+    const prev = mergedMap.get(ci.key);
+    if (!prev) {
+      const obj = {
+        key: ci.key,
+        url: bestUrl,
+        doc_id: bestDid,
+        title: bestTitle,
+        kind: ci.kind,
+        repo_name: raw.repo_name || (cached && cached.repo_name) || '',
+        updated: raw.updated || (cached && cached.updated) || '',
+        summary: raw.summary || '',
+        source: raw.source || (isPinned ? 'pinned' : 'assistant'),
+        pinned: !!isPinned,
+      };
+      mergedMap.set(ci.key, obj);
+      mergedKu.push(obj);
+      return;
+    }
+    if (isPinned) prev.pinned = true;
+    if (bestUrl && !prev.url) prev.url = bestUrl;
+    if (bestDid && !prev.doc_id) prev.doc_id = bestDid;
+    if (bestTitle && _kuLooksLikeRawId(prev.title, prev.doc_id) && !_kuLooksLikeRawId(bestTitle, prev.doc_id)) prev.title = bestTitle;
+    if (raw.repo_name && !prev.repo_name) prev.repo_name = raw.repo_name;
+    if (raw.updated && !prev.updated) prev.updated = raw.updated;
+    if (raw.summary && !prev.summary) prev.summary = raw.summary;
+    if ((_srcPrio[raw.source] || 0) > (_srcPrio[prev.source] || 0)) prev.source = raw.source;
+  };
+  pinnedKu.forEach(x => _mergeKu(x, true));
+  sessionBackendKuRefs.forEach(x => _mergeKu(x, false));
+  sessionKuDocs.forEach(x => _mergeKu(x, false));
   const renderKuItem = (it, canDel) => {
     const rawU = String(it.url || '').trim();
+    const rawDid = String(it.doc_id || '').trim();
     const safeHref = /^https?:\/\//i.test(rawU) ? rawU : '';
     const safeU = rawU.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const safeDid = rawDid.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const safeT = String(it.title || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const safeK = String(it.kind || 'doc').replace(/'/g, '');
     const badge = it.kind === 'datasheet' ? '<span class="ft-badge ft-xls">表</span>' : '<span class="ft-badge ft-ku">KU</span>';
+    let srcPill = '';
+    if (it.pinned) srcPill = '<span class="ku-src-pill pinned">已固定</span>';
+    else if (it.source === 'agent_read') srcPill = '<span class="ku-src-pill agent" title="Agent 通过工具读取或引用过此文档">Agent已读</span>';
+    else if (it.source === 'user' || it.source === 'assistant') srcPill = '<span class="ku-src-pill chat" title="对话中提及的文档">对话提及</span>';
+    const subTxt = [it.repo_name, it.updated, it.summary].filter(Boolean).join(' · ') || rawU || (rawDid ? `doc_id: ${rawDid}` : '');
+    const pinBtn = `<button type="button" class="rp-icon-btn${it.pinned ? ' is-pinned' : ''}" onclick="togglePinKuItem('${esc(safeU)}','${esc(safeDid)}','${esc(safeT)}','${esc(safeK)}')" title="${it.pinned ? '取消固定' : '固定到当前会话'}">${it.pinned ? '★' : '☆'}</button>`;
+    const editBtn = it.kind !== 'datasheet' ? `<button type="button" class="rp-icon-btn" onclick="openKuDocAndEdit('${esc(safeU)}','${esc(safeT)}','${esc(safeDid)}')" title="打开并编辑">✎</button>` : '';
     return `<div class="rp-item rp-ku-item">
-      <button type="button" class="rp-ku-main" onclick="openKuDoc('${esc(safeU)}','${esc(safeT)}')">
-        <div class="rp-item-row">${badge}<span class="rp-item-title">${esc(it.title || rawU)}</span></div>
-        <div class="rp-item-sub">${esc([it.repo_name, it.updated, it.summary].filter(Boolean).join(' · ') || rawU)}</div>
+      <button type="button" class="rp-ku-main" onclick="openKuDoc('${esc(safeU)}','${esc(safeT)}',false,'${esc(safeDid)}')">
+        <div class="rp-item-row">${badge}<span class="rp-item-title">${esc(it.title || rawDid || rawU)}</span>${srcPill}</div>
+        <div class="rp-item-sub">${esc(subTxt)}</div>
       </button>
       <div class="rp-ku-acts">
+        ${pinBtn}
+        ${editBtn}
         ${safeHref ? `<a class="rp-icon-btn" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" title="新标签打开">↗</a>` : ''}
-        ${canDel ? `<button type="button" class="rp-icon-btn" onclick="removePinnedKuDoc('${esc(safeU)}')" title="移除挂载">×</button>` : ''}
+        ${canDel ? `<button type="button" class="rp-icon-btn" onclick="removePinnedKuDoc('${esc(safeU)}','${esc(safeDid)}')" title="移除挂载">×</button>` : ''}
       </div>
     </div>`;
   };
@@ -3819,14 +4037,15 @@ function renderRightOverview(force) {
   if (kuPanelMode === 'recent' || kuPanelMode === 'search') {
     if (kuPanelBusy) kuHtml += '<div class="rp-empty">正在查询 ku-doc...</div>';
     else if (kuPanelMsg) kuHtml += `<div class="dv-notice warn" style="margin-bottom:6px">${esc(kuPanelMsg)}</div>`;
-    else if (kuPanelResults.length) kuHtml += kuPanelResults.map(it => renderKuItem(it, false)).join('');
+    else if (kuPanelResults.length) kuHtml += kuPanelResults.map(it => renderKuItem({ ...it, source: '' }, false)).join('');
   }
   if (mergedKu.length) kuHtml += mergedKu.map(it => renderKuItem(it, !!it.pinned)).join('');
-  else if (!kuPanelMode) kuHtml += '<div class="rp-empty">点「+ 挂载」固定常用文档，或直接检索对话中的知识库链接</div>';
+  else if (!kuPanelMode) kuHtml += '<div class="rp-empty">对话中发送或由 Agent 读取的 ku-doc 会自动汇总到这里，也可点「+ 挂载」固定常用文档</div>';
   kuHtml += '</div>';
   parts.push(kuHtml);
 
   box.innerHTML = parts.join('');
+  _scheduleKuMetaResolve(mergedKu);
 }
 const _RP_W_KEY = 'aip_rp_w_v1';
 let curRightPanelW = (function(){

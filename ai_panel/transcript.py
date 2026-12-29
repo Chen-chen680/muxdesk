@@ -114,6 +114,134 @@ def _is_injected_user_prompt(text: str) -> bool:
     return bool(_INJECTED_USER_RE.match(s))
 
 
+_KU_MD_LINK_RE = re.compile(r"\[([^\[\]\n]{1,120})\]\((https?://[^\s)<>\"']+/knowledge/[^\s)<>\"']*)\)", re.IGNORECASE)
+_KU_URL_RE = re.compile(r"https?://[^\s<>\"'`()]+/knowledge/[^\s<>\"'`()]*", re.IGNORECASE)
+_KU_CLI_URL_RE = re.compile(r"-url\s+[\"']?(https?://[^\s\"'<>)]+/knowledge/[^\s\"'<>)]*)[\"']?", re.IGNORECASE)
+_KU_CLI_DOCID_RE = re.compile(r"-doc-id\s+[\"']?([A-Za-z0-9_-]{6,64})[\"']?", re.IGNORECASE)
+_KU_DOCGUID_JSON_RE = re.compile(r"\"docGuid\"\s*:\s*\"([A-Za-z0-9_-]{6,64})\"")
+_KU_DOCNAME_JSON_RE = re.compile(r"\"(?:docInfo|result)\"[\s\S]{0,400}?\"(?:name|title)\"\s*:\s*\"([^\"\\\n]{1,120})\"")
+_KU_CTX_RE = re.compile(r"ku[-_a-z0-9]*|query-content|query-doc-info|edit-mdsl-content|publish-doc|query-permission|get-datasheet|docGuid|/knowledge/", re.IGNORECASE)
+_KU_SRC_PRIO = {"user": 1, "assistant": 2, "agent_read": 3}
+
+
+def _ku_trim_url(raw_url: str) -> str:
+    u = str(raw_url or "").strip().rstrip(".,;!?\"'")
+    while u.endswith(")") and u.count(")") > u.count("("):
+        u = u[:-1]
+    return u.strip()
+
+
+def _ku_parse_key_and_meta(url: str = "", doc_id: str = "") -> Tuple[str, str, str]:
+    """Return (canon_key, resolved_doc_id, kind) with zero hardcoded internal hosts."""
+    did = str(doc_id or "").strip()
+    u = _ku_trim_url(url)
+    if u:
+        if re.search(r"[?&]type=dst\b", u, re.IGNORECASE) and re.search(r"[?&]tb=", u, re.IGNORECASE):
+            m_tb = re.search(r"[?&]tb=([^&#]+)", u)
+            dist = m_tb.group(1).split("_", 1)[0] if m_tb else u.split("#", 1)[0].rstrip("/")
+            return "dst:" + dist, "", "datasheet"
+        m_doc = re.search(r"/knowledge/[^/?#]+/[^/?#]+/([A-Za-z0-9_-]{6,64})(?:[/?#]|$)", u)
+        if m_doc:
+            did = did or m_doc.group(1)
+            return "doc:" + did, did, "doc"
+        return "url:" + u.split("#", 1)[0].rstrip("/"), did, "doc"
+    if did:
+        return "doc:" + did, did, "doc"
+    return "", "", "doc"
+
+
+def _ku_upsert_ref(
+    ku_map: Dict[str, Dict[str, Any]],
+    order_ref: List[int],
+    source: str,
+    url: str = "",
+    doc_id: str = "",
+    title: str = "",
+) -> None:
+    clean_u = _ku_trim_url(url)
+    key, resolved_did, kind = _ku_parse_key_and_meta(clean_u, doc_id)
+    if not key:
+        return
+    order_ref[0] += 1
+    clean_t = str(title or "").strip()[:120]
+    existing = ku_map.get(key)
+    if existing is None:
+        ku_map[key] = {
+            "url": clean_u,
+            "doc_id": resolved_did,
+            "title": clean_t,
+            "kind": kind,
+            "source": source,
+            "seen_by_user": source == "user",
+            "seen_by_agent": source in ("agent_read", "assistant"),
+            "order": order_ref[0],
+        }
+        return
+    existing["order"] = order_ref[0]
+    if clean_u and (not existing.get("url") or (len(clean_u) > len(existing["url"]) and "?" in clean_u and "?" not in existing["url"])):
+        existing["url"] = clean_u
+    if resolved_did and not existing.get("doc_id"):
+        existing["doc_id"] = resolved_did
+    if clean_t and (not existing.get("title") or existing.get("title") == resolved_did):
+        existing["title"] = clean_t
+    if source == "user":
+        existing["seen_by_user"] = True
+    if source in ("agent_read", "assistant"):
+        existing["seen_by_agent"] = True
+    if _KU_SRC_PRIO.get(source, 0) > _KU_SRC_PRIO.get(existing.get("source", ""), 0):
+        existing["source"] = source
+
+
+def _extract_ku_refs_from_text(
+    text: str,
+    ku_map: Dict[str, Dict[str, Any]],
+    order_ref: List[int],
+    source: str,
+    is_tool_ctx: bool = False,
+) -> None:
+    s = str(text or "")
+    if not s:
+        return
+    if ("/knowledge/" not in s) and ("doc-id" not in s) and ("docGuid" not in s) and ("-url" not in s):
+        return
+    if "/knowledge/" in s:
+        for m in _KU_MD_LINK_RE.finditer(s):
+            _ku_upsert_ref(ku_map, order_ref, source, url=m.group(2), title=m.group(1))
+        for m in _KU_URL_RE.finditer(s):
+            _ku_upsert_ref(ku_map, order_ref, source, url=m.group(0))
+    if is_tool_ctx and _KU_CTX_RE.search(s):
+        for m in _KU_CLI_URL_RE.finditer(s):
+            _ku_upsert_ref(ku_map, order_ref, "agent_read", url=m.group(1))
+        dids: List[str] = []
+        for m in _KU_CLI_DOCID_RE.finditer(s):
+            did = m.group(1)
+            dids.append(did)
+            _ku_upsert_ref(ku_map, order_ref, "agent_read", doc_id=did)
+        guessed_name = ""
+        nm = _KU_DOCNAME_JSON_RE.search(s)
+        if nm:
+            guessed_name = nm.group(1).strip()
+        for m in _KU_DOCGUID_JSON_RE.finditer(s):
+            did = m.group(1)
+            _ku_upsert_ref(ku_map, order_ref, "agent_read", doc_id=did, title=(guessed_name if not dids or did in dids else ""))
+
+
+def _finalize_ku_refs(ku_map: Dict[str, Dict[str, Any]], limit: int = 24) -> List[Dict[str, Any]]:
+    items = sorted(ku_map.values(), key=lambda x: int(x.get("order") or 0), reverse=True)
+    out: List[Dict[str, Any]] = []
+    for it in items[:limit]:
+        out.append({
+            "url": it.get("url") or "",
+            "doc_id": it.get("doc_id") or "",
+            "title": it.get("title") or "",
+            "kind": it.get("kind") or "doc",
+            "source": it.get("source") or "assistant",
+            "seen_by_user": bool(it.get("seen_by_user")),
+            "seen_by_agent": bool(it.get("seen_by_agent")),
+        })
+    return out
+
+
 def _is_claude_non_user_entry(obj: Dict[str, Any]) -> bool:
     if obj.get("isMeta") or obj.get("isCompactSummary") or obj.get("isVisibleInTranscriptOnly") or obj.get("sourceToolUseID"):
         return True
@@ -384,6 +512,8 @@ def _parse_codex_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig
 
     messages: List[Dict[str, Any]] = []
     pending_tools: List[str] = []
+    ku_map: Dict[str, Dict[str, Any]] = {}
+    ku_ord = [0]
     last_ts = ""
     last_model = ""
     last_tokens: Dict[str, int] = {}
@@ -426,9 +556,15 @@ def _parse_codex_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig
         if o.get("timestamp"):
             last_ts = str(o.get("timestamp"))
         ptype = p.get("type")
+        if ptype in ("function_call_output", "custom_tool_call_output"):
+            raw_out = p.get("output")
+            out_txt = raw_out if isinstance(raw_out, str) else json.dumps(raw_out, ensure_ascii=False)
+            _extract_ku_refs_from_text(out_txt[:32000], ku_map, ku_ord, "agent_read", is_tool_ctx=True)
+            continue
         if ptype in ("custom_tool_call", "function_call"):
             tname = str(p.get("name") or "tool")
             raw_in = str(p.get("input") or p.get("arguments") or "").strip()
+            _extract_ku_refs_from_text(raw_in[:16000], ku_map, ku_ord, "agent_read", is_tool_ctx=True)
             # Codex goal mode sends user-visible replies via send_message_to_user_async.
             if tname in ("send_message_to_user_async", "send_message_to_user") and raw_in:
                 reply_text = ""
@@ -489,6 +625,9 @@ def _parse_codex_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig
             if messages and messages[-1]["role"] == "user" and messages[-1]["raw_head"] == key:
                 continue
             pending_tools = []
+            _extract_ku_refs_from_text(text, ku_map, ku_ord, "user", is_tool_ctx=False)
+        else:
+            _extract_ku_refs_from_text(text, ku_map, ku_ord, "assistant", is_tool_ctx=False)
 
         redacted = redact_secrets(text)
         truncated = len(redacted) > _MAX_MSG_CHARS
@@ -529,6 +668,7 @@ def _parse_codex_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig
         "sig": tok,
         "message_count": len(messages),
         "messages": messages,
+        "ku_refs": _finalize_ku_refs(ku_map),
         "live_activity": live_activity,
         "meta": {
             "model": last_model,
@@ -543,6 +683,8 @@ def _parse_codex_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_sig
 def _parse_codex_side_file(fp: str, cap: int = 80) -> Tuple[List[Dict[str, Any]], str, str, Dict[str, int]]:
     messages: List[Dict[str, Any]] = []
     pending_tools: List[str] = []
+    ku_map: Dict[str, Dict[str, Any]] = {}
+    ku_ord = [0]
     last_model = ""
     last_ts = ""
     last_tokens: Dict[str, int] = {}
@@ -578,9 +720,15 @@ def _parse_codex_side_file(fp: str, cap: int = 80) -> Tuple[List[Dict[str, Any]]
         if o.get("timestamp"):
             last_ts = str(o.get("timestamp"))
         ptype = p.get("type")
+        if ptype in ("function_call_output", "custom_tool_call_output"):
+            raw_out = p.get("output")
+            out_txt = raw_out if isinstance(raw_out, str) else json.dumps(raw_out, ensure_ascii=False)
+            _extract_ku_refs_from_text(out_txt[:32000], ku_map, ku_ord, "agent_read", is_tool_ctx=True)
+            continue
         if ptype in ("custom_tool_call", "function_call"):
             tname = str(p.get("name") or "tool")
             raw_in = str(p.get("input") or p.get("arguments") or "").strip()
+            _extract_ku_refs_from_text(raw_in[:16000], ku_map, ku_ord, "agent_read", is_tool_ctx=True)
             raw_compact = raw_in.replace("\n", " ").strip()
             hint = (": " + raw_compact[:64] + ("..." if len(raw_compact) > 64 else "")) if raw_compact else ""
             pending_tools.append(redact_secrets(tname + hint))
@@ -732,6 +880,8 @@ def _parse_claude_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_si
 
     messages: List[Dict[str, Any]] = []
     pending_tools: List[str] = []
+    ku_map: Dict[str, Dict[str, Any]] = {}
+    ku_ord = [0]
     last_model = ""
     last_tokens: Dict[str, int] = {}
     last_ts = ""
@@ -748,8 +898,17 @@ def _parse_claude_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_si
             continue
         if o.get("isSidechain"):
             continue
-        if typ == "user" and _is_claude_non_user_entry(o):
-            continue
+        if typ == "user":
+            raw_msg = o.get("message")
+            raw_cnt = raw_msg.get("content") if isinstance(raw_msg, dict) else None
+            if isinstance(raw_cnt, list):
+                for _b in raw_cnt:
+                    if isinstance(_b, dict) and _b.get("type") == "tool_result":
+                        _rc = _b.get("content")
+                        _rt = _rc if isinstance(_rc, str) else json.dumps(_rc, ensure_ascii=False)
+                        _extract_ku_refs_from_text(_rt[:32000], ku_map, ku_ord, "agent_read", is_tool_ctx=True)
+            if _is_claude_non_user_entry(o):
+                continue
         msg = o.get("message")
         if not isinstance(msg, dict):
             continue
@@ -786,10 +945,16 @@ def _parse_claude_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_si
                     if th:
                         last_thinking = redact_secrets(th[:180])
                 elif bt == "tool_use":
+                    try:
+                        _extract_ku_refs_from_text(json.dumps(b.get("input") or {}, ensure_ascii=False)[:16000], ku_map, ku_ord, "agent_read", is_tool_ctx=True)
+                    except (TypeError, ValueError):
+                        pass
                     tool_notes.append(redact_secrets(_summarize_claude_tool_use(b)))
         text = strip_ansi("\n\n".join(parts)).strip()
         if typ == "user" and _is_injected_user_prompt(text):
             continue
+        if text:
+            _extract_ku_refs_from_text(text, ku_map, ku_ord, "user" if typ == "user" else "assistant", is_tool_ctx=False)
         if not text and not tool_notes:
             continue
         if typ == "assistant" and not text and tool_notes:
@@ -840,6 +1005,7 @@ def _parse_claude_transcript(cwd: str, limit: int = 80, pane_pid: int = 0, if_si
         "sig": tok,
         "message_count": len(messages),
         "messages": messages,
+        "ku_refs": _finalize_ku_refs(ku_map),
         "live_activity": live_activity,
         "meta": {
             "model": last_model,
@@ -968,6 +1134,8 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: 
 
     messages: List[Dict[str, Any]] = []
     pending_tools: List[str] = []
+    ku_map: Dict[str, Dict[str, Any]] = {}
+    ku_ord = [0]
     last_model = ""
     last_tokens: Dict[str, int] = {}
     last_step_ts = ""
@@ -987,6 +1155,7 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: 
             if not txt or _is_injected_user_prompt(txt):
                 continue
             pending_tools = []
+            _extract_ku_refs_from_text(txt, ku_map, ku_ord, "user", is_tool_ctx=False)
             last_step_ts = str(o.get("created_at") or "")
             redacted = redact_secrets(txt)
             truncated = len(redacted) > _MAX_MSG_CHARS
@@ -1016,6 +1185,12 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: 
                     if isinstance(tc, dict):
                         tname = str(tc.get("name") or tc.get("tool_name") or "tool")
                         targs = tc.get("args") or tc.get("arguments") or {}
+                        if targs:
+                            try:
+                                _t_raw = targs if isinstance(targs, str) else json.dumps(targs, ensure_ascii=False)
+                                _extract_ku_refs_from_text(_t_raw[:16000], ku_map, ku_ord, "agent_read", is_tool_ctx=True)
+                            except (TypeError, ValueError):
+                                pass
                         hint = ""
                         if isinstance(targs, dict):
                             for k in ("toolSummary", "Path", "CommandLine", "query"):
@@ -1027,6 +1202,7 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: 
             content = str(o.get("content") or "").strip()
             if not content:
                 continue
+            _extract_ku_refs_from_text(content, ku_map, ku_ord, "assistant", is_tool_ctx=False)
             redacted = redact_secrets(content)
             truncated = len(redacted) > _MAX_MSG_CHARS
             if truncated:
@@ -1039,6 +1215,11 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: 
                 "truncated": truncated,
             })
             pending_tools = []
+        else:
+            raw_step = o.get("output") or o.get("result") or o.get("content")
+            if raw_step:
+                _st = raw_step if isinstance(raw_step, str) else json.dumps(raw_step, ensure_ascii=False)
+                _extract_ku_refs_from_text(_st[:24000], ku_map, ku_ord, "agent_read", is_tool_ctx=True)
 
     last_msg = messages[-1] if messages else None
     live_activity: Optional[Dict[str, Any]] = None
@@ -1064,6 +1245,7 @@ def _parse_agy_transcript(cwd: str, pane_pid: int = 0, limit: int = 80, if_sig: 
         "sig": tok,
         "message_count": len(messages),
         "messages": messages,
+        "ku_refs": _finalize_ku_refs(ku_map),
         "live_activity": live_activity,
         "meta": {
             "model": last_model,

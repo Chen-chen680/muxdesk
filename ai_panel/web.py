@@ -1050,6 +1050,11 @@ class WebConsoleServer:
                         did = (qs.get("doc_id", [""])[0] or "").strip()
                         res = ku_doc.read_doc(url=u, doc_id=did, cfg=app.router.cfg)
                         self._send_json(200 if res.get("ok") else 400, res)
+                    elif action == "meta":
+                        u = (qs.get("url", [""])[0] or "").strip()
+                        did = (qs.get("doc_id", [""])[0] or "").strip()
+                        res = ku_doc.resolve_doc_meta(url=u, doc_id=did, cfg=app.router.cfg)
+                        self._send_json(200 if res.get("ok") else 400, res)
                     elif action == "perm":
                         did = (qs.get("doc_id", [""])[0] or "").strip()
                         res = ku_doc.check_permission(did, cfg=app.router.cfg)

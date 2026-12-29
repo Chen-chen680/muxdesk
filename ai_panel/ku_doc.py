@@ -26,10 +26,61 @@ _MAX_CONTENT_CHARS = 262144
 _MAX_DST_ROWS = 200
 _CLI_TIMEOUT = 12.0
 _CACHE_TTL_SEC = 60.0
+_META_CACHE_TTL_SEC = 300.0
+_META_CACHE_MAX = 256
 _CACHE_LOCK = threading.Lock()
 _STATUS_CACHE: Dict[str, Any] = {"ts": 0.0, "val": None}
 _RECENT_CACHE: Dict[str, Any] = {"ts": 0.0, "val": None}
+_DOC_META_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _PROXY_ENV_KEYS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+
+
+def _cache_doc_meta(doc_id: str = "", url: str = "", name: str = "", repo_name: str = "", updated: str = "", doc_type: str = "", version: Any = None) -> None:
+    did = str(doc_id or "").strip()
+    u = str(url or "").strip()
+    nm = str(name or "").strip()
+    if not did and u:
+        info = parse_ku_url(u)
+        did = str(info.get("doc_id") or "").strip()
+    if not nm or nm == did or nm == u or nm == "知识库文档":
+        return
+    entry = {
+        "ok": True,
+        "doc_id": did,
+        "url": u,
+        "name": nm,
+        "title": nm,
+        "repo_name": str(repo_name or "").strip(),
+        "updated": str(updated or "").strip(),
+        "doc_type": str(doc_type or "").strip(),
+        "version": version,
+    }
+    now = time.time()
+    with _CACHE_LOCK:
+        if len(_DOC_META_CACHE) >= _META_CACHE_MAX:
+            oldest = sorted(_DOC_META_CACHE.items(), key=lambda kv: kv[1][0])[:32]
+            for ok_k, _ in oldest:
+                _DOC_META_CACHE.pop(ok_k, None)
+        if did:
+            _DOC_META_CACHE["doc:" + did] = (now, entry)
+        if u:
+            _DOC_META_CACHE["url:" + u.split("#", 1)[0].rstrip("/")] = (now, entry)
+
+
+def _lookup_doc_meta(doc_id: str = "", url: str = "") -> Optional[Dict[str, Any]]:
+    did = str(doc_id or "").strip()
+    u = str(url or "").strip()
+    if not did and u:
+        did = str(parse_ku_url(u).get("doc_id") or "").strip()
+    now = time.time()
+    with _CACHE_LOCK:
+        for k in (("doc:" + did) if did else "", ("url:" + u.split("#", 1)[0].rstrip("/")) if u else ""):
+            if not k:
+                continue
+            hit = _DOC_META_CACHE.get(k)
+            if hit and (now - hit[0]) < _META_CACHE_TTL_SEC:
+                return dict(hit[1])
+    return None
 
 
 def _resolve_username(cfg: Optional[Dict[str, Any]] = None) -> str:
@@ -288,6 +339,8 @@ def list_recent(cfg: Optional[Dict[str, Any]] = None, limit: int = 12, refresh: 
             _STATUS_CACHE["val"] = {"connected": False, "auth_required": bool(auth_err), "error": err}
         return {"ok": False, "managed": True, "auth_required": auth_err, "error": err}
     items = [_norm_doc_item(x) for x in _pick_list(payload)[:limit]]
+    for it in items:
+        _cache_doc_meta(url=it.get("url") or "", name=it.get("title") or "", repo_name=it.get("repo_name") or "", updated=it.get("updated") or "")
     res = {"ok": True, "managed": True, "items": items}
     with _CACHE_LOCK:
         _STATUS_CACHE["ts"] = now
@@ -319,6 +372,8 @@ def search_docs(query: str, cfg: Optional[Dict[str, Any]] = None, limit: int = 1
         if rc2 == 0 and payload2 is not None:
             raw_items = _pick_list(payload2)
     items = [_norm_doc_item(x) for x in raw_items[:limit]]
+    for it in items:
+        _cache_doc_meta(url=it.get("url") or "", name=it.get("title") or "", repo_name=it.get("repo_name") or "", updated=it.get("updated") or "")
     return {"ok": True, "managed": True, "query": q, "items": items}
 
 
@@ -520,6 +575,42 @@ def edit_doc(
     }
 
 
+def resolve_doc_meta(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Return cached or freshly queried lightweight title/url metadata for a ku-doc."""
+    clean_u = (url or "").strip()
+    did = _resolve_doc_id(url=clean_u, doc_id=doc_id)
+    cached = _lookup_doc_meta(doc_id=did, url=clean_u)
+    if cached:
+        return cached
+    if not clean_u and not did:
+        return {"ok": False, "error": "缺少文档 URL 或 doc_id"}
+    ku_bin = find_ku_bin(cfg)
+    cmd_args = ["query-content", "-protocol", "markdown", "-show-doc-info"]
+    if clean_u:
+        if not re.match(r"^https?://", clean_u, re.IGNORECASE):
+            return {"ok": False, "error": "仅支持 http(s) 知识库链接"}
+        cmd_args += ["-url", clean_u]
+    else:
+        cmd_args += ["-doc-id", did]
+    rc, payload, err, auth_err = _run_ku(ku_bin, cmd_args, cfg=cfg)
+    if rc != 0 and payload is None:
+        return {"ok": False, "auth_required": auth_err, "error": err, "doc_id": did, "url": clean_u}
+    title, _, data, resolved_did, version, doc_type = _parse_query_doc(payload, did or clean_u or "知识库文档")
+    resolved_did = resolved_did or did
+    doc_info = data.get("docInfo") if isinstance(data.get("docInfo"), dict) else {}
+    resolved_url = clean_u or str(doc_info.get("url") or doc_info.get("shareUrl") or data.get("url") or "").strip()
+    _cache_doc_meta(doc_id=resolved_did, url=resolved_url, name=title, doc_type=doc_type, version=version)
+    return {
+        "ok": True,
+        "doc_id": resolved_did,
+        "url": resolved_url,
+        "name": title,
+        "title": title,
+        "version": version,
+        "doc_type": doc_type,
+    }
+
+
 def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     ku_bin = find_ku_bin(cfg)
     info = parse_ku_url(url) if url else {}
@@ -592,6 +683,9 @@ def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = No
     title, content, data, resolved_did, version, doc_type = _parse_query_doc(payload, doc_id or url or "知识库文档")
     if not resolved_did:
         resolved_did = _resolve_doc_id(url=url, doc_id=doc_id)
+    doc_info = data.get("docInfo") if isinstance(data.get("docInfo"), dict) else {}
+    resolved_url = (url or "").strip() or str(doc_info.get("url") or doc_info.get("shareUrl") or data.get("url") or "").strip()
+    _cache_doc_meta(doc_id=resolved_did, url=resolved_url, name=title, doc_type=doc_type, version=version)
     cover_ok, rich_warning = _detect_rich_warning(data, content)
     if not content.strip():
         content = "> 该文档暂无可提取的 Markdown/文本正文（可能为空文档、画板或纯图片演示页），可点击右上角「↗」在浏览器中查看原文。"
@@ -600,7 +694,8 @@ def read_doc(url: str = "", doc_id: str = "", cfg: Optional[Dict[str, Any]] = No
     return {
         "ok": True,
         "name": title,
-        "path": url or resolved_did or doc_id,
+        "path": resolved_url or resolved_did or doc_id,
+        "url": resolved_url,
         "doc_id": resolved_did,
         "version": version,
         "doc_type": doc_type,

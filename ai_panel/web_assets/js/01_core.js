@@ -665,6 +665,17 @@ function _trimBalancedUrl(rawUrl) {
   return u;
 }
 
+function _isKuDocUrl(u) {
+  const re = /^https?:\/\/[^\s"'<>]+\/knowledge\//i;
+  return re.test(String(u || '').trim());
+}
+function openKuDocFromChat(ev, url, title) {
+  if (ev && (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button === 1)) return;
+  if (typeof openKuDoc === 'function') {
+    if (ev) ev.preventDefault();
+    openKuDoc(url, title || '', false);
+  }
+}
 /* Rich offline Markdown engine: headings, fenced code+copy, LaTeX math, tables, quotes, ordered/unordered lists, hr, inline styles */
 function renderMarkdownRich(src, collectCopy, paneCtx) {
   const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
@@ -719,6 +730,12 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
         return stash(`<button type="button" class="file-ref" title="${esc(cleanPath)}" onclick="openWorkspaceFile('${esc(safeArg)}')">${esc(disp || label)}</button>`);
       }
       if (/^https?:\/\//i.test(url)) {
+        if (_isKuDocUrl(url)) {
+          const uSafe = esc(url.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+          const lSafe = esc(String(label || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+          const kuTip = linkTitle ? `${linkTitle}（点击在右侧知识库打开）` : '点击在右侧知识库打开（Ctrl/Cmd+点击新标签）';
+          return stash(`<a href="${esc(url)}" class="ku-inline-link" title="${esc(kuTip)}" onclick="openKuDocFromChat(event,'${uSafe}','${lSafe}')">${esc(label)}</a>`);
+        }
         const titleAttr = linkTitle ? ` title="${esc(linkTitle)}"` : '';
         return stash(`<a href="${esc(url)}"${titleAttr} target="_blank" rel="noopener noreferrer">${esc(label)}</a>`);
       }
@@ -731,6 +748,10 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
     t = t.replace(/(^|[\s(>：,;])(https?:\/\/[^\s<]+)/g, (_, pre, rawUrl) => {
       const url = _trimBalancedUrl(rawUrl);
       const trail = rawUrl.slice(url.length);
+      if (_isKuDocUrl(url)) {
+        const uSafe = esc(url.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+        return pre + stash(`<a href="${esc(url)}" class="ku-inline-link" title="点击在右侧知识库打开（Ctrl/Cmd+点击新标签）" onclick="openKuDocFromChat(event,'${uSafe}','')">${esc(url)}</a>`) + trail;
+      }
       return pre + stash(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`) + trail;
     });
     // 3f. Make bare workspace doc/data/image paths clickable (e.g. docs/report.md, ./chart.png)

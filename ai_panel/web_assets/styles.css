@@ -2619,6 +2619,17 @@
   }
   .ku-managed-pill.ok { color: var(--done); border-color: rgba(74, 222, 128, .35); background: rgba(74, 222, 128, .09); }
   .ku-managed-pill.warn { color: var(--wait); border-color: rgba(251, 191, 36, .4); background: rgba(251, 191, 36, .1); cursor: pointer; }
+  .ku-src-pill {
+    flex: 0 0 auto; font-size: 9.5px; line-height: 1.4; padding: 0 5px; border-radius: 99px;
+    border: 1px solid var(--border); color: var(--muted); background: var(--panel2);
+    white-space: nowrap;
+  }
+  .ku-src-pill.pinned { color: var(--wait); border-color: rgba(251, 191, 36, .35); background: rgba(251, 191, 36, .08); }
+  .ku-src-pill.agent { color: var(--done); border-color: rgba(74, 222, 128, .35); background: rgba(74, 222, 128, .08); }
+  .ku-src-pill.chat { color: var(--accent); border-color: rgba(122, 162, 247, .32); background: var(--accent-soft); }
+  .rp-icon-btn.is-pinned { color: var(--wait); }
+  .md-view a.ku-inline-link { text-decoration-style: dotted; }
+  .md-view a.ku-inline-link::before { content: "KU "; font-size: .72em; font-weight: 700; opacity: .78; vertical-align: 1px; }
   .rp-ku-editor {
     display: flex; flex-direction: column; flex: 1 1 0%; min-height: 0; gap: 6px;
     padding: 8px 10px 10px; background: var(--viewer-bg);

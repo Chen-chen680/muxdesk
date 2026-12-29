@@ -4898,6 +4898,91 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertIn(".kw-slash", css)
         self.assertIn(".kw-bubble", css)
 
+    def test_v0338_unified_ku_doc_discovery(self):
+        import json
+        import tempfile
+        from unittest import mock
+        from ai_panel import ku_doc, transcript, web_static
+
+        # 1. Backend extraction across user prompt, assistant reply, CLI -doc-id, and JSON docGuid output
+        ku_map = {}
+        ord_ref = [0]
+        transcript._extract_ku_refs_from_text(
+            "帮我看看 https://docs.example.test/knowledge/team/repo1/DOC_AAA111",
+            ku_map, ord_ref, "user", is_tool_ctx=False,
+        )
+        transcript._extract_ku_refs_from_text(
+            "ku-linux-amd64 query-content -protocol markdown -doc-id DOC_AAA111 -show-doc-info",
+            ku_map, ord_ref, "agent_read", is_tool_ctx=True,
+        )
+        transcript._extract_ku_refs_from_text(
+            json.dumps({"result": {"docGuid": "DOC_BBB222", "docInfo": {"name": "实验复盘文档"}}}, ensure_ascii=False),
+            ku_map, ord_ref, "agent_read", is_tool_ctx=True,
+        )
+        transcript._extract_ku_refs_from_text(
+            "参考 [架构说明](https://docs.example.test/knowledge/team/repo1/DOC_CCC333)",
+            ku_map, ord_ref, "assistant", is_tool_ctx=False,
+        )
+        refs = transcript._finalize_ku_refs(ku_map)
+        by_id = {r["doc_id"]: r for r in refs}
+        self.assertIn("DOC_AAA111", by_id)
+        self.assertEqual(by_id["DOC_AAA111"]["source"], "agent_read")
+        self.assertTrue(by_id["DOC_AAA111"]["seen_by_user"])
+        self.assertTrue(by_id["DOC_AAA111"]["seen_by_agent"])
+        self.assertIn("DOC_BBB222", by_id)
+        self.assertEqual(by_id["DOC_BBB222"]["title"], "实验复盘文档")
+        self.assertIn("DOC_CCC333", by_id)
+        self.assertEqual(by_id["DOC_CCC333"]["title"], "架构说明")
+
+        # 2. ku_doc meta cache & resolve_doc_meta
+        with ku_doc._CACHE_LOCK:
+            ku_doc._DOC_META_CACHE.clear()
+        ku_doc._cache_doc_meta(doc_id="DOC_META1", url="https://docs.example.test/knowledge/t/r/DOC_META1", name="标题缓存测试")
+        m = ku_doc.resolve_doc_meta(doc_id="DOC_META1", cfg={})
+        self.assertTrue(m.get("ok"))
+        self.assertEqual(m.get("name"), "标题缓存测试")
+
+        # 3. Frontend markers: chat link interception, canonical dedup, pin/edit controls, meta resolver
+        html = web_static.APP_HTML
+        for marker in (
+            "openKuDocFromChat",
+            "_isKuDocUrl",
+            "sessionBackendKuRefs",
+            "_kuCanonInfo",
+            "_scheduleKuMetaResolve",
+            "togglePinKuItem",
+            "openKuDocAndEdit",
+            "aip_ku_meta_v1",
+            "ku-src-pill",
+            "Agent已读",
+            "对话提及",
+        ):
+            self.assertIn(marker, html)
+        self.assertIn(".ku-src-pill.agent", web_static.APP_CSS)
+        self.assertIn("a.ku-inline-link", web_static.APP_CSS)
+
+        # 4. Verify transcript parser emits ku_refs for Claude tool_result (previously skipped)
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "sess.jsonl")
+            rows = [
+                {"type": "user", "message": {"role": "user", "content": "请读 https://docs.example.test/knowledge/t/r/DOC_CLD1"}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ku query-content -doc-id DOC_CLD2"}}]}},
+                {"type": "user", "isMeta": True, "message": {"role": "user", "content": [{"type": "tool_result", "content": json.dumps({"result": {"docGuid": "DOC_CLD2", "docInfo": {"name": "Claude读取文档"}}}, ensure_ascii=False)}]}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "已读完"}]}},
+            ]
+            with open(fp, "w", encoding="utf-8") as f:
+                for r in rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            with mock.patch.object(transcript, "_find_claude_transcript", return_value=fp):
+                res = transcript._parse_claude_transcript(td, limit=20)
+            self.assertTrue(res.get("ok"))
+            ids = {x["doc_id"]: x for x in (res.get("ku_refs") or [])}
+            self.assertIn("DOC_CLD1", ids)
+            self.assertEqual(ids["DOC_CLD1"]["source"], "user")
+            self.assertIn("DOC_CLD2", ids)
+            self.assertEqual(ids["DOC_CLD2"]["source"], "agent_read")
+            self.assertEqual(ids["DOC_CLD2"]["title"], "Claude读取文档")
+
 
 if __name__ == "__main__":
     unittest.main()

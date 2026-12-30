@@ -8,6 +8,10 @@ import hashlib
 import json
 import os
 
+from .agent_shared import HARNESS_CONTROLS
+
+_CONTROLS_JS = "const harnessControls = " + json.dumps(HARNESS_CONTROLS) + ";\n"
+
 _ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_assets")
 _JS_MODULES = (
     "01_core.js",
@@ -21,6 +25,8 @@ _JS_MODULES = (
     "25_tools.js",
     "26_review.js",
     "27_work.js",
+    "28_selection.js",
+    "29_harness.js",
     "21_btw.js",
     "04_prefs_and_features.js",
     "05_data_viewer.js",
@@ -63,7 +69,7 @@ def load_styles_css():
 
 
 def load_app_js():
-    return "".join(_read_asset("js", name) for name in _JS_MODULES)
+    return _CONTROLS_JS + "".join(_read_asset("js", name) for name in _JS_MODULES)
 
 
 def load_app_html():
@@ -115,6 +121,8 @@ _FEATURES = {
     "tools": ("25_tools.js",),
     "review": ("26_review.js",),
     "work": ("27_work.js",),
+    "selection": ("28_selection.js",),
+    "harness": ("29_harness.js",),
     "layout": ("07_multi_layout.js",),
     "btw": ("21_btw.js",),
     "models": ("16_models.js",),
@@ -130,7 +138,7 @@ FEATURE_JS = {name: "\n".join(_read_asset("js", f) for f in files).encode("utf-8
               for name, files in _FEATURES.items()}
 FEATURE_VERSIONS = {key: hashlib.sha1(data).hexdigest()[:12] for key, data in FEATURE_JS.items()}
 _lazy_files = {f for files in _FEATURES.values() for f in files}
-BOOT_JS = ("const featureVersions = " + json.dumps(FEATURE_VERSIONS) + ";\n" +
+BOOT_JS = (_CONTROLS_JS + "const featureVersions = " + json.dumps(FEATURE_VERSIONS) + ";\n" +
            "\n".join(_read_asset("js", name) for name in _JS_MODULES if name not in _lazy_files))
 JS_HASH = hashlib.sha1(BOOT_JS.encode("utf-8")).hexdigest()[:12]
 APP_HTML = load_app_html()

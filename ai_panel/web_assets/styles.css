@@ -1107,6 +1107,9 @@
     border-bottom: 1px solid var(--border);
     content-visibility: auto; contain-intrinsic-size: auto 120px;
   }
+  /* The transcript is paged. Estimate-free heights keep messages anchored
+     when typing, resizing the viewer and scrolling back on desktop too. */
+  #transcriptBox > .msg-card { content-visibility: visible; }
   .msg-card:last-of-type { border-bottom: none; padding-bottom: 4px; content-visibility: visible; }
   .msg-card.user {
     background: var(--msg-user); border: 1px solid var(--border);
@@ -3021,28 +3024,28 @@
   }
   .sel-ask-pop {
     position: fixed; z-index: 95; display: none; align-items: center; gap: 2px;
-    padding: 4px; border-radius: 9px;
-    background: var(--panel); border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow); backdrop-filter: blur(10px);
-    animation: selAskIn .11s ease-out;
+    padding: 4px; border-radius: 13px; user-select: none; -webkit-user-select: none;
+    background: var(--panel); border: 1px solid var(--border-strong); box-shadow: var(--shadow);
   }
-  .sel-ask-pop.open { display: inline-flex; }
-  @keyframes selAskIn {
-    from { opacity: 0; transform: translateY(4px) scale(.97); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
-  }
+  .sel-ask-pop.open { display: flex; }
   .sel-ask-btn {
+    display: flex; align-items: center; justify-content: center; gap: 5px;
     border: none; background: transparent; color: var(--text);
-    font-size: 12px; font-weight: 500; line-height: 1;
-    padding: 6px 9px; border-radius: 6px; cursor: pointer; white-space: nowrap;
+    font-size: 12px; font-weight: 500; line-height: 1.2; white-space: nowrap;
+    min-height: 34px; padding: 5px 9px; border-radius: 9px; cursor: pointer; touch-action: manipulation;
   }
-  .sel-ask-btn:hover { background: var(--btn-hover); color: var(--heading); }
+  .sel-ask-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .sel-ask-btn:last-child { color: var(--muted); }
   .sel-ask-btn.primary { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-  .sel-ask-btn.primary:hover { background: var(--accent); color: var(--btn-pri-fg); }
-  .sel-ask-btn.btw { color: #a855f7; }
-  .sel-ask-btn.btw:hover { background: rgba(168, 85, 247, .15); color: var(--heading); }
-  .sel-ask-btn.fav { color: var(--wait); }
-  .sel-ask-btn.fav:hover { background: rgba(251, 191, 36, .14); color: var(--heading); }
+  .sel-ask-btn[aria-pressed=true] { color: var(--wait); }
+  .sel-ask-btn[aria-pressed=true] svg { fill: currentColor; }
+  .sel-ask-btn:is(:hover,:focus-visible,:active) { background: var(--btn-hover); color: var(--heading); }
+  .sel-ask-btn.primary:is(:hover,:focus-visible,:active) { background: var(--accent); color: var(--btn-pri-fg); }
+  .sel-ask-pop.mob-pinned.open {
+    display: grid; width: min(390px, calc(100vw - 16px)); grid-template-columns: repeat(var(--actions, 5), minmax(0, 1fr)) 44px;
+  }
+  .mob-pinned .sel-ask-btn { min-height: 46px; flex-direction: column; gap: 4px; padding: 4px 0; }
+  .mob-pinned .sel-ask-btn svg { width: 18px; height: 18px; }
   .msg-card.chat-hit { box-shadow: inset 0 0 0 1.5px var(--accent); }
   .msg-card.chat-hit.chat-hit-cur { box-shadow: inset 0 0 0 2px var(--wait); }
   .quote-jump-btn {
@@ -3479,16 +3482,6 @@
     .reload-toast-bar {
       top: calc(env(safe-area-inset-top) + 52px); bottom: auto; max-width: calc(100vw - 20px);
     }
-    .sel-ask-pop.mob-pinned {
-      left: 50% !important; top: auto !important;
-      bottom: calc(68px + env(safe-area-inset-bottom)) !important;
-      transform: translateX(-50%);
-      max-width: calc(100vw - 16px); overflow-x: auto; scrollbar-width: none;
-      padding: 5px; gap: 4px; border-radius: 999px;
-    }
-    .sel-ask-pop.mob-pinned::-webkit-scrollbar { display: none; }
-    .sel-ask-pop.mob-pinned .sel-ask-btn { padding: 8px 12px; font-size: 12.5px; min-height: 34px; }
-    body.kb-open .sel-ask-pop.mob-pinned { bottom: 12px !important; }
     .jump-bottom { height: 34px; padding: 0 13px; bottom: 12px; }
     .rp-resize, #rpWideBtn { display: none; }
     .rp-reader-content { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
@@ -3971,6 +3964,10 @@
   .md-inline-wrap textarea {
     position: relative; z-index: 1; width: 100%; background: transparent !important;
   }
+  @supports (field-sizing: content) {
+    /* Avoid measuring a long placeholder as a multi-line draft. */
+    .md-inline-wrap textarea:not(:placeholder-shown) { field-sizing: content; height: auto; }
+  }
   .md-inline-wrap textarea.is-md-live {
     color: transparent !important; -webkit-text-fill-color: transparent !important;
     caret-color: var(--heading) !important;
@@ -4281,16 +4278,10 @@
     }
     .ws-left .ws-title { flex: 1 1 auto; min-width: 0; max-width: none; }
     .ws-left .badge { flex-shrink: 0; }
-    /* With a bounded first render, real heights keep the reader anchored when
-       earlier messages are inserted. An estimated height here moves the text. */
-    #transcriptBox > .msg-card { content-visibility: visible; }
     .chat-stream > .chat-older { min-height: 44px; align-self: center; color: var(--accent); }
     .chat-stream .msg-foot { min-height: 26px; }
     .chat-stream .msg-foot button { min-height: 30px; }
     .composer textarea { max-height: clamp(48px, calc(var(--vvh, 100dvh) * .24), 112px); }
-    @supports (field-sizing: content) {
-      .composer #sendText { field-sizing: content; height: auto; }
-    }
     .composer .img-attach-strip, .composer .paste-strip { max-height: 84px; overflow-y: auto; }
     .composer .mem-suggestions { max-height: 46px; overflow-y: auto; }
     .mob-nav-btn:active, .mob-act-btn:active, .card:active { background: var(--accent-soft); }

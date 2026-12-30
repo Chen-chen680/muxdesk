@@ -262,7 +262,7 @@
               <button onclick="closeMoreMenu();openHandoffModal()">交接摘要</button>
               <button onclick="closeMoreMenu();openTemplatesModal()">Prompt 模板</button>
               <button onclick="closeMoreMenu();openStatsModal()">效率统计</button>
-              <button onclick="closeMoreMenu();openBtwModal()">旁路提问 /btw</button>
+              <button id="menuSideQuestion" onclick="closeMoreMenu();openBtwModal()">旁路提问</button>
               <button onclick="closeMoreMenu();openArtifactBrowser()">产物 /artifact</button>
               <button onclick="closeMoreMenu();openShortcutsModal()">快捷键 (?)</button>
               <button onclick="closeMoreMenu();openRenameModal()">重命名</button>
@@ -886,7 +886,7 @@
       <span class="mp-cur" id="modelPopCur">-</span>
     </div>
     <div class="row" style="gap:5px;flex-shrink:0">
-      <button type="button" class="btn btn-sm" onclick="openNativeSlashInTerm('/model')" title="在终端打开 /model">原生</button>
+      <button type="button" class="btn btn-sm" onclick="openNativeSlashInTerm('/model')" title="在当前会话查看原生 /model">原生</button>
       <button type="button" class="btn btn-sm btn-ghost" onclick="closeModelPop()" title="关闭 (Esc)">✕</button>
     </div>
   </div>
@@ -924,7 +924,7 @@
   <h3>
     <span id="skillsTitle">命令与 Skills</span>
     <div class="row" style="gap:6px">
-      <button type="button" class="btn btn-sm" onclick="openNativeSkillsOrHelp()" title="在终端打开原生 /help 或 /skills">终端打开</button>
+      <button type="button" class="btn btn-sm" onclick="openNativeSkillsOrHelp()" title="在当前会话查看原生 /help 或 /skills">原生打开</button>
       <button class="btn btn-sm" onclick="closeModals()">关闭</button>
     </div>
   </h3>
@@ -934,9 +934,10 @@
     <input class="input" id="skillSearch" placeholder="搜索命令 / 用法 / 描述..." oninput="renderSkillsModal()" style="flex:1;min-width:150px">
   </div>
   <div class="sk-cat-bar" id="skCatBar">
+    <button type="button" class="qchip" onclick="openNativeSlashInTerm('')" title="只查看当前界面，不发送命令">当前交互</button>
     <button type="button" class="qchip active" data-skcat="all" onclick="setSkillCat('all')">全部</button>
     <button type="button" class="qchip" data-skcat="view" onclick="setSkillCat('view')">网页面板</button>
-    <button type="button" class="qchip" data-skcat="overlay" onclick="setSkillCat('overlay')">终端菜单</button>
+    <button type="button" class="qchip" data-skcat="overlay" onclick="setSkillCat('overlay')">原生菜单</button>
     <button type="button" class="qchip" data-skcat="workflow" onclick="setSkillCat('workflow')">工作流</button>
     <button type="button" class="qchip" data-skcat="session" onclick="setSkillCat('session')">会话</button>
   </div>
@@ -1261,12 +1262,25 @@
   </div>
 </div></div>
 
-<div class="sel-ask-pop" id="selAskPop" role="toolbar" aria-label="选中文字操作" onmousedown="event.preventDefault()">
-  <button type="button" class="sel-ask-btn primary" onclick="askFromSelection('chat')" title="引用选中文字到输入框追问">追问</button>
-  <button type="button" class="sel-ask-btn btw" onclick="askFromSelection('btw')" title="针对选中文字发起 /btw 旁路追问">旁路 /btw</button>
-  <button type="button" class="sel-ask-btn" onclick="askFromSelection('memory')" title="记为长期记忆">记记忆</button>
-  <button type="button" class="sel-ask-btn fav" onclick="askFromSelection('fav')" title="收藏选中文字">☆ 收藏</button>
-  <button type="button" class="sel-ask-btn" onclick="askFromSelection('copy')" title="复制选中文字">复制</button>
+<div class="sel-ask-pop" id="selAskPop" role="group" aria-label="选中文字操作" onmousedown="event.preventDefault()">
+  <button type="button" class="sel-ask-btn primary" onclick="askFromSelection('copy')" title="复制完整选区">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h1"/></svg>复制
+  </button>
+  <button type="button" class="sel-ask-btn" onclick="askFromSelection('chat')" title="引用到输入框，继续追问">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5-6 6 6 6M3 11h10q8 0 8 9"/></svg>追问
+  </button>
+  <button type="button" class="sel-ask-btn" id="selAskSide" onclick="askFromSelection('btw')" title="用 /btw 旁路提问，不打断当前对话">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 21V3m0 13c1-6 10 0 13-11m-6 1 6-2 2 6"/></svg>旁路问
+  </button>
+  <button type="button" class="sel-ask-btn" id="selAskFav" onclick="askFromSelection('fav')" aria-pressed="false" title="收藏选中文字">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z"/></svg><span>收藏</span>
+  </button>
+  <button type="button" class="sel-ask-btn" onclick="askFromSelection('memory')" title="编辑后保存为长期记忆">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 17H7a3 3 0 0 0 0 6h12V3H7a3 3 0 0 0-3 3v14M9 10h6m-3-3v6"/></svg>存记忆
+  </button>
+  <button type="button" class="sel-ask-btn" onclick="askFromSelection('close')" aria-label="关闭选区工具栏" title="关闭（Esc）">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg>
+  </button>
 </div>
 
 <div class="toast" id="toast"></div>

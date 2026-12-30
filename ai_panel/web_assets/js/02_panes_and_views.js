@@ -7,7 +7,7 @@ async function apiCmd(cmd, args, nodeOverride, silent) {
   const p = currentPane();
   const node = nodeOverride || (p ? p.node_id : 'local');
   if (p && args?.target === p.pane_id && node === p.node_id && viewIsLocked(p) &&
-      ['send','send_key','approve','cancel'].includes(cmd)) {
+      ['send','send_key','approve','cancel','switch_model','switch_effort'].includes(cmd)) {
     const error = '会话尚未确认，请更新后重试';
     if (!silent) toast(error,true);
     return {ok:false,error,not_sent:true};
@@ -1818,7 +1818,7 @@ async function fetchQueue() {
 }
 async function fetchSkillsForCurrent() {
   const p = currentPane(); if (!p) return;
-  const t = ['claude','codex','agy','agent'].includes(p.tool) ? p.tool : '';
+  const t = harnessControls[p.tool] ? p.tool : '';
   if (!t) { skillCache = { commands:[], skills:[], tool:p.tool }; document.getElementById('skillBadgeCount').textContent='0'; document.getElementById('quickCmds').innerHTML=''; return; }
   const id = previewKey(p,'skills'), prior = paneSkills.get(id);
   const data = p.instance && prior && prior.until > Date.now() ? prior.data : await readView('skills',`/api/skills?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(t)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}`);
@@ -1828,11 +1828,13 @@ async function fetchSkillsForCurrent() {
     paneSkills.set(id,{data,until:Date.now()+60000});
     if (paneSkills.size > 12) paneSkills.delete(paneSkills.keys().next().value);
   }
-  skillCache = { tool: t, commands: data.data.commands || [], skills: data.data.skills || [] };
+  const commands = (data.data.commands || []).filter(c=>!isBtwCmd(c.cmd) || harnessControls[t].side);
+  skillCache = { tool: t, commands, skills: data.data.skills || [] };
+  if (uxEl('skillsModal').classList.contains('open')) renderSkillsModal();
   document.getElementById('skillBadgeCount').textContent = String(skillCache.commands.length + skillCache.skills.length);
   const _hideQuick = new Set(['/model', '/effort', '/status', '/usage']);
   const quickList = skillCache.commands.filter(c => !_hideQuick.has(String(c.cmd || '').toLowerCase())).slice(0, 5);
-  document.getElementById('quickCmds').innerHTML = quickList.map(c => `<button class="btn btn-sm" style="font-size:11px;font-family:ui-monospace,monospace" title="${esc(c.desc)}" onclick="insertCommand('${esc(c.cmd)} ')">${esc(c.cmd)}</button>`).join('');
+  document.getElementById('quickCmds').innerHTML = quickList.map(c => `<button class="btn btn-sm" style="font-size:11px;font-family:ui-monospace,monospace" title="${esc(c.desc)}" data-command="${esc(c.cmd)}" onclick="runHarnessCommand(this.dataset.command)">${esc(c.cmd)}</button>`).join('');
 }
 async function fetchToolInfo() {
   const p = currentPane(); if (!p) return;
@@ -2771,22 +2773,26 @@ function shortModelLabel(mid) {
   s = s.replace(/-\d{4}$/, ''); // trim short date suffix like -1214 in trigger pill only
   return s.length > 22 ? s.slice(0, 20) + '…' : s;
 }
+function recentModelChoice(p) {
+  const opt = p && modelOptHint[p.remote_key];
+  return opt && opt.instance === p.instance && Date.now() - opt.ts < 25000 ? opt : null;
+}
 function setModelButtonLabel(tool, modelId, effort) {
   const btn = document.getElementById('modelPickBtn');
   const txt = document.getElementById('modelPickTxt');
   if (!btn || !txt) return;
   const p = currentPane();
-  const opt = p && modelOptHint[p.remote_key];
-  if (opt && (Date.now() - opt.ts) < 25000) {
-    if (!modelId && opt.model) modelId = opt.model;
-    if (opt.model && modelId && modelId.toLowerCase() !== opt.model.toLowerCase() && (Date.now() - opt.ts) < 12000) modelId = opt.model;
-    if (opt.effort) effort = opt.effort;
+  const opt = recentModelChoice(p);
+  if (opt) {
+    if (opt.model && modelId && modelId !== opt.model) effort = '';
+    modelId = opt.model || modelId;
+    effort = opt.effort || effort;
   }
   const t = String(tool || (p && p.tool) || '').toLowerCase();
   btn.setAttribute('data-tool', t);
   let disp = shortModelLabel(modelId);
-  if (t === 'agy' && disp && effort) {
-    disp = disp.replace(/-(?:low|medium|high|xhigh|max)$/i, '');
+  if (harnessControls[t]?.effort === 'model_suffix' && disp && effort) {
+    disp = shortModelLabel(modelId.replace(/-(?:minimal|low|medium|high|xhigh|max|ultra)(-fast)?$/i, '$1'));
   }
   if (!disp) txt.textContent = '模型';
   else txt.textContent = effort ? `${disp} · ${effort}` : disp;
@@ -2827,29 +2833,18 @@ function toggleModelPop(ev) {
 }
 function openModelModal() { openModelPop(); }
 
-function openNativeSlashInTerm(cmdTxt) {
-  const p = currentPane(); if (!p) return;
-  if (document.getElementById('queueSend').checked || document.getElementById('whenIdle').checked) {
-    sendDirectCommand(cmdTxt);
-    return;
-  }
-  const targetKey = p.remote_key;
-  closeModals(); closeModelPop(); closeAc();
-  switchTab('tail', true);
-  toggleKeypad(true);
-  ipProbeTs = 0;
-  apiCmd('send', { target: p.pane_id, text: cmdTxt, queue: false }, p.node_id).then(() => {
-    fastPollUntil = Date.now() + 9000;
-    [280, 700, 1250, 1950].forEach(ms => setTimeout(() => {
-      if (selectedKey === targetKey && activeTab === 'tail') fetchTail(false);
-    }, ms));
-  });
+async function openNativeSlashInTerm(command) {
+  const p = currentPane();
+  if (!p || viewIsLocked(p)) return toast('请等待会话更新', true);
+  if (command && (uxEl('queueSend').checked || uxEl('whenIdle').checked)) return sendDirectCommand(command);
+  if (typeof showNativeControl !== 'function' && !await loadFeature('harness')) return;
+  if (sameView(p)) return showNativeControl(p, command);
 }
 
 async function openModelPop() {
   const p = currentPane(); if (!p) return;
   if (typeof renderModelPop !== 'function' && !await loadFeature('models')) return;
-  if (selectedKey !== p.remote_key || detailHidden()) return;
+  if (!sameView(p) || detailHidden()) return;
   closeMoreMenu(); closeAc();
   const pop = document.getElementById('modelPop');
   const bd = document.getElementById('modelBackdrop');
@@ -2871,7 +2866,11 @@ async function openModelPop() {
   positionModelPop();
 
   // Instant cached render (0ms open!), then refresh silently in background.
-  const cKey = `${p.node_id}::${p.tool}::${p.pane_id}`;
+  modelTarget = {...p};
+  const cKey = previewKey(p, 'models');
+  activeModelCatalog = null;
+  modelFlatItems = [];
+  document.getElementById('modelPopEffort').style.display = 'none';
   if (modelCatalogCache[cKey]) {
     renderModelPop(modelCatalogCache[cKey]);
   } else {
@@ -2881,47 +2880,18 @@ async function openModelPop() {
   if (search && window.innerWidth > 860) setTimeout(() => { try { search.focus(); } catch (_) {} }, 20);
 
   const data = await apiGet(`/api/models?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}`);
+  if (!sameView(p) || !pop.classList.contains('open')) return;
   if (!data || !data.ok) {
     if (!modelCatalogCache[cKey]) body.innerHTML = `<div class="empty" style="padding:18px">${esc((data&&data.error)||'读取失败')}</div>`;
     return;
   }
   modelCatalogCache[cKey] = data;
-  if (pop.classList.contains('open') && selectedKey === p.remote_key) renderModelPop(data);
+  if (!body.querySelector('.mp-pick')) renderModelPop(data);
 }
 async function switchCustomModel() {
   const v = (document.getElementById('modelCustomInput').value || '').trim();
   if (!v) { toast('请输入模型名', true); return; }
   await applySwitchModel(v);
-}
-async function applySwitchEffort(eff) {
-  const p = currentPane(); if (!p) return;
-  const d = await apiCmd('switch_effort', { target: p.pane_id, effort: eff });
-  if (d && d.ok) {
-    closeModelPop(); closeModals();
-    modelOptHint[p.remote_key] = { model: (activeModelCatalog && activeModelCatalog.current_model) || '', effort: eff, ts: Date.now() };
-    setModelButtonLabel(p.tool, (activeModelCatalog && activeModelCatalog.current_model) || '', eff);
-    fastPollUntil = Date.now() + 8000;
-    if (d.open_terminal) {
-      switchTab('tail', true);
-      toggleKeypad(true);
-      setTimeout(() => fetchTail(false), 320);
-      setTimeout(() => fetchTail(false), 900);
-    } else {
-      setTimeout(() => { fetchPanes(); refreshActiveTab(); }, 500);
-    }
-  }
-}
-async function applySwitchModel(modelId, effortHint) {
-  const p = currentPane(); if (!p) return;
-  const d = await apiCmd('switch_model', { target: p.pane_id, model: modelId });
-  if (d && d.ok) {
-    closeModelPop(); closeModals();
-    fastPollUntil = Date.now() + 8000;
-    const eff = effortHint || ((String(p.tool || '').toLowerCase() === 'agy' && (String(modelId).match(/-(low|medium|high|xhigh|max)$/i) || [])[1]) || '').toLowerCase();
-    modelOptHint[p.remote_key] = { model: modelId, effort: eff, ts: Date.now() };
-    setModelButtonLabel(p.tool, modelId, eff);
-    setTimeout(() => { fetchPanes(); refreshActiveTab(); }, 500);
-  }
 }
 function fmtResetCountdown(tsSec) {
   const ts = Number(tsSec || 0);

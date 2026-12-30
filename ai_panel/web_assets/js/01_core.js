@@ -83,33 +83,41 @@ function fmtAge(ts) {
 function esc(s) {
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
-function copyText(txt, okMsg) {
+function copyText(txt, okMsg, button) {
   const s = String(txt == null ? '' : txt);
-  const done = () => toast(okMsg || '已复制');
-  const fallback = () => {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = s;
-      ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed';
-      ta.style.left = '-9999px';
-      ta.style.top = '0';
-      document.body.appendChild(ta);
-      ta.focus();
-      ta.select();
-      ta.setSelectionRange(0, s.length);
-      const ok = document.execCommand('copy');
-      document.body.removeChild(ta);
-      if (ok) done(); else toast('复制失败，请手动选中复制', true);
-    } catch (e) {
-      toast('复制失败，请手动选中复制', true);
+  function done() {
+    if (button?.isConnected) {
+      button.classList.add('copied');
+      clearTimeout(button._copyTimer);
+      button._copyTimer=setTimeout(()=>button.classList.remove('copied'),1400);
     }
-  };
-  if (navigator.clipboard && window.isSecureContext) {
-    navigator.clipboard.writeText(s).then(done).catch(fallback);
-  } else {
-    fallback();
+    toast(okMsg || '已复制');
   }
+  function fallback() {
+    const ta=document.createElement('textarea'), prev=document.activeElement;
+    let ok=false;
+    try {
+      ta.value=s;
+      ta.readOnly=true;
+      ta.style.cssText='position:fixed;left:0;top:0;opacity:0;pointer-events:none;font-size:16px';
+      document.body.appendChild(ta);
+      ta.focus({preventScroll:true});
+      ta.select();
+      ta.setSelectionRange(0,s.length);
+      ok=document.execCommand('copy');
+    } catch (_) {
+      // Both clipboard methods can be unavailable on an insecure origin.
+    } finally {
+      ta.remove();
+      if (prev?.isConnected) prev.focus?.({preventScroll:true});
+    }
+    if (ok) done();
+    else toast('复制失败，请手动选中复制',true);
+  }
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try { navigator.clipboard.writeText(s).then(done,fallback); return; } catch (_) {}
+  }
+  fallback();
 }
 function setHtmlIfChanged(el, html) {
   if (!el || el._lastHtml === html) return false;
@@ -139,8 +147,8 @@ window.addEventListener('beforeunload', flushLocalSaves);
 document.addEventListener('visibilitychange', () => { if (document.hidden) flushLocalSaves(); });
 function isViewerNearBottom() {
   const v = document.getElementById('viewerArea');
-  // A short upward swipe is intentional. Only tolerate rounding on phones.
-  const tolerance = activeTab === 'transcript' && isMobileUI() ? 3 : 80;
+  // A short upward swipe is intentional. Only tolerate rounding in chat.
+  const tolerance = activeTab === 'transcript' ? 3 : 80;
   return !v || (v.scrollHeight - v.scrollTop - v.clientHeight) < tolerance;
 }
 let _viewerScrollSettleTok = 0;
@@ -681,6 +689,45 @@ function openKuDocFromChat(ev, url, title) {
     openKuDoc(url, title || '', false);
   }
 }
+// Bind source to each result, independent of transcript, split-pane and reader caches.
+function inlineFormula(tex) {
+  return `<span class="math-inline" data-tex="${esc(tex)}">${renderLatex(tex,false)}<button type="button" class="result-copy inline-copy" aria-label="复制行内公式" title="复制公式（LaTeX）" onclick="copyResult(this,'tex',event)"></button></span>`;
+}
+function resultBlock(source,body,tableInfo) {
+  const label=tableInfo?'复制表格':'复制公式';
+  const hint=tableInfo?'复制为制表符分隔的文本，可粘贴到 Excel 或表格软件':'复制 LaTeX，不含公式定界符';
+  return `<div class="md-result" data-source="${esc(source)}">
+    <div class="result-bar">
+      <span>${tableInfo||'LaTeX'}</span>
+      <button type="button" class="result-copy" title="${hint}" onclick="copyResult(this,'${tableInfo?'table':'tex'}',event)">${label}</button>
+      <button type="button" class="result-copy" title="复制 Markdown 原文" aria-label="复制 Markdown 原文" onclick="copyResult(this,'markdown',event)">Markdown</button>
+    </div>${body}</div>`;
+}
+function copyResult(button,format,event) {
+  event.stopPropagation();
+  const result=button.closest('.math-inline,.md-result');
+  if (!result) return;
+  const source=result.dataset.source;
+  if (format==='markdown') return copyText(source,'已复制 Markdown 原文',button);
+  if (format==='tex') {
+    const tex=result.dataset.tex ?? displayTex(source);
+    return copyText(tex.trim(),'已复制 LaTeX 公式',button);
+  }
+  // Read cells on demand so rich formatting and control labels never leak into TSV.
+  const rows=Array.from(result.querySelector('table').rows,row=>Array.from(row.cells,cell=>{
+    const copy=cell.cloneNode(true);
+    copy.querySelectorAll('[data-tex]').forEach(el=>el.replaceWith(el.dataset.tex));
+    copy.querySelectorAll('img').forEach(el=>el.replaceWith(el.alt));
+    return copy.textContent.replace(/[\t\r\n]+/g,' ').trim();
+  }).join('\t'));
+  copyText(rows.join('\n'),'已复制表格，可直接粘贴到表格软件',button);
+}
+function displayTex(raw) {
+  const src=raw.trim();
+  const end=src.startsWith('$$')?'$$':'\\]';
+  return src.slice(2,src.length>=4 && src.endsWith(end) ? -2 : undefined).trim();
+}
+
 /* Rich offline Markdown engine: headings, fenced code+copy, LaTeX math, tables, quotes, ordered/unordered lists, hr, inline styles */
 function renderMarkdownRich(src, collectCopy, paneCtx) {
   const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
@@ -722,9 +769,9 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
       return stash(`<span class="md-inline-img-wrap"><img class="md-inline-img" src="${esc(url)}" alt="${esc(disp)}"${titleAttr} loading="lazy" referrerpolicy="no-referrer" onclick="openImgLightbox('${uSafe}','${dSafe}','${pSafe}','')" onerror="onMdImgError(this,'${pSafe}','${dSafe}')"></span>`);
     });
     // 2. Protect inline LaTeX \( ... \)
-    t = t.replace(/\\\((.+?)\\\)/g, (_, tex) => stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
+    t = t.replace(/\\\((.+?)\\\)/g, (_, tex) => stash(inlineFormula(tex)));
     // 3. Protect inline single $...$ (strict: no leading/trailing space, not purely digits/currency)
-    t = t.replace(/(^|[^\w\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (_, pre, tex) => pre + stash(`<span class="math-inline">${renderLatex(tex, false)}</span>`));
+    t = t.replace(/(^|[^\w\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (_, pre, tex) => pre + stash(inlineFormula(tex)));
     // 3b-3d. Protect markdown links (file://, http(s)://, workspace relative) with balanced parentheses & optional titles
     t = _replaceMdBalanced(t, false, (label, rawUrl, linkTitle) => {
       const url = String(rawUrl || '').trim();
@@ -818,39 +865,17 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
     const raw = lines[i];
     const trimmed = raw.trim();
 
-    // Display math block: \[ ... \] (single or multi-line)
-    if (trimmed.startsWith('\\[')) {
-      if (trimmed.endsWith('\\]') && trimmed.length >= 4) {
-        out.push(`<div class="math-block">${renderLatex(trimmed.slice(2, -2), true)}</div>`);
-        i++; continue;
+    // Preserve display math delimiters, original spacing and line breaks for Markdown.
+    if (trimmed.startsWith('$$') || trimmed.startsWith('\\[')) {
+      const end=trimmed.startsWith('$$')?'$$':'\\]';
+      const start=i++;
+      if (trimmed.length<4 || !trimmed.endsWith(end)) {
+        while (i<lines.length) {
+          if (lines[i++].trim().endsWith(end)) break;
+        }
       }
-      const mbuf = [trimmed.slice(2)];
-      i++;
-      while (i < lines.length) {
-        const lt = lines[i].trim();
-        if (lt.endsWith('\\]')) { mbuf.push(lt.slice(0, -2)); i++; break; }
-        if (lt === '\\]') { i++; break; }
-        mbuf.push(lines[i]); i++;
-      }
-      out.push(`<div class="math-block">${renderLatex(mbuf.join('\n'), true)}</div>`);
-      continue;
-    }
-
-    // Display math block: $$ ... $$ (single or multi-line)
-    if (trimmed.startsWith('$$')) {
-      if (trimmed.endsWith('$$') && trimmed.length >= 4) {
-        out.push(`<div class="math-block">${renderLatex(trimmed.slice(2, -2), true)}</div>`);
-        i++; continue;
-      }
-      const mbuf = [trimmed.slice(2)];
-      i++;
-      while (i < lines.length) {
-        const lt = lines[i].trim();
-        if (lt.endsWith('$$')) { mbuf.push(lt.slice(0, -2)); i++; break; }
-        if (lt === '$$') { i++; break; }
-        mbuf.push(lines[i]); i++;
-      }
-      out.push(`<div class="math-block">${renderLatex(mbuf.join('\n'), true)}</div>`);
+      const source=lines.slice(start,i).join('\n');
+      out.push(resultBlock(source,`<div class="math-block">${renderLatex(displayTex(source),true)}</div>`));
       continue;
     }
 
@@ -892,6 +917,7 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
 
     // Table (with alignment support)
     if (raw.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const start = i;
       const headers = splitCells(raw);
       const aligns = parseAligns(lines[i + 1]);
       i += 2;
@@ -902,7 +928,9 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
       }
       const th = '<thead><tr>' + headers.map((h, ci) => `<th style="text-align:${aligns[ci]||'left'}">${inline(h)}</th>`).join('') + '</tr></thead>';
       const tb = '<tbody>' + rows.map(r => '<tr>' + headers.map((_, ci) => `<td style="text-align:${aligns[ci]||'left'}">${inline(r[ci] || '')}</td>`).join('') + '</tr>').join('') + '</tbody>';
-      out.push(`<div class="md-table-wrap"><table>${th}${tb}</table></div>`);
+      out.push(resultBlock(lines.slice(start,i).join('\n'),
+        `<div class="md-table-wrap"><table>${th}${tb}</table></div>`,
+        `表格 · ${rows.length} 行 × ${headers.length} 列`));
       continue;
     }
 

@@ -960,48 +960,11 @@ let selAskState = null;
 let _selAskTimer = null;
 
 function hideSelAskPop() {
+  clearTimeout(_selAskTimer);
+  _selAskTimer = null;
   const pop = document.getElementById('selAskPop');
   if (pop) pop.classList.remove('open');
   selAskState = null;
-}
-
-function _resolveSelAskContext(node) {
-  const el = (node && node.nodeType === 1) ? node : (node && node.parentElement);
-  if (!el || el.closest('#selAskPop, .composer, .ml-comp, input, textarea, select, [contenteditable="true"]')) return null;
-  const mlBody = el.closest('.ml-body');
-  if (mlBody) {
-    const m = /^mlBody_(\d+)$/.exec(mlBody.id || '');
-    if (m && typeof _mlActiveLayout === 'function' && typeof _mlFindPane === 'function') {
-      const idx = Number(m[1]);
-      const lay = _mlActiveLayout();
-      const slot = lay && lay.slots && lay.slots[idx];
-      const pane = slot ? _mlFindPane(slot.key) : null;
-      if (pane) return { pane, slotIdx: idx, sourceLabel: '', inMdModal: false };
-    }
-    return null;
-  }
-  const rp = el.closest('#rpRendered, #rpRaw');
-  if (rp) {
-    const p = currentPane();
-    if (!p) return null;
-    const tEl = document.getElementById('rpReaderTitle');
-    const lbl = tEl ? String(tEl.textContent || '').trim() : '';
-    return { pane: p, slotIdx: -1, sourceLabel: (lbl && lbl !== '未选择文件') ? lbl : '', inMdModal: false };
-  }
-  const md = el.closest('#mdRendered, #mdRaw');
-  if (md) {
-    const p = currentPane();
-    if (!p) return null;
-    const tEl = document.getElementById('mdTitle');
-    const lbl = tEl ? String(tEl.textContent || '').trim() : '';
-    return { pane: p, slotIdx: -1, sourceLabel: (lbl && lbl !== '文档预览') ? lbl : '', inMdModal: true };
-  }
-  if (el.closest('#transcriptBox, #tailPre, #gitDiffBox')) {
-    const p = currentPane();
-    if (!p) return null;
-    return { pane: p, slotIdx: -1, sourceLabel: '', inMdModal: false };
-  }
-  return null;
 }
 
 function _formatSelectionQuote(text, sourceLabel, maxChars) {
@@ -1017,126 +980,32 @@ function _formatSelectionQuote(text, sourceLabel, maxChars) {
   return sourceLabel ? `关于 \`${sourceLabel}\`：\n${quoted}` : quoted;
 }
 
-function _maybeShowSelAskPop() {
-  const pop = document.getElementById('selAskPop');
-  if (!pop || !window.getSelection) return;
-  const sel = window.getSelection();
-  if (!sel || sel.isCollapsed || sel.rangeCount < 1) { hideSelAskPop(); return; }
-  const raw = String(sel.toString() || '').replace(/\r\n/g, '\n').trim();
-  if (raw.length < 2) { hideSelAskPop(); return; }
-  const range = sel.getRangeAt(0);
-  const ctx = _resolveSelAskContext(range.commonAncestorContainer);
-  if (!ctx) { hideSelAskPop(); return; }
-  let rect = range.getBoundingClientRect();
-  if (!rect || (!rect.width && !rect.height)) {
-    const rects = range.getClientRects();
-    rect = (rects && rects.length) ? rects[0] : null;
-  }
-  if (!rect || (!rect.width && !rect.height)) { hideSelAskPop(); return; }
-  selAskState = { text: raw.slice(0, 6000), sourceLabel: ctx.sourceLabel, pane: ctx.pane, slotIdx: ctx.slotIdx, inMdModal: ctx.inMdModal };
-  const touchMob = (typeof isTouchPhone === 'function') && isTouchPhone();
-  pop.classList.toggle('mob-pinned', touchMob);
-  pop.classList.add('open');
-  if (touchMob) {
-    pop.style.left = '';
-    pop.style.top = '';
-    return;
-  }
-  const pw = pop.offsetWidth || 180;
-  const ph = pop.offsetHeight || 34;
-  const vw = window.innerWidth || 1024;
-  const vh = window.innerHeight || 768;
-  let left = rect.left + (rect.width / 2) - (pw / 2);
-  left = Math.max(8, Math.min(left, vw - pw - 8));
-  let top = rect.top - ph - 8;
-  if (top < 8) top = Math.min(vh - ph - 8, rect.bottom + 8);
-  pop.style.left = `${Math.round(left)}px`;
-  pop.style.top = `${Math.round(top)}px`;
-}
-
+// Wait for the handles to settle. Ignore a late module load after dismissal or navigation.
 function _scheduleSelAskPop(delayMs) {
+  const sel = window.getSelection();
+  if (!sel?.rangeCount || sel.isCollapsed) return hideSelAskPop();
   clearTimeout(_selAskTimer);
-  _selAskTimer = setTimeout(_maybeShowSelAskPop, delayMs || 25);
-}
-
-function askFromSelection(action) {
-  const st = selAskState;
-  hideSelAskPop();
-  if (!st || !st.text) return;
-  if (action === 'copy') {
-    copyText(st.text, '已复制选中内容');
-    try { window.getSelection().removeAllRanges(); } catch (_) {}
-    return;
-  }
-  if (action === 'fav') {
-    const added = addBookmarkRecord(st.text, 'assistant', new Date().toISOString(), true, st.pane);
-    toast(added ? '已收藏选中文字' : '已取消收藏');
-    try { window.getSelection().removeAllRanges(); } catch (_) {}
-    return;
-  }
-  if (action === 'memory') {
-    if (st.inMdModal) closeModals();
-    try { window.getSelection().removeAllRanges(); } catch (_) {}
-    if (typeof openMemoryFromSelection === 'function') openMemoryFromSelection(st);
-    return;
-  }
-  if (action === 'btw') {
-    if (st.inMdModal) closeModals();
-    const compact = st.text.replace(/\s+/g, ' ').trim();
-    const clipped = compact.length > 360 ? compact.slice(0, 360) + '…' : compact;
-    const prefix = st.sourceLabel ? `关于 \`${st.sourceLabel}\` 中的「${clipped}」：` : `关于「${clipped}」：`;
-    try { window.getSelection().removeAllRanges(); } catch (_) {}
-    if (typeof openBtwModal === 'function') openBtwModal(st.pane, '/btw', st.slotIdx, prefix);
-    return;
-  }
-  // Insert blockquote into target composer (multi-pane tile OR single-pane composer)
-  const quote = _formatSelectionQuote(st.text, st.sourceLabel, 2000);
-  if (!quote) return;
-  try { window.getSelection().removeAllRanges(); } catch (_) {}
-  if (st.inMdModal) closeModals();
-  if (st.slotIdx >= 0 && typeof multiLayoutActive !== 'undefined' && multiLayoutActive) {
-    const inp = document.getElementById('mlInput_' + st.slotIdx);
-    if (inp) {
-      const prev = inp.value || '';
-      inp.value = prev.trim() ? `${prev.replace(/\s+$/, '')}\n\n${quote}\n\n` : `${quote}\n\n`;
-      if (typeof mlOnInputDraft === 'function') mlOnInputDraft(st.slotIdx, inp.value, inp);
-      inp.focus();
-      try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch (_) {}
-      toast(`已引用到 #${st.slotIdx + 1} ${st.pane.session}，请输入追问`);
-      return;
-    }
-  }
-  if (st.pane && selectedKey !== st.pane.remote_key && typeof selectPane === 'function') selectPane(st.pane.remote_key);
-  const ta = document.getElementById('sendText');
-  if (!ta) return;
-  if (typeof setMdPreview === 'function') setMdPreview(false);
-  const prev = ta.value || '';
-  ta.value = prev.trim() ? `${prev.replace(/\s+$/, '')}\n\n${quote}\n\n` : `${quote}\n\n`;
-  if (st.pane && typeof saveComposerDraft === 'function') saveComposerDraft(st.pane.remote_key, ta.value);
-  if (typeof autoSizeComposer === 'function') autoSizeComposer();
-  if (typeof updateAutocomplete === 'function') updateAutocomplete();
-  ta.focus();
-  try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (_) {}
-  toast('已引用选中文字，请输入追问');
+  _selAskTimer = setTimeout(async () => {
+    const timer = _selAskTimer;
+    if (typeof _maybeShowSelAskPop !== 'function' && !await loadFeature('selection')) return;
+    if (_selAskTimer === timer) _maybeShowSelAskPop();
+  }, delayMs);
 }
 
 (function initSelectionAsk() {
-  document.addEventListener('mouseup', () => _scheduleSelAskPop(20));
-  document.addEventListener('touchend', () => _scheduleSelAskPop(260), { passive: true });
-  document.addEventListener('selectionchange', () => {
-    const sel = window.getSelection ? window.getSelection() : null;
-    if (!sel || sel.isCollapsed) { clearTimeout(_selAskTimer); hideSelAskPop(); return; }
-    _scheduleSelAskPop(160);
+  document.addEventListener('mouseup', e => {
+    if (!e.target.closest('#selAskPop')) _scheduleSelAskPop(20);
   });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') hideSelAskPop();
-  });
-  window.addEventListener('resize', hideSelAskPop, { passive: true });
-  document.addEventListener('scroll', (e) => {
-    const pop = document.getElementById('selAskPop');
-    if (!pop || !pop.classList.contains('open')) return;
-    if (e && e.target && e.target.nodeType === 1 && e.target.closest('#selAskPop')) return;
-    hideSelAskPop();
+  document.addEventListener('selectionchange', () => _scheduleSelAskPop(140));
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && (selAskState || _selAskTimer)) {
+      e.stopPropagation();
+      hideSelAskPop();
+    }
+  }, true);
+  window.addEventListener('resize', hideSelAskPop, {passive:true});
+  document.addEventListener('scroll', e => {
+    if (selAskState && e.target.contains(window.getSelection()?.anchorNode)) hideSelAskPop();
   }, true);
 })();
 

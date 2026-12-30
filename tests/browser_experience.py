@@ -253,10 +253,242 @@ def appearance(page, requests, panes, messages):
     print("Theme gallery, system changes, saved colors before boot and login OK")
 
 
+
+def result_copy(page, requests, panes, messages):
+    table = ("| 名称 | 数量 | 备注 |\n| --- | ---: | --- |\n"
+             r"| **甲** | -2 | `A|B` |" "\n"
+             r"| 乙\|丙 | \(x^2\) | |")
+    formula = r"\frac{a}{b} < 2"
+    display = "$$\n" + formula + "\n$$"
+    messages[:] = [dict(role="assistant", text="\n\n".join(
+        [table, display, r"\[x+y\]", r"选字测试 $a^2$"]))]
+    page.evaluate("""() => {
+        resizeKeyboard(innerHeight);
+        window.copies=[];
+        document.execCommand=cmd=>{
+          if(cmd!=='copy') return false;
+          copies.push(document.activeElement.value); return true;
+        };
+        selectPane('local::%0');
+    }""")
+    page.wait_for_selector("#transcriptBox .md-result")
+    blocks = page.locator("#transcriptBox .result-bar")
+    assert blocks.count() == 3
+    for i, plain, raw in ((0, "名称\t数量\t备注\n甲\t-2\tA|B\n乙|丙\tx^2\t", table),
+                          (1, formula, display), (2, "x+y", r"\[x+y\]")):
+        buttons = blocks.nth(i).locator("button")
+        for j, expected in enumerate([plain, raw]):
+            buttons.nth(j).tap()
+            assert page.evaluate("copies.at(-1)") == expected, page.evaluate("copies.at(-1)")
+            assert "copied" in buttons.nth(j).get_attribute("class")
+    page.locator("#transcriptBox .inline-copy").last.tap()
+    assert page.evaluate("copies.at(-1)") == "a^2"
+    assert page.evaluate("""() => Array.from(document.querySelectorAll('#transcriptBox .result-bar'))
+        .every(el=>el.clientWidth>=el.scrollWidth-1 && el.lastElementChild.offsetHeight>=44)""")
+
+    def pick(text="选"):
+        page.evaluate("""text => {
+          let node=uxEl('pickMe');
+          if(!node) {
+            node=document.createElement('p'); node.id='pickMe';
+            document.querySelector('#transcriptBox .md-view').appendChild(node);
+          }
+          node.textContent=text;
+          node.scrollIntoView({block:'center'});
+          const range=document.createRange(), sel=getSelection();
+          range.selectNodeContents(node); sel.removeAllRanges(); sel.addRange(range);
+        }""", text)
+        page.wait_for_selector("#selAskPop.open")
+        assert page.evaluate("""() => {
+          const menu=uxEl('selAskPop'), r=menu.getBoundingClientRect();
+          return r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight &&
+            menu.clientWidth>=menu.scrollWidth-1 && Array.from(menu.children).every(
+              b=>b.offsetWidth>=44 && b.offsetHeight>=44);
+        }""")
+
+    pick()
+    page.tap("#selAskFav")
+    pick()
+    assert page.get_attribute("#selAskFav", "aria-pressed") == "true"
+    page.tap("#selAskFav")
+    page.fill("#sendText", "已有草稿")
+    pick()
+    page.tap("#selAskPop [onclick*='chat']")
+    assert page.input_value("#sendText") == "已有草稿\n\n> 选\n\n"
+    pick("提问")
+    page.tap("#selAskPop [onclick*='btw']")
+    page.wait_for_selector("#btwModal.open")
+    assert "提问" in page.input_value("#btwInput")
+    page.evaluate("closeModals()")
+    pick("一段记忆")
+    page.tap("#selAskPop [onclick*='memory']")
+    page.wait_for_selector("#memEditModal.open")
+    assert page.input_value("#memInpContent") == "一段记忆"
+    page.evaluate("closeModals()")
+    pick("过期")
+    page.evaluate("""() => { currentPane().instance='next';askFromSelection('chat'); }""")
+    assert page.input_value("#sendText") == "已有草稿\n\n> 选\n\n"
+    long_text = "长" * 6200 + "尾"
+    pick(long_text)
+    page.tap("#selAskPop [onclick*='copy']")
+    assert page.evaluate("copies.at(-1)") == long_text
+    assert requests["/static/selection.js"] == 1
+    print("Selection, draft isolation, TSV, Markdown and LaTeX clipboard OK")
+
+
+def stable_typing(page, requests, panes, messages):
+    if page.viewport_size["width"] < 600:
+        page.add_style_tag(content="textarea {field-sizing:fixed !important}")
+    page.evaluate("() => {resizeKeyboard(innerHeight);selectPane('local::%0')}")
+    page.wait_for_function("() => !waitingView && !transcriptBusy && !!uxEl('transcriptBox').lastElementChild")
+    page.fill("#sendText", "第一行\n第二行\n第三行\n末行")
+    page.evaluate("""() => {
+        const v=uxEl('viewerArea');
+        if(innerWidth<600) resizeKeyboard(innerHeight-240);
+        v.scrollTop=v.scrollHeight;
+        window.position=()=>[v.scrollTop, v.clientHeight, uxEl('sendText').offsetHeight,
+          uxEl('transcriptBox').lastElementChild.getBoundingClientRect().bottom];
+    }""")
+    page.wait_for_function("() => innerWidth>=600 || document.body.clientHeight===innerHeight-240")
+    page.wait_for_function("() => position()[2]>68 && uxEl('viewerArea').scrollHeight-position()[0]-position()[1]<2")
+    for at_end in (True, False):
+        if not at_end:
+            page.evaluate("uxEl('viewerArea').scrollTop-=320")
+        page.evaluate("() => new Promise(done => requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))")
+        before = page.evaluate("position()")
+        page.dispatch_event("#sendText", "compositionstart")
+        for c in "打字abc":
+            page.keyboard.insert_text(c)
+            assert page.evaluate("position()") == before, (at_end,before,page.evaluate("position()"))
+        page.dispatch_event("#sendText", "compositionend")
+        page.keyboard.press("Backspace")
+        page.wait_for_timeout(220)
+        assert page.evaluate("position()") == before, (at_end,before,page.evaluate("position()"))
+        page.keyboard.press("Shift+Enter")
+        if at_end:
+            page.wait_for_function("() => uxEl('viewerArea').scrollHeight-position()[0]-position()[1]<2")
+        else:
+            assert page.evaluate("position()[0]") == before[0]
+    page.fill("#sendText", "短")
+    page.wait_for_function("() => position()[2]<50")
+    print("Stable composer typing, IME, line growth, deletion and scroll anchors OK")
+
+
+def codex_models(page, requests, panes, messages):
+    commands = []
+    def capture(route):
+        commands.append(route.request.post_data_json)
+        route.fulfill(json=dict(ok=True, open_terminal=False))
+
+    page.route("**/api/command", capture)
+    levels = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+    page.route("**/api/models?*", lambda r: r.fulfill(json=dict(
+        ok=True, tool="codex", current_model="one", current_effort="low", available_efforts=levels,
+        models=[dict(id="one", efforts=levels), dict(id="two", efforts=["medium", "high"])])))
+    page.evaluate("() => {resizeKeyboard(innerHeight);selectPane('local::%0')}")
+    page.wait_for_function("() => !waitingView && !transcriptBusy")
+    page.evaluate("openModelPop()")
+    page.tap("#modelPopEffort [data-effort=xhigh]")
+    page.wait_for_selector("#modelPop.open", state="hidden")
+    assert commands == [dict(cmd="switch_effort", args=dict(target="%0", instance="fixture-0", effort="xhigh"), node="local")], commands
+    assert page.evaluate("activeTab==='transcript' && !keypadOpen")
+    page.evaluate("openModelPop()")
+    assert page.get_attribute("#modelPopEffort [data-effort=xhigh]", "aria-pressed") == "true"
+    assert page.evaluate("""() => {
+        const seg=document.querySelector('#modelPopEffort .mp-seg');
+        return seg.scrollWidth<=seg.clientWidth && Array.from(seg.children).every(b=>b.offsetHeight>=44);
+    }""")
+    page.tap("[data-mp-idx='1']")
+    assert page.locator(".mp-pick [data-effort]").count() == 2 and len(commands) == 1
+    page.tap(".mp-pick [data-effort=high]")
+    page.wait_for_selector("#modelPop.open", state="hidden")
+    assert commands[1] == dict(cmd="switch_model", args=dict(target="%0", instance="fixture-0", model="two", effort="high"), node="local")
+    assert page.evaluate("activeTab==='transcript' && !keypadOpen")
+    assert "two · high" in page.inner_text("#modelPickTxt")
+    print("Codex effort and combined model changes stay in chat OK")
+
+
+def harness_controls(page, requests, panes, messages):
+    from ai_panel.skills import BUILTIN_COMMANDS
+    calls = []
+    menus = ["Select Model\n› 1. First\n  2. Second\nenter select · esc back"]
+
+    def capture(route):
+        calls.append(route.request.post_data_json)
+        route.fulfill(json=dict(ok=True))
+
+    models = {
+        "claude": dict(current_model="opus", current_effort="medium", available_efforts=["low", "medium", "high"],
+                       effort_mode="direct", models=[dict(id="opus")]),
+        "agy": dict(current_model="gemini-low", models=[dict(id="gemini-low"), dict(id="gemini-high"), dict(id="plain")]),
+        "agent": dict(current_model="", models=[dict(id="mini-high-fast"), dict(id="mini-low-fast"), dict(id="auto")]),
+    }
+    tools = list(models)
+    for i, tool in enumerate(tools):
+        panes[i]["tool"] = tool
+    page.evaluate("(tools)=>tools.forEach((tool,i)=>allSessionPanes.find(p=>p.pane_id==='%'+i).tool=tool)", tools)
+    page.route("**/api/command", capture)
+    page.route("**/api/tail?*", lambda r: r.fulfill(json=dict(ok=True, text=menus[0])))
+    page.route("**/api/cli_status?*", lambda r: r.fulfill(json=dict(ok=True, quick_commands=[dict(cmd="/effort")])))
+    for i, tool in enumerate(tools):
+        page.route("**/api/skills?*", lambda r: r.fulfill(json=dict(ok=True, data=dict(commands=BUILTIN_COMMANDS[tool]))))
+        page.route("**/api/models?*", lambda r: r.fulfill(json=dict(ok=True, tool=tool, **models[tool])))
+        page.evaluate("i=>selectPane('local::%'+i)", i)
+        page.wait_for_function("t=>!waitingView && !transcriptBusy && skillCache.tool===t && !!skillCache.commands.length", arg=tool)
+        initial_ui = page.evaluate("[activeTab,keypadOpen]")
+        page.evaluate("openSkillsModal('commands')")
+        page.wait_for_selector("#skillsModal.open")
+        assert page.locator("#skillsBody .skill-row").count() >= 10
+        page.fill("#skillSearch", "/effort")
+        page.locator("#skillsBody .btn-primary").first.tap()
+        page.wait_for_selector("#modelPop.open .mp-item")
+        if tool == "agent":
+            assert not page.is_visible("#modelPopEffort")
+            page.tap("[data-mp-idx='0']")
+            page.tap(".mp-pick [data-effort=high]")
+        else:
+            page.tap("#modelPopEffort [data-effort=high]")
+        page.wait_for_selector("#modelPop.open", state="hidden")
+        assert calls[-1]["args"]["instance"] == "fixture-" + str(i)
+        assert page.evaluate("[activeTab,keypadOpen]") == initial_ui, (tool, initial_ui, page.evaluate("[activeTab,keypadOpen]"))
+    assert [call["cmd"] for call in calls] == ["switch_effort", "switch_model", "switch_model"]
+    assert calls[1]["args"]["model"] == "gemini-high"
+    assert calls[2]["args"]["model"] == "mini-high-fast"
+    page.evaluate("openSkillsModal('commands')")
+    page.fill("#skillSearch", "/mcp")
+    tab = page.evaluate("activeTab")
+    page.tap("#skillsBody .btn-primary")
+    page.wait_for_function("()=>document.querySelector('.native-output')?.textContent.includes('Second')")
+    assert calls[-1]["args"]["text"] == "/mcp"
+    assert page.evaluate("activeTab") == tab
+    page.tap(".native-keys [aria-label$='down']")
+    page.wait_for_function("()=>!document.querySelector('.native-keys button').disabled")
+    assert calls[-1]["cmd"] == "send_key" and calls[-1]["args"]["key"] == "down"
+    menus[0] = "Updated view"
+    page.evaluate("document.querySelector('.native-keys [aria-label$=enter]').click()")
+    page.wait_for_function("()=>document.querySelector('.native-output').textContent==='Updated view'")
+    assert len(calls) == 5
+    page.evaluate("""() => {
+        currentPane().instance='replaced';
+        document.querySelector('.native-keys button').click();
+        uxClose();
+    }""")
+    page.wait_for_timeout(200)
+    assert len(calls) == 5
+    print("Claude, Antigravity, Cursor fast variants and guarded native interactions OK")
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         try:
+            exercise(browser.new_page(viewport=dict(width=320, height=568), is_mobile=True, has_touch=True), result_copy)
+            exercise(browser.new_page(viewport=dict(width=1280, height=840)), stable_typing)
+            phone = browser.new_page(viewport=dict(width=390, height=844), is_mobile=True, has_touch=True)
+            phone.add_init_script("const support=CSS.supports.bind(CSS);CSS.supports=(name,...args)=>name!=='field-sizing' && support(name,...args);")
+            exercise(phone, stable_typing)
+            exercise(browser.new_page(viewport=dict(width=320, height=568), is_mobile=True, has_touch=True), codex_models)
+            exercise(browser.new_page(viewport=dict(width=390, height=844), is_mobile=True, has_touch=True), harness_controls)
             exercise(browser.new_page(viewport=dict(width=390, height=844), is_mobile=True, has_touch=True), workspace)
             exercise(browser.new_page(viewport=dict(width=1280, height=840)), review)
             exercise(browser.new_page(viewport=dict(width=1280, height=840)), preferences)

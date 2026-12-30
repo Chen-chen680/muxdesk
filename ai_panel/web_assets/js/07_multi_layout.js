@@ -1049,28 +1049,7 @@ function mlMaximizeSlot(idx) {
 }
 
 function _mlAutoSizeEl(el) {
-  if (!el) return;
-  const minH = 34, maxH = 180;
-  const val = String(el.value || '');
-  if (!val) {
-    if (el._mlLastH !== minH) { el.style.height = minH + 'px'; el._mlLastH = minH; }
-    el._mlPrevLen = 0; el._mlPrevNl = 1;
-    return;
-  }
-  if (!el._mlLineH) el._mlLineH = Math.ceil(parseFloat(getComputedStyle(el).lineHeight) || 18);
-  const lineH = el._mlLineH;
-  const nlCount = val.split('\n').length;
-  const prevLen = el._mlPrevLen || 0;
-  const prevNl = el._mlPrevNl || 1;
-  const mayShrink = (val.length < prevLen || nlCount < prevNl) && (el._mlLastH || minH) > minH;
-  el._mlPrevLen = val.length; el._mlPrevNl = nlCount;
-  if (mayShrink) el.style.height = minH + 'px';
-  const minByNl = Math.min(maxH, nlCount * lineH + 16);
-  const targetH = Math.min(maxH, Math.max(minH, el.scrollHeight, minByNl));
-  if (el._mlLastH !== targetH) {
-    el.style.height = targetH + 'px';
-    el._mlLastH = targetH;
-  }
+  sizeComposerInput(el);
 }
 
 const mlSkillCache = {}; // remote_key -> { commands, skills, ts, loading }
@@ -1081,12 +1060,14 @@ function _mlBuiltinCmds(tool) {
   const base = [
     { inv: '/btw', desc: '旁路提问（不污染主上下文）', mode: 'web' },
     { inv: '/model', desc: '切换模型与思考强度', mode: 'web' },
+    { inv: '/effort', desc: '选择推理强度或模型变体', mode: 'web' },
     { inv: '/status', desc: '查看会话状态与用量', mode: 'web' },
     { inv: '/help', desc: '查看 CLI 帮助命令', mode: 'term' },
     { inv: '/skills', desc: '查看可用 Skills', mode: 'web' },
     { inv: '/clear', desc: '清空当前对话上下文', mode: 'term' },
     { inv: '/compact', desc: '压缩上下文', mode: 'term' },
   ];
+  if (!harnessControls[t]?.side) base.shift();
   if (t === 'codex') base.splice(1, 0, { inv: '/side', desc: 'Codex 旁路提问', mode: 'web' });
   if (t === 'agy' || t === 'claude') base.push({ inv: '/artifact', desc: '浏览产物与计划', mode: 'web' });
   if (t === 'claude' || t === 'codex' || t === 'agy') base.push({ inv: '/effort', desc: '调整推理强度', mode: 'web' });
@@ -1299,10 +1280,11 @@ async function mlSendFromSlot(idx) {
     const scmd = (sp === -1 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
     const sarg = sp === -1 ? '' : trimmed.slice(sp + 1).trim();
     if (scmd === '/btw' || (scmd === '/side' && p.tool === 'codex')) {
+      if (!harnessControls[p.tool]?.side) return toast('当前工具未接入旁路提问，已保留草稿',true);
       const pending = inp.value;
       if (typeof sendBtwQuestion !== 'function' && (!await loadFeature('btw') ||
           !btwTargetMatches(p, idx) || inp.value !== pending || !inp.isConnected)) return;
-      if (inp) { inp.value = ''; inp.style.height = '28px'; }
+      if (inp) { inp.value = ''; _mlAutoSizeEl(inp); }
       if (mlRuntime[idx]) { mlRuntime[idx].lastDraft = ''; mlRuntime[idx].hIdx = -1; }
       if (typeof clearComposerDraft === 'function') clearComposerDraft(p.remote_key);
       if (sarg && typeof sendBtwQuestion === 'function') {
@@ -1313,10 +1295,10 @@ async function mlSendFromSlot(idx) {
       return;
     }
   }
-  if (!curImgs.length && (trimmed === '/model' || trimmed === '/status' || trimmed === '/artifact')) {
-    if (inp) { inp.value = ''; inp.style.height = '28px'; }
+  if (!curImgs.length && ['/model','/effort','/status','/usage','/artifact','/skills','/help'].includes(trimmed)) {
+    if (inp) { inp.value = ''; mlOnInputDraft(idx, '', inp); }
     mlMaximizeSlot(idx);
-    setTimeout(() => { if (typeof handleSmartSlash === 'function') handleSmartSlash(trimmed); }, 80);
+    if (sameView(p)) handleSmartSlash(trimmed);
     return;
   }
   const readyImgs = curImgs.filter(im => im.status === 'ready' && im.path);

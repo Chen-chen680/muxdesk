@@ -80,6 +80,12 @@ function syncWsBtwPill(pane) {
   const p = pane || currentPane();
   const pill = document.getElementById('wsBtwPill');
   const tbtn = document.getElementById('btwToggleBtn');
+  const side = harnessControls[p?.tool]?.side;
+  if (tbtn) {
+    tbtn.hidden = !side;
+    tbtn.lastElementChild.textContent = side || '';
+  }
+  uxEl('menuSideQuestion').hidden = !side;
   const bs = p ? paneBtwStateMap[p.remote_key] : null;
   const isOpen = !!(bs && bs.side_open);
   if (pill) {
@@ -149,6 +155,7 @@ let btwDrawerState = {
 };
 
 function withBtw(run, pane = currentPane(), slot = -1) {
+  if (!harnessControls[pane?.tool]?.side) return toast('当前工具未接入旁路提问', true);
   if (typeof sendBtwQuestion === 'function') return run();
   return loadFeature('btw').then(ok => {
     if (ok && btwTargetMatches(pane, slot)) return run();
@@ -195,8 +202,8 @@ function handleSmartSlash(rawTxt) {
       else toast('暂无可复制内容', true);
       return true;
     }
-    // Interactive TUI overlays switch straight to Terminal tab + keypad
-    if (TERM_OVERLAY_CMDS.has(cmd)) { openNativeSlashInTerm(cmd); return true; }
+    // Keep native controls in a panel over the current conversation.
+    if (skillCache.commands.some(c=>c.cmd===cmd && c.mode==='term') || TERM_OVERLAY_CMDS.has(cmd)) { openNativeSlashInTerm(cmd); return true; }
   }
   return false;
 }
@@ -284,59 +291,27 @@ async function sendDirectCommand(txt){
   if(d&&d.ok) setTimeout(()=>{fetchPanes();refreshActiveTab();},350);
 }
 let activeSkillCat = 'all';
-function openSkillsModal(defaultTab){
-  const p=currentPane(); if(!p)return;
-  if (defaultTab === 'commands' || defaultTab === 'skills') activeSkillTab = defaultTab;
-  document.getElementById('skillsTitle').textContent=`${p.tool.toUpperCase()} 命令与 Skills (${p.node_id})`;
-  document.getElementById('skillSearch').value='';
-  document.getElementById('skTabCmd').classList.toggle('btn-active', activeSkillTab==='commands');
-  document.getElementById('skTabSk').classList.toggle('btn-active', activeSkillTab==='skills');
-  const cb = document.getElementById('skCatBar');
-  if (cb) cb.style.display = activeSkillTab === 'commands' ? 'flex' : 'none';
-  document.getElementById('skillsModal').classList.add('open');
-  renderSkillsModal();
+async function openSkillsModal(tab) {
+  const p = currentPane();
+  if (typeof showCommandList !== 'function' && !await loadFeature('harness')) return;
+  if (p && sameView(p)) showCommandList(tab);
 }
-function switchSkillTab(tab){
-  activeSkillTab=tab;
-  document.getElementById('skTabCmd').classList.toggle('btn-active',tab==='commands');
-  document.getElementById('skTabSk').classList.toggle('btn-active',tab==='skills');
-  const cb = document.getElementById('skCatBar');
-  if (cb) cb.style.display = tab === 'commands' ? 'flex' : 'none';
-  renderSkillsModal();
-}
-function setSkillCat(cat) {
-  activeSkillCat = cat || 'all';
-  document.querySelectorAll('#skCatBar .qchip').forEach(el => el.classList.toggle('active', el.dataset.skcat === activeSkillCat));
-  renderSkillsModal();
-}
-function openNativeSkillsOrHelp() {
-  const cmd = activeSkillTab === 'skills' ? '/skills' : '/help';
-  closeModals();
-  openNativeSlashInTerm(cmd);
+function runHarnessCommand(cmd) {
+  if (['/exit','/quit','/clear','/logout','/new'].includes(cmd) &&
+      !confirm(`确认在 ${currentPane()?.session} 执行 ${cmd}？`)) return;
+  const entry = skillCache.commands.find(it => it.cmd === cmd);
+  if (entry?.mode === 'web' || isBtwCmd(cmd)) {
+    if (handleSmartSlash(cmd)) return;
+  }
+  return sendDirectCommand(cmd);
 }
 function _skModeBadge(mode, cmd) {
   const c = String(cmd || '').toLowerCase();
   if (c === '/btw' || c === '/side') return '<span class="sk-mode-tag btw">旁路</span>';
   if (mode === 'web') return '<span class="sk-mode-tag web">面板</span>';
-  if (mode === 'term') return '<span class="sk-mode-tag term">终端</span>';
+  if (mode === 'term') return '<span class="sk-mode-tag term">原生菜单</span>';
   if (mode === 'send') return '<span class="sk-mode-tag send">指令</span>';
   return '';
-}
-function renderSkillsModal(){
-  const q=document.getElementById('skillSearch').value.trim().toLowerCase(), box=document.getElementById('skillsBody');
-  let list=activeSkillTab==='commands'?skillCache.commands:skillCache.skills;
-  if (activeSkillTab === 'commands' && activeSkillCat !== 'all') {
-    list = list.filter(it => (it.cat || 'workflow') === activeSkillCat);
-  }
-  const f=q?list.filter(it=>((it.cmd||it.invoke||'')+' '+(it.usage||'')+' '+(it.desc||'')).toLowerCase().includes(q)):list;
-  box.innerHTML=f.length?f.map(it=>{
-    const inv=it.cmd||it.invoke;
-    const isBtw = activeSkillTab === 'commands' && isBtwCmd(inv);
-    const badge = activeSkillTab === 'commands' ? _skModeBadge(it.mode, inv) : '';
-    const usage = (activeSkillTab === 'commands' && it.usage) ? `<span class="sk-usage">${esc(it.usage)}</span>` : '';
-    const actLbl = isBtw ? '提问' : (it.mode === 'web' ? '打开' : (it.mode === 'term' ? '终端打开' : '发送'));
-    return `<div class="skill-row"><div class="skill-main"><div><span class="skill-name">${esc(inv)}</span>${usage}${badge}${it.source?`<span class="tool-tag" style="margin-left:5px">${esc(it.source)}</span>`:''}</div><div class="skill-desc" title="${esc(it.desc)}">${esc(it.desc)}</div></div><div class="row"><button class="btn btn-sm" onclick="closeModals();insertCommand('${esc(inv)} ')">填入</button><button class="btn btn-sm btn-primary" onclick="sendDirectCommand('${esc(inv)}')">${actLbl}</button></div></div>`;
-  }).join(''):'<div class="empty" style="padding:24px">无匹配结果</div>';
 }
 function updateAutocomplete(){
   const val=document.getElementById('sendText').value, pop=document.getElementById('acPop');
@@ -347,7 +322,7 @@ function updateAutocomplete(){
     ...skillCache.skills.map(s=>({inv:s.invoke,desc:s.desc,usage:'',mode:''}))
   ].filter(it=>!q||it.inv.toLowerCase().includes(q)||it.usage.toLowerCase().includes(q)||it.desc.toLowerCase().includes(q)).slice(0,18);
   if(!all.length){pop.classList.remove('open');return;}
-  pop.innerHTML=all.map(it=>`<div class="ac-item" onclick="insertCommand('${esc(it.inv)} ')"><span class="ac-cmd">${esc(it.inv)}${it.mode?_skModeBadge(it.mode,it.inv):''}</span><span class="ac-desc">${esc(it.desc)}</span></div>`).join('');
+  pop.innerHTML=all.map(it=>`<div class="ac-item" data-invoke="${esc(it.inv)}" onclick="insertCommand(this.dataset.invoke+' ')"><span class="ac-cmd">${esc(it.inv)}${it.mode?_skModeBadge(it.mode,it.inv):''}</span><span class="ac-desc">${esc(it.desc)}</span></div>`).join('');
   pop.classList.add('open');
 }
 function closeAc(){ document.getElementById('acPop').classList.remove('open'); }
@@ -384,6 +359,9 @@ async function sendPrompt(afterDelay=false){
   closeAc();
   if (!wantQueue && !curImgs.length && /^\/(?:btw|side)(?:\s|$)/i.test(txt.trim()) && typeof sendBtwQuestion !== 'function') {
     if (!await loadFeature('btw') || !sameView(p) || ta.value !== rawTxt || viewIsLocked(p)) return;
+  }
+  if (!wantQueue && !curImgs.length && /^\/(?:btw|side)(?:\s|$)/i.test(txt) && !harnessControls[p.tool]?.side) {
+    return toast('当前工具未接入旁路提问，已保留草稿',true);
   }
   if (!wantQueue && !curImgs.length && handleSmartSlash(txt)) { pushPromptHistory(p.remote_key, txt); clearComposerDraft(p.remote_key); if (typeof clearPasteChips === 'function') clearPasteChips(p.remote_key, 'sendPasteStrip'); ta.value=''; setMdPreview(false); autoSizeComposer(); histIdx=-1; return; }
   const readyImgs = curImgs.filter(im => im.status === 'ready' && im.path);
@@ -844,7 +822,7 @@ function renderInteractivePrompt(ip, ownerKey) {
   </div>`;
   card.classList.toggle('open', canShow);
 }
-async function sendKeySeq(keys, ownerKey) {
+async function sendKeySeq(keys, ownerKey, stillOpen) {
   const p = currentPane();
   if (!p || ipBusy) return;
   const targetKey = p.remote_key;
@@ -854,7 +832,7 @@ async function sendKeySeq(keys, ownerKey) {
   ipBusy = true;
   try {
     for (let i = 0; i < keys.length; i++) {
-      if (!sameView(p) || viewIsLocked(p)) return;
+      if (!sameView(p) || viewIsLocked(p) || (stillOpen && !stillOpen())) return;
       const result=await apiCmd('send_key', {target:targetPane, instance:p.instance, key:keys[i]}, targetNode, true).catch(()=>null);
       if (!result?.ok) return toast(result?.error || '按键状态未知，请检查终端', true);
       if (i + 1 < keys.length) await new Promise(r => setTimeout(r, 70));

@@ -60,10 +60,17 @@ If you run multiple AI coding agents inside `tmux` panes, you know the pain:
 | Hybrid status detection (`running`/`waiting`/`done`/`error`/`idle`) | ✅ | ✅ | ✅ | ✅ | Optional |
 | Structured Markdown chat view (local & remote) | ✅ | ✅ | ✅ | Terminal | Terminal |
 | Live progress, thinking summary & token telemetry | ✅ | ✅ | ✅ | — | — |
-| `/model` & `/effort` control | ✅ | ✅ | ✅ | — | — |
+| Model and reasoning effort | `/model` and `/effort` | Combined picker | Listed variants | Listed variants | — |
+| In-page native menus and keys | ✅ | ✅ | ✅ | ✅ | — |
 | Skills & slash command discovery | ✅ | ✅ | ✅ | ✅ | — |
 | Artifacts / Plans / Sub-agents inspector | ✅ | ✅ | ✅ | — | — |
 | Approval / trust-prompt detection & 1-tap confirm | ✅ | ✅ | ✅ | ✅ | — |
+
+The picker can change both model and effort on Codex versions that support `/model --reasoning=<level>`. Antigravity and Cursor use exact model IDs from the node, preserving variants such as Fast. If an older node returns no models, enter the ID or open the native menu.
+
+Open the current interaction to inspect a pane without sending a command. Selecting a native option moves the cursor. Confirm separately to apply it. Closing the panel leaves the CLI state intact.
+
+Select text to copy, quote, bookmark, save to memory, or ask a side question where supported. Table copy uses tab-separated text. Formula copy uses LaTeX. Tables and display equations also offer the original Markdown.
 
 ---
 

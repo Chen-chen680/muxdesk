@@ -4,6 +4,8 @@ import os
 import re
 from typing import Any, Dict, List, Tuple
 
+from .agent_shared import harness_key
+
 BUILTIN_COMMANDS: Dict[str, List[Dict[str, str]]] = {
     "claude": [
         # Web-native views & quick controls
@@ -52,6 +54,7 @@ BUILTIN_COMMANDS: Dict[str, List[Dict[str, str]]] = {
     "codex": [
         # Web-native views & quick controls
         {"cmd": "/model", "desc": "切换模型与推理强度", "cat": "view", "mode": "web", "usage": "[model]"},
+        {"cmd": "/effort", "desc": "在面板直接调整推理强度", "cat": "view", "mode": "web", "usage": "<level>"},
         {"cmd": "/status", "desc": "查看会话状态、周额度与上下文", "cat": "view", "mode": "web"},
         {"cmd": "/usage", "desc": "查看用量与限额进度", "cat": "view", "mode": "web"},
         {"cmd": "/diff", "desc": "查看 git diff（含未跟踪文件）", "cat": "view", "mode": "web"},
@@ -143,6 +146,11 @@ BUILTIN_COMMANDS: Dict[str, List[Dict[str, str]]] = {
     "agent": [
         {"cmd": "/help", "desc": "查看帮助与可用命令", "cat": "view", "mode": "web"},
         {"cmd": "/model", "desc": "切换模型", "cat": "view", "mode": "web"},
+        {"cmd": "/effort", "desc": "查看当前可用的模型强度变体", "cat": "view", "mode": "web"},
+        {"cmd": "/status", "desc": "会话状态与模型信息", "cat": "view", "mode": "web"},
+        {"cmd": "/skills", "desc": "查看全局与项目 Skills", "cat": "view", "mode": "web"},
+        {"cmd": "/copy", "desc": "复制最新终端输出", "cat": "view", "mode": "web"},
+        {"cmd": "/mcp", "desc": "查看 MCP 服务器", "cat": "overlay", "mode": "term"},
         {"cmd": "/diff", "desc": "查看当前 Git 改动", "cat": "view", "mode": "web"},
         {"cmd": "/export", "desc": "导出交接摘要 Markdown", "cat": "view", "mode": "web"},
         {"cmd": "/btw", "desc": "补充旁路说明/提问（不打断主任务）", "cat": "workflow", "mode": "send", "usage": "<question>"},
@@ -246,7 +254,7 @@ def _scan_command_md_dir(root_dir: str, source: str) -> List[Dict[str, str]]:
 def discover_tools_and_skills(tool: str = "", cwd: str = "") -> Dict[str, Any]:
     """Return built-in commands and installed skills for one or all AI CLIs."""
     home = os.path.expanduser("~")
-    t = (tool or "").strip().lower()
+    t = harness_key(tool)
     targets = [t] if t in BUILTIN_COMMANDS else list(BUILTIN_COMMANDS.keys())
 
     result: Dict[str, Any] = {}

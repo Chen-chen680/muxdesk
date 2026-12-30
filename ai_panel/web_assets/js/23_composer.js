@@ -5,20 +5,42 @@ sendTa.addEventListener('compositionend', () => {
   autoSizeComposer();
   updateAutocomplete();
 });
+// Never collapse a live input to measure it. Even a synchronous reset clamps the
+// adjacent scroll port before the final height is applied, moving messages on each key.
+let composerMeasure;
+function sizeComposerInput(el) {
+  if (!el || window.CSS?.supports('field-sizing', 'content')) return;
+  if (!el.value) {
+    if (el.style.height) el.style.removeProperty('height');
+    return;
+  }
+  if (!el.clientWidth) return;
+  if (!composerMeasure) {
+    composerMeasure = document.createElement('textarea');
+    composerMeasure.tabIndex = -1;
+    composerMeasure.setAttribute('aria-hidden', 'true');
+    composerMeasure.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;inset:0 auto auto 0;height:0;min-height:0;overflow:hidden;resize:none;border:0';
+    document.body.appendChild(composerMeasure);
+  }
+  const css = getComputedStyle(el);
+  const mirror = composerMeasure;
+  mirror.style.width = el.clientWidth + 'px';
+  for (const prop of ['fontFamily','fontSize','fontWeight','lineHeight','letterSpacing','padding',
+                      'tabSize','whiteSpace','wordBreak','overflowWrap']) {
+    mirror.style[prop] = css[prop];
+  }
+  mirror.value = el.value;
+  const height = mirror.scrollHeight + el.offsetHeight - el.clientHeight;
+  mirror.value = '';
+  const px = Math.min(parseFloat(css.maxHeight) || Infinity, Math.max(parseFloat(css.minHeight) || 0, height)) + 'px';
+  if (el.style.height !== px) el.style.height = px;
+}
+
 function autoSizeComposer() {
   if (!sendTa) return;
   if (typeof memSuggestInput !== 'undefined' && memSuggestInput && sendTa.value !== memSuggestInput) clearMemSuggestions();
-  const isMob = window.matchMedia && window.matchMedia('(max-width: 860px)').matches;
-  const minH = 44, maxH = isMob ? 120 : 160;
-  if (isMob && window.CSS?.supports('field-sizing', 'content')) {
-    sendTa.style.removeProperty('height');
-  } else {
-    sendTa.style.height = minH + 'px';
-    if (sendTa.value) {
-      const height = sendTa.scrollHeight;
-      if (height > minH) sendTa.style.height = Math.min(height + 2, maxH) + 'px';
-    }
-  }
+  const isMob = isMobileUI();
+  sizeComposerInput(sendTa);
   const mdHl = document.getElementById('sendMdHl');
   if (mdHl && typeof syncInlineMdBackdrop === 'function') {
     if (mdPreviewOn || !sendTa.value.trim() || (isMob && (sendTa.isComposing || sendTa.value.length > 4000))) {

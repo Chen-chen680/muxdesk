@@ -153,6 +153,7 @@ BUILTIN_CMDS = {
     ],
     "codex": [
         {"cmd": "/model", "desc": "切换模型与推理强度", "cat": "view", "mode": "web", "usage": "[model]"},
+        {"cmd": "/effort", "desc": "在面板直接调整推理强度", "cat": "view", "mode": "web", "usage": "<level>"},
         {"cmd": "/status", "desc": "查看会话状态、周额度与上下文", "cat": "view", "mode": "web"},
         {"cmd": "/usage", "desc": "查看用量与限额进度", "cat": "view", "mode": "web"},
         {"cmd": "/diff", "desc": "查看 git diff（含未跟踪文件）", "cat": "view", "mode": "web"},
@@ -239,6 +240,11 @@ BUILTIN_CMDS = {
     "agent": [
         {"cmd": "/help", "desc": "查看帮助与可用命令", "cat": "view", "mode": "web"},
         {"cmd": "/model", "desc": "切换模型", "cat": "view", "mode": "web"},
+        {"cmd": "/effort", "desc": "查看当前可用的模型强度变体", "cat": "view", "mode": "web"},
+        {"cmd": "/status", "desc": "会话状态与模型信息", "cat": "view", "mode": "web"},
+        {"cmd": "/skills", "desc": "查看全局与项目 Skills", "cat": "view", "mode": "web"},
+        {"cmd": "/copy", "desc": "复制最新终端输出", "cat": "view", "mode": "web"},
+        {"cmd": "/mcp", "desc": "查看 MCP 服务器", "cat": "overlay", "mode": "term"},
         {"cmd": "/diff", "desc": "查看当前 Git 改动", "cat": "view", "mode": "web"},
         {"cmd": "/export", "desc": "导出交接摘要 Markdown", "cat": "view", "mode": "web"},
         {"cmd": "/btw", "desc": "补充旁路说明/提问（不打断主任务）", "cat": "workflow", "mode": "send", "usage": "<question>"},
@@ -299,6 +305,10 @@ def inject_input(run, target, text, enter=True):
             return False, "unknown: send-keys Enter failed: {}".format(err.strip())
     return True, "ok"
 
+
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+
+
 # name -> (command aliases, process hints, structured conversation support)
 CLI_PROFILES = {
     "claude": (("claude", "claude.exe", "claude-go", "ducc"), ("claude-code/bin/claude",), True),
@@ -306,6 +316,113 @@ CLI_PROFILES = {
     "agy": (("agy",), ("antigravity-cli/agy",), True),
     "agent": (("cursor-agent", "agent"), ("cursor-agent/versions/",), False),
 }
+
+
+# Both the browser and standalone agent use these routes. A variant is a real
+# model ID from the CLI, never a guessed suffix or an index into a terminal menu.
+HARNESS_CONTROLS = {
+    "claude": {"name": "Claude Code", "effort": "direct", "side": "/btw"},
+    "codex": {"name": "Codex", "effort": "reasoning", "side": "/side"},
+    "agy": {"name": "Antigravity", "effort": "model_suffix", "side": "/btw"},
+    "agent": {"name": "Cursor Agent", "effort": "model_suffix", "side": ""},
+}
+
+
+def harness_key(tool):
+    key = (tool or "").strip().lower()
+    return next((name for name, spec in CLI_PROFILES.items() if key in spec[0]), key)
+
+
+def valid_model_id(value):
+    import re
+    mid = str(value or "").strip()
+    if not mid:
+        return False, "请输入模型名称"
+    if not re.fullmatch(r"[A-Za-z0-9_.\-/: \u4e00-\u9fff\u3000-\u303f\uff00-\uffef]{1,80}", mid):
+        return False, "模型名称包含非法字符"
+    return True, mid
+
+
+def model_command(tool, cmd, args, catalog):
+    """Resolve a single CLI command. Only variant lookups require model discovery."""
+    mode = HARNESS_CONTROLS.get(harness_key(tool), {}).get("effort")
+    text = "/model"
+    if cmd == "switch_model":
+        valid, mid = valid_model_id(args.get("model"))
+        if not valid:
+            return False, mid
+        if mode == "reasoning" and (" " in mid or mid.startswith("-")):
+            return False, "请输入有效的 Codex 模型 ID"
+        text += " " + mid
+        if "effort" not in args:
+            return True, text
+        if mode != "reasoning":
+            return False, "请从列表中选择模型变体，或单独设置强度"
+    elif cmd != "switch_effort":
+        return False, "不支持的模型操作"
+    level = str(args.get("effort") or "").strip().lower()
+    if mode == "reasoning" and level in EFFORT_LEVELS:
+        return True, text + " --reasoning=" + level
+    if mode == "direct" and level in ("low", "medium", "high", "xhigh", "max"):
+        return True, "/effort " + level
+    if mode == "model_suffix" and level in ("minimal",) + EFFORT_LEVELS:
+        data = catalog()
+        _, variants = model_variants(data.get("current_model") or "", data.get("models") or [])
+        valid, mid = valid_model_id(variants.get(level))
+        if valid:
+            return True, "/model " + mid
+        return False, "该模型未提供此档位，请在模型面板选择可用变体"
+    return False, "当前工具不支持该推理强度"
+
+
+def live_codex_choice(tail):
+    """The rollout describes the last turn, while a model change happens between turns."""
+    import re
+    for line in reversed((tail or "").splitlines()[-16:]):
+        match = re.match(r"^\s*• Model changed to ([\w./:-]+) ([a-z]+)(?: for this session only)?\s*$", line)
+        if match and match.group(2) in EFFORT_LEVELS:
+            return match.groups()
+    return None
+
+
+_cursor_models = (0, [])
+
+
+def cursor_models(run):
+    """Cursor prints one slug - label per line, surrounded by a header and usage tips."""
+    import re
+    global _cursor_models
+    until, cached = _cursor_models
+    if time.monotonic() < until:
+        return cached
+    rc, output, _ = run(["cursor-agent", "--list-models"], timeout=6)
+    if rc == 127:
+        rc, output, _ = run(["agent", "--list-models"], timeout=6)
+    parsed = []
+    if not rc:
+        for line in output.splitlines():
+            match = re.fullmatch(r"([a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,79}) - (.{1,160})", line.strip())
+            if match:
+                parsed.append(match.groups())
+    _cursor_models = (time.monotonic() + (300 if parsed else 15), parsed)
+    return parsed
+
+
+def model_variants(current, models):
+    """Only offer levels found in the same family, preserving flags such as -fast."""
+    import re
+    def split(mid):
+        match = re.fullmatch(r"(.+)-(minimal|low|medium|high|xhigh|max|ultra)(-fast)?", mid.lower())
+        if not match:
+            return mid.lower(), ""
+        return match.group(1) + (match.group(3) or ""), match.group(2)
+    family, level = split(current)
+    variants = {}
+    for model in models:
+        base, effort = split(model["id"])
+        if effort and base == family:
+            variants[effort] = model["id"]
+    return level, {key: variants[key] for key in ("minimal",) + EFFORT_LEVELS if key in variants}
 
 
 def identify_cli(command, title, processes):
@@ -538,6 +655,7 @@ def detect_tool(root_pid, current_cmd, title, procs, children):
 
 
 def discover_skills(tool="", cwd=""):
+    tool = harness_key(tool)
     home = os.path.expanduser("~")
     fm_re = re.compile(r"^---\s*\n(.*?)\n---", re.DOTALL)
     def scan_dir(path, prefix, src):
@@ -571,10 +689,13 @@ def discover_skills(tool="", cwd=""):
             if cwd: sk += scan_dir(os.path.join(cwd, ".claude", "skills"), "/", "project")
         elif t == "codex":
             sk += scan_dir(os.path.join(home, ".codex", "skills"), "$", "global")
+            if cwd: sk += scan_dir(os.path.join(cwd, ".codex", "skills"), "$", "project")
         elif t == "agy":
             sk += scan_dir(os.path.join(home, ".gemini", "config", "skills"), "/", "global")
+            if cwd: sk += scan_dir(os.path.join(cwd, ".gemini", "skills"), "/", "project")
         elif t == "agent":
             sk += scan_dir(os.path.join(home, ".cursor", "skills"), "/", "global")
+            if cwd: sk += scan_dir(os.path.join(cwd, ".cursor", "skills"), "/", "project")
         out[t] = {"commands": list(BUILTIN_CMDS.get(t, [])), "skills": sk, "skill_count": len(sk)}
     if tool and tool in out:
         return {"ok": True, "tool": tool, "data": out[tool]}
@@ -2418,7 +2539,7 @@ class RemoteAgent:
             return {"ok": rc == 0, "message": "sent key " + k, "error": err.strip()}
 
         if cmd == "tool_info":
-            t = str(args.get("tool", "")).strip().lower()
+            t = harness_key(str(args.get("tool", "")))
             target_t = str(args.get("target", "")).strip()
             cwd_t = str(args.get("cwd", "")).strip()
             pane_pid_t = 0
@@ -2895,7 +3016,7 @@ class RemoteAgent:
             return {"ok": True, "path": target, "name": raw_name, "message": "已创建目录: " + raw_name}
 
         if cmd == "models":
-            t = str(args.get("tool", "")).strip().lower()
+            t = harness_key(str(args.get("tool", "")))
             target_q = str(args.get("target", "")).strip()
             cwd_q = str(args.get("cwd", "")).strip()
             pane_pid_q = 0
@@ -2925,11 +3046,14 @@ class RemoteAgent:
             if cur_model.startswith("<") or cur_model.lower() in ("unknown", "none", "null"):
                 cur_model = ""
             cur_effort = raw_meta_model.split(" · ")[1] if " · " in raw_meta_model else ""
-            if not cur_model and resolved_pid_m:
+            if resolved_pid_m and (not cur_model or t == "codex"):
                 rc_m0, raw_m0, _ = run_cmd(["tmux", "capture-pane", "-p", "-t", resolved_pid_m, "-S", "-10"])
                 if rc_m0 == 0 and raw_m0:
                     mm0 = re.search(r"(?:模型|model)\s*[:：]\s*([^|\n(（]{1,64})", ANSI_RE.sub("", raw_m0), re.IGNORECASE)
-                    if mm0 and not mm0.group(1).strip().startswith("<"):
+                    live = live_codex_choice(raw_m0) if t == "codex" else None
+                    if live:
+                        cur_model, cur_effort = live
+                    elif not cur_model and mm0 and not mm0.group(1).strip().startswith("<"):
                         cur_model = mm0.group(1).strip()
             if t == "codex":
                 try:
@@ -3001,10 +3125,11 @@ class RemoteAgent:
                             add_m(mv, mv, "近期使用模型")
             if cur_model:
                 add_m(cur_model, cur_model, "当前会话模型")
-            avail_eff, eff_mode = [], "interactive"
+            avail_eff, eff_mode = [], HARNESS_CONTROLS.get(t, {}).get("effort", "interactive")
             if t == "claude":
                 avail_eff, eff_mode = ["low", "medium", "high", "xhigh", "max"], "direct"
             elif t == "codex":
+                eff_mode = "reasoning"
                 for mm in models:
                     if cur_model and mm["id"].lower() == cur_model.lower() and mm.get("efforts"):
                         avail_eff = list(mm["efforts"])
@@ -3021,24 +3146,16 @@ class RemoteAgent:
                                 add_m(mid.strip(), lbl.strip(), "agy 官方模型")
                 if cur_model:
                     add_m(cur_model, cur_model, "当前会话模型")
-                base_p = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", cur_model, flags=re.IGNORECASE)
-                found_e = []
-                if base_p:
-                    for mm in models:
-                        me = re.match(r"^" + re.escape(base_p) + r"-(low|medium|high|xhigh|max)$", mm["id"], re.IGNORECASE)
-                        if me and me.group(1).lower() not in found_e:
-                            found_e.append(me.group(1).lower())
-                e_ord = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
-                found_e.sort(key=lambda x: e_ord.get(x, 9))
-                avail_eff, eff_mode = (found_e or ["low", "medium", "high", "xhigh"]), "model_suffix"
-                if not cur_effort and cur_model:
-                    ms = re.search(r"-(low|medium|high|xhigh|max)$", cur_model, re.IGNORECASE)
-                    if ms:
-                        cur_effort = ms.group(1).lower()
-            return {"ok": True, "tool": t, "current_model": cur_model, "current_effort": cur_effort, "available_efforts": avail_eff, "effort_mode": eff_mode, "models": models, "note": "点击模型发送 /model <模型名>；Claude 直发 /effort，Codex 打开 /model 菜单选档位。"}
+            elif t == "agent":
+                for mid, label in cursor_models(run_cmd):
+                    add_m(mid, label)
+            if eff_mode == "model_suffix":
+                cur_effort, variants = model_variants(cur_model, models)
+                avail_eff = list(variants)
+            return {"ok": True, "tool": t, "current_model": cur_model, "current_effort": cur_effort, "available_efforts": avail_eff, "effort_mode": eff_mode, "models": models, "note": "点击模型发送 /model <模型名>；Claude 直发 /effort，Codex 使用 /model --reasoning=<档位> 直接切换。"}
 
         if cmd == "cli_status":
-            t = str(args.get("tool", "")).strip().lower()
+            t = harness_key(str(args.get("tool", "")))
             target_q = str(args.get("target", "")).strip()
             cwd_q = str(args.get("cwd", "")).strip()
             pane_pid_q, pane_st, sess, resolved_pid = 0, "idle", "", target_q
@@ -3129,24 +3246,8 @@ class RemoteAgent:
                 "quick_commands": qcmds.get(t, [{"cmd": "/help", "desc": "帮助"}]),
             }
 
-        if cmd == "switch_model":
+        if cmd in ("switch_model", "switch_effort"):
             target_q = str(args.get("target", "")).strip()
-            mid = str(args.get("model", "")).strip()
-            if not mid or not re.match(r"^[A-Za-z0-9_.\-/: \u4e00-\u9fff\u3000-\u303f\uff00-\uffef]{1,80}$", mid):
-                return {"ok": False, "error": "模型名称无效"}
-            cmd_txt = "/model " + mid
-            rc1, _, err1 = run_cmd(["tmux", "send-keys", "-t", target_q, "-l", "--", cmd_txt])
-            time.sleep(0.08)
-            rc2, _, err2 = run_cmd(["tmux", "send-keys", "-t", target_q, "Enter"])
-            ok = (rc1 == 0 and rc2 == 0)
-            return {"ok": ok, "model": mid, "cmd": cmd_txt, "message": "已发送: " + cmd_txt if ok else "", "error": "" if ok else (err2 or err1)}
-
-        if cmd == "switch_effort":
-            target_q = str(args.get("target", "")).strip()
-            eff = str(args.get("effort", "")).strip().lower()
-            allowed_eff = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
-            if eff not in allowed_eff:
-                return {"ok": False, "error": "不支持的 effort 档位: " + eff}
             tool_q = ""
             for p in list_tmux_panes():
                 if p["pane_id"] == target_q or p["session"] == target_q:
@@ -3155,43 +3256,16 @@ class RemoteAgent:
                         sr = self.state.get(target_q)
                         tool_q = str((sr or {}).get("tool") or p.get("current_command") or "").lower()
                     break
-            open_term = False
-            if tool_q == "claude":
-                cmd_txt = "/effort " + eff
-                msg_ok = "已发送: " + cmd_txt
-            elif tool_q == "agy":
-                cwd_q = ""
-                pane_pid_q = 0
-                for p in list_tmux_panes():
-                    if p["pane_id"] == target_q:
-                        cwd_q, pane_pid_q = p["cwd"], int(p.get("pane_pid") or 0)
-                        break
-                tr_q = read_remote_transcript("agy", cwd_q, limit=5, pane_pid=pane_pid_q)
-                cur_m = str((tr_q.get("meta") or {}).get("model") or "").split(" · ")[0]
-                base_m = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", cur_m, flags=re.IGNORECASE)
-                cand_m = "{}-{}".format(base_m, eff) if base_m else ""
-                known = set()
-                rc_m, out_m, _ = run_cmd(["agy", "models"], timeout=10.0)
-                if rc_m == 0 and out_m:
-                    for ln in out_m.splitlines():
-                        if "\t" in ln:
-                            known.add(ln.split("\t", 1)[0].strip().lower())
-                if cand_m and (cand_m.lower() in known or not known):
-                    cmd_txt = "/model " + cand_m
-                    msg_ok = "已切换 agy 思考强度: " + cmd_txt
-                else:
-                    cmd_txt = "/model"
-                    open_term = True
-                    msg_ok = "已打开 agy /model 菜单，请选择 " + eff
-            else:
-                cmd_txt = "/model"
-                open_term = True
-                msg_ok = "已打开 /model 菜单，请选择 " + eff
-            rc1, _, err1 = run_cmd(["tmux", "send-keys", "-t", target_q, "-l", "--", cmd_txt])
-            time.sleep(0.08)
-            rc2, _, err2 = run_cmd(["tmux", "send-keys", "-t", target_q, "Enter"])
-            ok = (rc1 == 0 and rc2 == 0)
-            return {"ok": ok, "effort": eff, "cmd": cmd_txt, "open_terminal": open_term, "message": msg_ok if ok else "", "error": "" if ok else (err2 or err1)}
+            valid, text = model_command(tool_q, cmd, args, lambda: self._execute("models", {
+                "tool": tool_q, "target": target_q,
+            }))
+            if not valid:
+                return {"ok": False, "error": text, "not_sent": True}
+            result = self._deliver(target_q, dict(args, text=text, enter=True), False)
+            key = "model" if cmd == "switch_model" else "effort"
+            result[key] = args[key]
+            return dict(result, cmd=text, open_terminal=False,
+                        message="已发送: " + text if result.get("ok") else "")
 
         if cmd == "read_image":
             meta = self.exec_command("read_file", args)

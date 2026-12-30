@@ -70,18 +70,20 @@ window.addEventListener('pageshow', scheduleMobileViewport);
   // Width may reflow the text a frame before visualViewport reports a
   // different height. A scroll caused by that reflow is not a user swipe.
   let height = 0, width = 0, follow = false;
+  // A real line wrap should follow only if the last message was already in view.
+  const atBottom = () => v.scrollHeight - v.scrollTop - v.clientHeight < 3;
   v.addEventListener('scroll', () => {
-    if (isMobileUI() && v.clientHeight === height && v.clientWidth === width) follow = isViewerNearBottom();
+    if (v.clientHeight === height && v.clientWidth === width) follow = atBottom();
   }, {passive:true});
   new ResizeObserver(() => {
     const next = v.clientHeight, nextWidth = v.clientWidth;
-    if (isMobileUI() && height && next && (height !== next || width !== nextWidth) && follow &&
+    if (height && next && (height !== next || width !== nextWidth) && follow &&
         ['transcript','tail'].includes(activeTab) && document.getElementById('autoScroll').checked) {
       v.scrollTop = v.scrollHeight;
     }
     height = next;
     width = nextWidth;
-    follow = !!next && isViewerNearBottom();
+    follow = !!next && atBottom();
   }).observe(v);
 })();
 
@@ -359,7 +361,7 @@ function openMobQuickSheet() {
     ['全屏编辑',()=>uxOpen('edit'),'M9 4H4v5m11 11h5v-5M6 18l1-4L18 3l3 3-11 11Z'],
     ['发送预览',()=>uxOpen('preview'),'M2 12q10-16 20 0-10 16-20 0ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0'],
     ['草稿箱',()=>uxOpen('drafts'),'M3 13l3-9h12l3 9v7H3ZM3 13h6l1 3h4l1-3h6'],
-    ['旁路提问',()=>openBtwModal(),'M6 3v18M6 17C6 9 17 15 17 6m-4 1 4-4 4 4'],
+    ...(harnessControls[p.tool]?.side ? [['旁路提问',()=>openBtwModal(),'M6 3v18M6 17C6 9 17 15 17 6m-4 1 4-4 4 4']] : []),
     ['快捷命令',()=>openSkillsModal(),'m5 6 6 6-6 6m8 0h6'],
     ['发送设置',()=>uxOpen('settings'),'M3 7h3m5 0h10M3 17h10m5 0h3M6 5h5v4H6ZM13 15h5v4h-5Z']
   ]);
@@ -370,9 +372,11 @@ function openMobQuickSheet() {
     uxEl('whenIdle').checked=i===2;
     changeSendMode(uxEl(i===1?'queueSend':'whenIdle'));
   }]),active);
-  const cmds=['/status','/diff','/model','/btw','/memory','/compact','/skills','/help'];
-  if (['agy','claude'].includes(p.tool)) cmds.push('/artifact');
-  section('常用命令',cmds.map(cmd=>[cmd,()=>runMobQuickCmd(cmd)]));
+  const profile=harnessControls[p.tool];
+  const commands=new Set(skillCache.commands.map(it=>it.cmd));
+  const cmds=['/status','/diff','/model','/skills','/help',profile?.side,'/artifact','/mcp','/compact']
+    .filter(cmd=>cmd && (!commands.size ? !['/mcp','/artifact'].includes(cmd) : commands.has(cmd)));
+  section((profile?.name || p.tool)+' 常用命令',cmds.map(cmd=>[cmd,()=>runMobQuickCmd(cmd)]));
   if (activeTab==='tail') {
   const keys = [
     { k: 'C-c', lbl: 'Ctrl+C', act: 'cancel' },
@@ -402,10 +406,10 @@ async function runMobQuickCmd(cmd) {
   if (cmd === '/status') { openStatusModal(); return; }
   if (cmd === '/diff') { switchTab('git_diff'); return; }
   if (cmd === '/model') { toggleModelPop(); return; }
-  if (cmd === '/btw') { openBtwModal(); return; }
+  if (isBtwCmd(cmd)) { openBtwModal(p,cmd); return; }
   if (cmd === '/memory') { openRightPanel('memory'); return; }
   if (cmd === '/image') { pickImageFiles(); return; }
-  if (cmd === '/skills') { openSkillsModal(); return; }
+  if (cmd === '/skills') { openSkillsModal('skills'); return; }
   if (cmd === '/artifact') { openArtifactBrowser(); return; }
   await sendDirectCommand(cmd);
 }

@@ -1093,6 +1093,67 @@ class TestAnsiSkillsHub(unittest.TestCase):
             store.close()
             tmpdir.cleanup()
 
+    def test_harness_model_routes_and_catalogs(self):
+        from ai_panel import agent_shared as shared, cli_control, skills
+        from scripts import ai_panel_agent as agent
+
+        self.assertEqual(set(shared.HARNESS_CONTROLS), set(shared.CLI_PROFILES))
+        self.assertEqual(shared.HARNESS_CONTROLS, agent.HARNESS_CONTROLS)
+        for tool in shared.CLI_PROFILES:
+            self.assertIn("/effort", [c["cmd"] for c in skills.BUILTIN_COMMANDS[tool]])
+        for module in (shared, agent):
+            run = mock.Mock(return_value=(0, "Available models\nmini-high-fast - Fast\nmini-low - Low\nTip: example\n", ""))
+            with mock.patch.object(module, "_cursor_models", (0, [])):
+                self.assertEqual(module.cursor_models(run), [("mini-high-fast", "Fast"), ("mini-low", "Low")])
+                module.cursor_models(run)
+                run.assert_called_once_with(["cursor-agent", "--list-models"], timeout=6)
+            def variants():
+                return {"current_model": "mini-low-fast", "models": [
+                    {"id": "mini-high-fast"}, {"id": "mini-medium"}, {"id": "other-max"}]}
+            for tool in ("agy", "agent", "cursor-agent"):
+                self.assertEqual(module.model_command(tool, "switch_effort", {"effort": "high"}, variants),
+                                 (True, "/model mini-high-fast"))
+                for level in ("medium", "max"):
+                    self.assertFalse(module.model_command(tool, "switch_effort", {"effort": level}, variants)[0])
+            for tool in ("ducc", "claude"):
+                self.assertEqual(module.model_command(tool, "switch_effort", {"effort": "high"}, None),
+                                 (True, "/effort high"))
+                self.assertFalse(module.model_command(tool, "switch_effort", {"effort": "ultra"}, None)[0])
+        with mock.patch.object(cli_control, "_read_codex_rollout_stats", return_value={"effort": "low"}):
+            tail = "• Model changed to sample-model high for this session only\n› "
+            cat = cli_control.get_models_catalog("codex", pane_tail=tail)
+            self.assertEqual((cat["current_model"], cat["current_effort"]), ("sample-model", "high"))
+
+    def test_remote_codex_effort_without_native_picker(self):
+        from ai_panel.web_sessions import _remote_model_command
+        from scripts import ai_panel_agent as agent
+
+        app = mock.Mock()
+        pane = {"tool": "codex", "pane_id": "%7", "instance": "current"}
+        app.hub.remote_pane.return_value = pane
+        deliver = app.router.commands.remote_send
+        deliver.return_value = {"ok": True}
+        args = {"target": "%7", "instance": "current", "effort": "xhigh"}
+        res = _remote_model_command(app, "node", "switch_effort", args, "tester")
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["open_terminal"])
+        deliver.assert_called_once_with("node", {"target": "%7", "instance": "current",
+                                                 "text": "/model --reasoning=xhigh", "enter": True}, "web:tester")
+        for bad in (dict(args, instance="old"), dict(args, effort="hi;who")):
+            self.assertFalse(_remote_model_command(app, "node", "switch_effort", bad, "tester")["ok"])
+        self.assertEqual(deliver.call_count, 1)
+        app.hub.call_node.assert_not_called()
+
+        ra = agent.RemoteAgent("http://127.0.0.1:8455", "tok", "node")
+        ra.state["%7"] = pane
+        with mock.patch.object(agent, "list_tmux_panes", return_value=[pane]), \
+                mock.patch.object(ra, "_deliver", return_value={"ok": True}) as send:
+            self.assertFalse(ra.exec_command("switch_effort", args)["open_terminal"])
+            res = ra.exec_command("switch_model", dict(args, model="gpt-6.2-sol"))
+            self.assertTrue(res["ok"])
+            self.assertEqual(send.call_args[0][1]["text"], "/model gpt-6.2-sol --reasoning=xhigh")
+            self.assertEqual(send.call_count, 2)
+
     def test_cli_control_models_status_and_switch_model(self):
         from ai_panel import cli_control
 
@@ -1136,8 +1197,15 @@ class TestAnsiSkillsHub(unittest.TestCase):
             self.assertFalse(cli_control.validate_effort("turbo;rm")[0])
             with mock.patch("ai_panel.tmux_ctl.send_text_safe", return_value=(True, "ok")) as ms2:
                 ef_cx = router.execute("switch_effort", {"target": "%7", "effort": "xhigh"})
-                self.assertTrue(ef_cx["ok"] and ef_cx["open_terminal"])
-                ms2.assert_called_with("%7", "/model", enter=True)
+                self.assertTrue(ef_cx["ok"])
+                self.assertFalse(ef_cx["open_terminal"])
+                ms2.assert_called_once_with("%7", "/model --reasoning=xhigh", enter=True)
+                combo = {"target": "%7", "model": "gpt-6.2-sol", "effort": "High"}
+                self.assertTrue(router.execute("switch_model", combo)["ok"])
+                ms2.assert_called_with("%7", "/model gpt-6.2-sol --reasoning=high", enter=True)
+                self.assertFalse(router.execute("switch_model", dict(combo, effort="wrong"))["ok"])
+                self.assertFalse(router.execute("switch_model", dict(combo, model="--speed"))["ok"])
+                self.assertEqual(ms2.call_count, 2)
 
             store.upsert_pane({
                 "pane_id": "%8", "session": "ctest", "window_index": 0, "pane_index": 0,
@@ -3451,7 +3519,10 @@ class TestAnsiSkillsHub(unittest.TestCase):
         # Ensure kb-open composer no longer adds bogus safe-area-inset-bottom gap
         self.assertIn("body.kb-open .composer {\n      padding-bottom: 8px;\n    }", APP_HTML)
         # Ensure mobile textarea autoSize matches 44px button height
-        self.assertIn("const minH = 44, maxH = isMob ? 120 : 160;", APP_HTML)
+        self.assertIn("height: 44px; min-height: 44px; max-height: 112px", APP_HTML)
+        self.assertIn("field-sizing: content", APP_HTML)
+        self.assertIn("sizeComposerInput(sendTa)", APP_HTML)
+        self.assertNotIn("sendTa.style.height = minH", APP_HTML)
 
     def test_v0314_memory_modal_theme_and_ux(self):
         from ai_panel.web_static import APP_HTML
@@ -4224,10 +4295,10 @@ class TestAnsiSkillsHub(unittest.TestCase):
     def test_v0320_multi_pane_scroll_opt(self):
         from ai_panel import web_static
 
-        # 1) Multi-pane messages drop content-visibility thrashing while single-pane keeps it
+        # Both active transcripts need actual heights when a draft changes the viewport.
         ml_msg_blk = web_static.APP_CSS.split(".ml-msg {", 1)[1].split("}", 1)[0]
         self.assertNotIn("content-visibility: auto", ml_msg_blk)
-        self.assertIn("content-visibility: auto", web_static.APP_CSS.split(".msg-card {", 1)[1].split("}", 1)[0])
+        self.assertIn("#transcriptBox > .msg-card { content-visibility: visible; }", web_static.APP_CSS)
         self.assertIn("will-change: scroll-position", web_static.APP_CSS)
         self.assertIn(".ml-body.is-scrolling > .ml-msg", web_static.APP_CSS)
 
@@ -4252,14 +4323,15 @@ class TestAnsiSkillsHub(unittest.TestCase):
         self.assertNotIn("transition:", tile_blk)
         self.assertIn("body.ml-resizing .ml-msg-acts", web_static.APP_CSS)
 
-        # 2) rAF-batched inline MD preview, cached lineHeight autosize, targeted slot swap,
+        # 2) rAF-batched inline MD preview, shared offscreen autosize, targeted slot swap,
         #    cross-slot HTML cache & SWR transcript cache, cached splitter hostRect
         for marker in (
             "_mdPreviewRafMap",
             "_mlTranscriptCache",
             "_mlHydrateSlotFromCache",
             "_mlRebuildSingleTile",
-            "el._mlLineH",
+            "sizeComposerInput(el);",
+            "mirror.scrollHeight",
             "if (mkSig === prevKeys[k]) continue;",
             "const hostRect = host.getBoundingClientRect();",
             "{ passive: true }",

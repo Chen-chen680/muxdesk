@@ -171,6 +171,7 @@ function uxMessage(btn,mode) {
     stop();
   },{passive:true});
   box.addEventListener('touchcancel',stop);
+  document.addEventListener('selectionchange',()=>{ if (start && !getSelection()?.isCollapsed) stop(); });
 })();
 document.addEventListener('keydown',e=>{
   if (e.key==='Escape' && document.body.classList.contains('ux-focus') && !document.querySelector('.modal-bg.open')) uxFocus(false);

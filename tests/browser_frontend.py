@@ -161,6 +161,13 @@ def workspace(page, requests, panes, messages):
     keys = "_mlActiveLayout().slots.map(s => s.key)"
     assert page.evaluate(keys) == ["local::%2", "local::%1"]
     assert requests[layout] == 1 and not requests[btw]
+    page.fill("#mlInput_1", "first\nsecond\nthird")
+    height = page.locator("#mlInput_1").evaluate("el => el.offsetHeight")
+    assert height > 60
+    page.keyboard.press("Backspace")
+    assert page.locator("#mlInput_1").evaluate("el => el.offsetHeight") == height
+    page.fill("#mlInput_1", "")
+    assert page.locator("#mlInput_1").evaluate("el => el.offsetHeight") < height
     page.reload()
     page.wait_for_selector("#mlTile_1")
     assert requests[layout] == 2 and page.evaluate(keys) == ["local::%2", "local::%1"]

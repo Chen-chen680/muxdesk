@@ -25,6 +25,10 @@ def inject_input(run, target, text, enter=True):
             return False, "unknown: send-keys Enter failed: {}".format(err.strip())
     return True, "ok"
 
+
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+
+
 # name -> (command aliases, process hints, structured conversation support)
 CLI_PROFILES = {
     "claude": (("claude", "claude.exe", "claude-go", "ducc"), ("claude-code/bin/claude",), True),
@@ -32,6 +36,113 @@ CLI_PROFILES = {
     "agy": (("agy",), ("antigravity-cli/agy",), True),
     "agent": (("cursor-agent", "agent"), ("cursor-agent/versions/",), False),
 }
+
+
+# Both the browser and standalone agent use these routes. A variant is a real
+# model ID from the CLI, never a guessed suffix or an index into a terminal menu.
+HARNESS_CONTROLS = {
+    "claude": {"name": "Claude Code", "effort": "direct", "side": "/btw"},
+    "codex": {"name": "Codex", "effort": "reasoning", "side": "/side"},
+    "agy": {"name": "Antigravity", "effort": "model_suffix", "side": "/btw"},
+    "agent": {"name": "Cursor Agent", "effort": "model_suffix", "side": ""},
+}
+
+
+def harness_key(tool):
+    key = (tool or "").strip().lower()
+    return next((name for name, spec in CLI_PROFILES.items() if key in spec[0]), key)
+
+
+def valid_model_id(value):
+    import re
+    mid = str(value or "").strip()
+    if not mid:
+        return False, "请输入模型名称"
+    if not re.fullmatch(r"[A-Za-z0-9_.\-/: \u4e00-\u9fff\u3000-\u303f\uff00-\uffef]{1,80}", mid):
+        return False, "模型名称包含非法字符"
+    return True, mid
+
+
+def model_command(tool, cmd, args, catalog):
+    """Resolve a single CLI command. Only variant lookups require model discovery."""
+    mode = HARNESS_CONTROLS.get(harness_key(tool), {}).get("effort")
+    text = "/model"
+    if cmd == "switch_model":
+        valid, mid = valid_model_id(args.get("model"))
+        if not valid:
+            return False, mid
+        if mode == "reasoning" and (" " in mid or mid.startswith("-")):
+            return False, "请输入有效的 Codex 模型 ID"
+        text += " " + mid
+        if "effort" not in args:
+            return True, text
+        if mode != "reasoning":
+            return False, "请从列表中选择模型变体，或单独设置强度"
+    elif cmd != "switch_effort":
+        return False, "不支持的模型操作"
+    level = str(args.get("effort") or "").strip().lower()
+    if mode == "reasoning" and level in EFFORT_LEVELS:
+        return True, text + " --reasoning=" + level
+    if mode == "direct" and level in ("low", "medium", "high", "xhigh", "max"):
+        return True, "/effort " + level
+    if mode == "model_suffix" and level in ("minimal",) + EFFORT_LEVELS:
+        data = catalog()
+        _, variants = model_variants(data.get("current_model") or "", data.get("models") or [])
+        valid, mid = valid_model_id(variants.get(level))
+        if valid:
+            return True, "/model " + mid
+        return False, "该模型未提供此档位，请在模型面板选择可用变体"
+    return False, "当前工具不支持该推理强度"
+
+
+def live_codex_choice(tail):
+    """The rollout describes the last turn, while a model change happens between turns."""
+    import re
+    for line in reversed((tail or "").splitlines()[-16:]):
+        match = re.match(r"^\s*• Model changed to ([\w./:-]+) ([a-z]+)(?: for this session only)?\s*$", line)
+        if match and match.group(2) in EFFORT_LEVELS:
+            return match.groups()
+    return None
+
+
+_cursor_models = (0, [])
+
+
+def cursor_models(run):
+    """Cursor prints one slug - label per line, surrounded by a header and usage tips."""
+    import re
+    global _cursor_models
+    until, cached = _cursor_models
+    if time.monotonic() < until:
+        return cached
+    rc, output, _ = run(["cursor-agent", "--list-models"], timeout=6)
+    if rc == 127:
+        rc, output, _ = run(["agent", "--list-models"], timeout=6)
+    parsed = []
+    if not rc:
+        for line in output.splitlines():
+            match = re.fullmatch(r"([a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,79}) - (.{1,160})", line.strip())
+            if match:
+                parsed.append(match.groups())
+    _cursor_models = (time.monotonic() + (300 if parsed else 15), parsed)
+    return parsed
+
+
+def model_variants(current, models):
+    """Only offer levels found in the same family, preserving flags such as -fast."""
+    import re
+    def split(mid):
+        match = re.fullmatch(r"(.+)-(minimal|low|medium|high|xhigh|max|ultra)(-fast)?", mid.lower())
+        if not match:
+            return mid.lower(), ""
+        return match.group(1) + (match.group(3) or ""), match.group(2)
+    family, level = split(current)
+    variants = {}
+    for model in models:
+        base, effort = split(model["id"])
+        if effort and base == family:
+            variants[effort] = model["id"]
+    return level, {key: variants[key] for key in ("minimal",) + EFFORT_LEVELS if key in variants}
 
 
 def identify_cli(command, title, processes):

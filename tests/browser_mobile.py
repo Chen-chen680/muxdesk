@@ -276,7 +276,9 @@ def exercise(page, scenario=None):
         };
         sampleReading();
     }""")
+    page.focus("#sendText")
     for i in range(8):
+        page.keyboard.insert_text("写")
         if i == 1:
             live_status["interactive_prompt"] = dict(title="Review", options=[dict(num=1, label="Confirm")])
         if i == 2:
@@ -290,6 +292,7 @@ def exercise(page, scenario=None):
         page.evaluate("() => new Promise(done => requestAnimationFrame(done))")
     frames = page.evaluate("cancelAnimationFrame(readingFrame); readingFrames")
     assert frames and all(connected and abs(dy) <= 2 for connected, dy in frames), frames[-4:]
+    assert page.input_value("#sendText").endswith("写" * 8)
     assert "新回复" in page.locator("#jumpBottomBtn").inner_text()
     before = requests["/api/transcript"]
     tap("#jumpBottomBtn")

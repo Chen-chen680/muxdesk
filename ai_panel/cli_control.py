@@ -13,6 +13,10 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import transcript
+from .agent_shared import (
+    EFFORT_LEVELS, HARNESS_CONTROLS, cursor_models, harness_key, live_codex_choice,
+    model_variants, valid_model_id,
+)
 
 _AGY_MODELS_CACHE: Dict[str, Any] = {"ts": 0.0, "models": []}
 
@@ -46,9 +50,6 @@ def _list_agy_official_models(ttl_sec: float = 300.0) -> List[Dict[str, str]]:
         _AGY_MODELS_CACHE["ts"] = now
         _AGY_MODELS_CACHE["models"] = parsed
     return list(_AGY_MODELS_CACHE["models"])
-
-_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9_.\-/: \u4e00-\u9fff\u3000-\u303f\uff00-\uffef]{1,80}$")
-_ALLOWED_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
 QUICK_NATIVE_COMMANDS: Dict[str, List[Dict[str, str]]] = {
     "claude": [
@@ -493,7 +494,7 @@ def _read_agy_stats(cwd: str, pane_pid: int = 0) -> Dict[str, Any]:
 
 def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0, pane_tail: str = "") -> Dict[str, Any]:
     home = os.path.expanduser("~")
-    t = (tool or "").strip().lower()
+    t = harness_key(tool)
     models: List[Dict[str, Any]] = []
     seen = set()
     current_model = ""
@@ -515,6 +516,9 @@ def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0, pane_tail: s
         stats = _read_codex_rollout_stats(cwd)
         current_model = stats.get("model", "")
         current_effort = stats.get("effort", "")
+        live = live_codex_choice(pane_tail)
+        if live:
+            current_model, current_effort = live
         mc = _safe_load_json(os.path.join(home, ".codex", "models_cache.json"))
         if isinstance(mc, dict) and isinstance(mc.get("models"), list):
             for item in mc["models"]:
@@ -648,12 +652,17 @@ def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0, pane_tail: s
                     except OSError:
                         continue
 
+    elif t == "agent":
+        from .tmux_ctl import _run
+        current_model = parse_live_pane_model(pane_tail)
+        for mid, label in cursor_models(_run):
+            add_model(mid, label)
+
     # Compute available reasoning effort levels for the active tool / model.
     available_efforts: List[str] = []
-    effort_mode = "interactive"  # 'direct' | 'model_suffix' | 'interactive'
+    effort_mode = HARNESS_CONTROLS.get(t, {}).get("effort", "interactive")
     if t == "claude":
         available_efforts = ["low", "medium", "high", "xhigh", "max"]
-        effort_mode = "direct"
     elif t == "codex":
         for m in models:
             if current_model and m["id"].lower() == current_model.lower() and m.get("efforts"):
@@ -661,26 +670,9 @@ def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0, pane_tail: s
                 break
         if not available_efforts:
             available_efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
-        effort_mode = "interactive"
-    elif t == "agy":
-        # Derive efforts available as model ID variants sharing the same base prefix.
-        base_prefix = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", current_model, flags=re.IGNORECASE)
-        found_eff: List[str] = []
-        if base_prefix:
-            for m in models:
-                mm = re.match(r"^" + re.escape(base_prefix) + r"-(low|medium|high|xhigh|max)$", m["id"], re.IGNORECASE)
-                if mm:
-                    lv = mm.group(1).lower()
-                    if lv not in found_eff:
-                        found_eff.append(lv)
-        if not current_effort and current_model:
-            ms = re.search(r"-(low|medium|high|xhigh|max)$", current_model, re.IGNORECASE)
-            if ms:
-                current_effort = ms.group(1).lower()
-        eff_order = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
-        found_eff.sort(key=lambda x: eff_order.get(x, 9))
-        available_efforts = found_eff if found_eff else ["low", "medium", "high", "xhigh"]
-        effort_mode = "model_suffix"
+    elif effort_mode == "model_suffix":
+        current_effort, variants = model_variants(current_model, models)
+        available_efforts = list(variants)
 
     return {
         "ok": True,
@@ -690,7 +682,7 @@ def get_models_catalog(tool: str, cwd: str = "", pane_pid: int = 0, pane_tail: s
         "available_efforts": available_efforts,
         "effort_mode": effort_mode,
         "models": models,
-        "note": "点击模型向会话发送 /model <模型名>；Claude 支持直发 /effort <档位>，Codex 通过原生 /model 菜单切换推理强度。",
+        "note": "点击模型向会话发送 /model <模型名>；Claude 支持直发 /effort <档位>，Codex 使用 /model --reasoning=<档位> 直接切换推理强度。",
     }
 
 
@@ -703,7 +695,7 @@ def get_cli_status(
     status_since: float = 0.0,
     pane_tail: str = "",
 ) -> Dict[str, Any]:
-    t = (tool or "").strip().lower()
+    t = harness_key(tool)
     if t == "codex":
         stats = _read_codex_rollout_stats(cwd)
     elif t == "claude":
@@ -716,6 +708,11 @@ def get_cli_status(
         weekly_stats = None
     if t != "agy":
         weekly_stats = None
+    live = live_codex_choice(pane_tail) if t == "codex" else None
+    if live:
+        stats = dict(stats, model=live[0], effort=live[1])
+    elif t == "agent":
+        stats = dict(stats, model=parse_live_pane_model(pane_tail))
     quotas: List[Dict[str, Any]] = list(stats.get("quotas") or [])
     ctx_pct = float(stats.get("context_used_pct") or 0.0)
     ctx_detail = ""
@@ -750,16 +747,11 @@ def get_cli_status(
 
 
 def validate_model_id(model_id: str) -> Tuple[bool, str]:
-    mid = (model_id or "").strip()
-    if not mid:
-        return False, "请输入模型名称"
-    if not _MODEL_ID_RE.match(mid):
-        return False, "模型名称包含非法字符"
-    return True, mid
+    return valid_model_id(model_id)
 
 
 def validate_effort(effort: str) -> Tuple[bool, str]:
     eff = (effort or "").strip().lower()
-    if eff not in _ALLOWED_EFFORTS:
-        return False, "不支持的 effort 档位: {}（可选: {}）".format(eff, ", ".join(_ALLOWED_EFFORTS))
+    if eff not in EFFORT_LEVELS:
+        return False, "不支持的 effort 档位: {}（可选: {}）".format(eff, ", ".join(EFFORT_LEVELS))
     return True, eff

@@ -8,6 +8,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import cli_control, detector, fs_browser, git_view, skills, tmux_ctl, tool_inspector, transcript
+from .agent_shared import model_command
 from .ansi_html import ansi_to_html
 from .config import which_tool
 from .notifier import Notifier, should_notify_transition
@@ -1011,88 +1012,29 @@ class CommandRouter:
         )
 
     def _cmd_switch_model(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
-        target = str(args.get("target", "")).strip()
-        model_raw = str(args.get("model", "")).strip()
-        ok_m, model_id = cli_control.validate_model_id(model_raw)
-        if not ok_m:
-            return {"ok": False, "error": model_id}
-        pane = self._resolve_pane(target)
-        if not pane:
-            return {"ok": False, "error": "pane not found: {}".format(target)}
-        if self._is_blocked(pane["session"]):
-            return {"ok": False, "error": "session is blocked: {}".format(pane["session"])}
-        cmd_text = "/model {}".format(model_id)
-        error = self.commands.check(pane)
-        if error:
-            return {"ok": False, "error": error}
-        ok, msg = self.commands._send(pane, cmd_text, enter=True)
-        self.store.add_event(
-            kind="model",
-            session=pane["session"],
-            pane_id=pane["pane_id"],
-            tool=pane["tool"],
-            old_status=pane["status"],
-            new_status=pane["status"],
-            source=source,
-            message="switch_model({}) -> {}".format(model_id, "ok" if ok else msg),
-        )
-        return {"ok": ok, "model": model_id, "cmd": cmd_text, "message": "已发送: {}".format(cmd_text) if ok else "", "error": "" if ok else msg}
+        return self._change_model("switch_model", args, source)
 
     def _cmd_switch_effort(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
+        return self._change_model("switch_effort", args, source)
+
+    def _change_model(self, cmd, args, source):
         target = str(args.get("target", "")).strip()
-        eff_raw = str(args.get("effort", "")).strip().lower()
-        ok_e, eff = cli_control.validate_effort(eff_raw)
-        if not ok_e:
-            return {"ok": False, "error": eff}
         pane = self._resolve_pane(target)
         if not pane:
-            return {"ok": False, "error": "pane not found: {}".format(target)}
+            return {"ok": False, "error": "pane not found: " + target}
         if self._is_blocked(pane["session"]):
-            return {"ok": False, "error": "session is blocked: {}".format(pane["session"])}
-
-        tool = str(pane.get("tool") or "").strip().lower()
-        open_terminal = False
-        if tool == "claude":
-            cmd_text = "/effort {}".format(eff)
-            hint_msg = "已发送: {}".format(cmd_text)
-        elif tool == "agy":
-            cat = cli_control.get_models_catalog("agy", cwd=str(pane.get("cwd") or ""), pane_pid=int(pane.get("pane_pid") or 0))
-            cur_m = str(cat.get("current_model") or "")
-            base_m = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", cur_m, flags=re.IGNORECASE)
-            cand_m = "{}-{}".format(base_m, eff) if base_m else ""
-            known_ids = {str(m.get("id") or "").lower(): str(m.get("id") or "") for m in (cat.get("models") or [])}
-            if cand_m and cand_m.lower() in known_ids:
-                cmd_text = "/model {}".format(known_ids[cand_m.lower()])
-                hint_msg = "已切换 agy 模型/强度: {}".format(cmd_text)
-            else:
-                cmd_text = "/model"
-                open_terminal = True
-                hint_msg = "已打开 agy /model 菜单，请选择 {} 档位变体".format(eff)
-        else:
-            # Codex stores effort selection inside the interactive /model picker (step 2).
-            cmd_text = "/model"
-            open_terminal = True
-            hint_msg = "已打开 {} 原生 /model 菜单，选中模型回车后选择 {}".format(tool or "CLI", eff)
-
+            return {"ok": False, "error": "session is blocked: " + pane["session"]}
         error = self.commands.check(pane)
         if error:
             return {"ok": False, "error": error}
-        ok, msg = self.commands._send(pane, cmd_text, enter=True)
-        self.store.add_event(
-            kind="effort",
-            session=pane["session"],
-            pane_id=pane["pane_id"],
-            tool=pane["tool"],
-            old_status=pane["status"],
-            new_status=pane["status"],
-            source=source,
-            message="switch_effort({}) via '{}' -> {}".format(eff, cmd_text, "ok" if ok else msg),
-        )
-        return {
-            "ok": ok,
-            "effort": eff,
-            "cmd": cmd_text,
-            "open_terminal": open_terminal,
-            "message": hint_msg if ok else "",
-            "error": "" if ok else msg,
-        }
+        valid, text = model_command(pane["tool"], cmd, args,
+                                    lambda: self._cmd_models({"target": pane["pane_id"]}, source))
+        if not valid:
+            return {"ok": False, "error": text, "not_sent": True}
+        ok, msg = self.commands._send(pane, text, enter=True)
+        key = "model" if cmd == "switch_model" else "effort"
+        self.store.add_event(kind=key, session=pane["session"], pane_id=pane["pane_id"],
+                             tool=pane["tool"], old_status=pane["status"], new_status=pane["status"],
+                             source=source, message="{} via '{}' -> {}".format(cmd, text, "ok" if ok else msg))
+        return {"ok": ok, key: str(args[key]).strip(), "cmd": text, "open_terminal": False,
+                "message": "已发送: " + text if ok else "", "error": "" if ok else msg}

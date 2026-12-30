@@ -5,6 +5,8 @@ import re
 import time
 from typing import Any, Dict, List
 
+from .agent_shared import model_command
+
 
 _ALLOWED_WEB_COMMANDS = {
     "send",
@@ -231,6 +233,26 @@ def approve_current(app, user, node, args):
     return result
 
 
+def _remote_model_command(app, node, cmd, args, user):
+    pane = app.hub.remote_pane(node, args.get("target"))
+    if not pane or (args.get("instance") and pane.get("instance") != args["instance"]):
+        return {"ok": False, "error": "目标会话已变化，请刷新", "not_sent": True}
+    # Use the checked delivery path, including with older agents whose effort
+    # handler only opens a picker. Never infer the model list from the Hub host.
+    tool = pane.get("tool", "")
+    valid, text = model_command(tool, cmd, args, lambda: app.hub.call_node(node, "models", {
+        "tool": tool, "target": pane["pane_id"], "cwd": pane.get("cwd", ""),
+    }))
+    if not valid:
+        return {"ok": False, "error": text, "not_sent": True}
+    result = app.router.commands.remote_send(node, {
+        "target": pane["pane_id"], "instance": pane.get("instance"), "text": text, "enter": True,
+    }, "web:" + user)
+    if result.get("ok"):
+        return dict(result, cmd=text, open_terminal=False, message="已发送: " + text)
+    return result
+
+
 def command(self, app, user):
     data = self._read_json()
     if not isinstance(data, dict):
@@ -259,6 +281,8 @@ def command(self, app, user):
             return
         if cmd == "send":
             res = app.router.commands.remote_send(node_id, args, "web:" + user)
+        elif cmd in ("switch_model", "switch_effort"):
+            res = _remote_model_command(app, node_id, cmd, args, user)
         else:
             res = app.hub.call_node(node_id, cmd, args)
     else:

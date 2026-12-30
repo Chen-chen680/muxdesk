@@ -1,14 +1,16 @@
 async function showUsage() {
   const p = currentPane(); if (!p) return;
-  document.getElementById('statusModalTitle').textContent = `用量 · ${p.session} (${p.tool.toUpperCase()})`;
+  document.getElementById('statusModalTitle').textContent = `${harnessControls[p.tool]?.name || p.tool} · ${p.session}`;
   const body = document.getElementById('statusModalBody');
   body.innerHTML = '<div style="color:var(--muted);padding:12px">读取中...</div>';
   document.getElementById('statusModal').classList.add('open');
   const d = await apiGet(`/api/cli_status?node=${encodeURIComponent(p.node_id)}&tool=${encodeURIComponent(p.tool)}&target=${encodeURIComponent(p.pane_id)}&cwd=${encodeURIComponent(p.cwd||'')}`);
-  if (p.remote_key !== selectedKey) return;
+  if (!sameView(p)) return;
   if (!d || !d.ok) { body.innerHTML = `<div class="empty">${esc((d&&d.error)||'读取失败')}</div>`; return; }
   const lt = d.last_tokens || {}, tt = d.total_tokens || {};
-  const modelLabel = d.model ? (d.model + (d.effort ? ` · ${d.effort}` : '')) : '未知';
+  const choice = recentModelChoice(p);
+  const model = choice?.model || d.model, effort = choice?.effort || (!choice && d.effort);
+  const modelLabel = model ? model + (effort ? ' · '+effort : '') : '未检测到';
   const quotas = Array.isArray(d.quotas) ? d.quotas : [];
   const ws = d.weekly_stats || null;
   let quotaHtml = '';
@@ -50,20 +52,21 @@ async function showUsage() {
   const totHtml = (tt.total || tt.input || tt.output)
     ? `<div class="stat-box"><div class="k">累计 Token</div><div class="v">${fmtTok(tt.total || ((tt.input||0)+(tt.output||0)))}</div><div style="font-size:11px;color:var(--muted);margin-top:2px">入 ${fmtTok(tt.input)} · 出 ${fmtTok(tt.output)}${tt.cache?` · 缓 ${fmtTok(tt.cache)}`:''}</div></div>`
     : '';
-  const qBtns = (d.quick_commands || []).map(c => {
-    let act = `openNativeSlashInTerm('${esc(c.cmd)}')`;
-    if (c.cmd === '/diff') act = "closeModals();switchTab('git_diff')";
-    else if (c.cmd === '/artifact') act = "closeModals();openArtifactBrowser()";
-    else if (c.cmd === '/skills') act = "closeModals();openSkillsModal('skills')";
-    return `<button class="btn btn-sm" title="${esc(c.desc)}" onclick="${act}">${esc(c.cmd)}</button>`;
-  }).join('');
   body.innerHTML = `${quotaHtml}<div class="stat-grid">
       <div class="stat-box"><div class="k">状态</div><div class="v">${esc(STATE_LABEL[d.pane_status||p.status]||p.status)}</div><div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(p.node_id)} · ${esc(p.tool)}</div></div>
-      <div class="stat-box"><div class="k">模型</div><div class="v" style="font-size:12.5px">${esc(modelLabel)}</div><div style="margin-top:6px"><button class="btn btn-sm" onclick="openModelModal()">切换</button></div></div>
-      <div class="stat-box"><div class="k">最近 Token</div><div class="v">${fmtTok(lt.input)} / ${fmtTok(lt.output)}</div><div style="font-size:11px;color:var(--muted);margin-top:2px">入 / 出${lt.cache?` · 缓 ${fmtTok(lt.cache)}`:''}</div></div>
+      <div class="stat-box"><div class="k">模型</div><div class="v" style="font-size:12.5px">${esc(modelLabel)}</div><div style="margin-top:6px"><button class="btn btn-sm" onclick="closeModals();openModelModal()">切换</button></div></div>
+      ${Object.keys(lt).length ? `<div class="stat-box"><div class="k">最近 Token</div><div class="v">${fmtTok(lt.input)} / ${fmtTok(lt.output)}</div><div style="font-size:11px;color:var(--muted);margin-top:2px">入 / 出${lt.cache?` · 缓 ${fmtTok(lt.cache)}`:''}</div></div>` : ''}
       ${totHtml}${ctxHtml}
     </div>
     <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;word-break:break-all">${esc(d.cwd||p.cwd||'-')}${d.source_file?` · ${esc(d.source_file)}`:''}</div>
-    <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px">终端快捷命令</div>
-    <div class="row" style="flex-wrap:wrap;gap:6px">${qBtns}</div>`;
+    <div class="harness-actions"></div>`;
+  const actions = body.querySelector('.harness-actions');
+  uxBtn(actions,'全部命令',()=>{ if (sameView(p)) { closeModals();openSkillsModal('commands'); } });
+  const covered = new Set(['/model','/status','/usage','/context','/credits','/quota','/cost']);
+  for (const c of d.quick_commands || []) {
+    if (covered.has(c.cmd)) continue;
+    covered.add(c.cmd);
+    const b=uxBtn(actions,c.cmd,()=>{ if (sameView(p)) runHarnessCommand(c.cmd); });
+    b.title=c.desc || '';
+  }
 }

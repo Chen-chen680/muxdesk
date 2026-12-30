@@ -193,6 +193,8 @@ class WebConsoleServer:
         # Shared SSE snapshot cache + condition variable so state changes push immediately.
         self._sse_lock = threading.Lock()
         self._sse_cond = threading.Condition(self._sse_lock)
+        self.review_lock = threading.Lock()
+        self.reviewed = {}
         self._sse_version = 0
         self._recent_signatures = {}
         router.on_hook = self.notify_state_change
@@ -1140,6 +1142,10 @@ class WebConsoleServer:
                         return
                     allowed_keys = ("theme", "font_fam", "font_size", "md_bar", "prompts_open", "pinned_keys", "sort_mode", "prompt_templates")
                     clean = {k: data[k] for k in allowed_keys if k in data}
+                    if data.get("density") in ("compact", "normal", "roomy"):
+                        clean["density"] = data["density"]
+                    if isinstance(data.get("pane_settings"), dict):
+                        clean["pane_settings"] = web_sessions.pane_preferences(data["pane_settings"])
                     if "prompt_templates" in clean:
                         raw_pt = clean["prompt_templates"]
                         if isinstance(raw_pt, list):
@@ -1157,7 +1163,7 @@ class WebConsoleServer:
                             del clean["prompt_templates"]
                     if "sort_mode" in clean:
                         sm = str(clean["sort_mode"] or "").strip()
-                        if sm in ("smart", "name", "recent", "node"):
+                        if sm in ("smart", "name", "recent", "node", "project", "custom"):
                             clean["sort_mode"] = sm
                         else:
                             del clean["sort_mode"]

@@ -168,11 +168,12 @@ function closeMobSheet(id) {
 }
 function _closeTopMobLayer() {
   const sheet = document.querySelector('.mob-sheet-bg.open');
-  const modal = Array.from(document.querySelectorAll('.modal-bg.open')).pop();
+  const modal = document.querySelector('#uxDialog.open') || Array.from(document.querySelectorAll('.modal-bg.open')).pop();
   if (sheet) closeMobSheet(sheet.id);
   else if (modal) modal.classList.remove('open');
   else if (document.querySelector('#modelPop.open')) closeModelPop();
   else if (rightPanelOpen) closeRightPanel();
+  else if (document.body.classList.contains('ux-focus')) uxFocus(false);
   else if (!detailHidden()) mobileBackToList();
   else return false;
   return true;
@@ -249,10 +250,8 @@ function mobNavGo(target) {
 async function approveFromCard(nodeId, paneId, decision, ev) {
   if (ev) ev.stopPropagation();
   haptic(14);
-  const res = await apiCmd('approve', { target: paneId, decision }, nodeId || 'local');
-  if (res && res.ok) toast(decision === 'y' ? '已允许执行' : '已拒绝执行');
-  else toast((res && res.error) || '操作失败', true);
-  setTimeout(fetchPanes, 350);
+  const pane=allSessionPanes.find(x=>x.node_id===nodeId && x.pane_id===paneId);
+  return requestApproval(pane,decision);
 }
 
 function bindMobCardLongPress(el, rk) {
@@ -293,8 +292,7 @@ function openMobCardSheet(rk) {
   const pinned = isPanePinned(rk);
   const acts = [];
   if (p.status === 'waiting_input' && !p.stale) {
-    acts.push(`<button type="button" class="mob-act-btn ok" onclick="closeMobSheet('mobCardSheet');approveFromCard('${esc(p.node_id)}','${esc(p.pane_id)}','y')">✓ 允许执行</button>`);
-    acts.push(`<button type="button" class="mob-act-btn danger" onclick="closeMobSheet('mobCardSheet');approveFromCard('${esc(p.node_id)}','${esc(p.pane_id)}','n')">✗ 拒绝执行</button>`);
+    acts.push(`<button type="button" class="mob-act-btn ok" onclick="closeMobSheet('mobCardSheet');approveFromCard('${esc(p.node_id)}','${esc(p.pane_id)}')">核对请求</button>`);
   }
   acts.push(`<button type="button" class="mob-act-btn" onclick="mobCardAct('pin')">${pinned ? '★ 取消置顶' : '☆ 置顶会话'}</button>`);
   if (p.node_id === 'local') {
@@ -326,21 +324,34 @@ function openMobQuickSheet() {
   haptic(8);
   const body = document.getElementById('mobQuickSheetBody');
   if (!body) return;
-  const cmds = [
-    { cmd: '/status', sub: '状态用量' },
-    { cmd: '/diff', sub: '代码改动' },
-    { cmd: '/model', sub: '切换模型' },
-    { cmd: '/btw', sub: '旁路提问' },
-    { cmd: '/memory', sub: '长期记忆' },
-    { cmd: '/image', sub: '上传图片' },
-    { cmd: '/compact', sub: '压缩上下文' },
-    { cmd: '/skills', sub: '命令列表' },
-    { cmd: '/help', sub: '查看帮助' },
-  ];
-  if (p.tool === 'agy' || p.tool === 'claude') cmds.splice(6, 0, { cmd: '/artifact', sub: '产物/Plans' });
-  const cmdBtns = cmds.map(c =>
-    `<button type="button" class="mob-act-btn mono" onclick="runMobQuickCmd('${c.cmd}')"><span>${c.cmd}</span><span class="sub">${c.sub}</span></button>`
-  ).join('');
+  body.replaceChildren();
+  const section=(title, actions)=>{
+    uxAdd(body,'div',title,'mob-sec-lbl');
+    const grid=uxAdd(body,'div','','mob-grid');
+    for(const [label,run] of actions) uxBtn(grid,label,()=>{
+      closeMobSheet('mobQuickSheet');
+      if (sameView(p)) run();
+    },'mob-act-btn');
+  };
+  section('添加上下文',[
+    ['上传图片',pickImageFiles],['文件引用',()=>uxOpen('files')],['引用消息',()=>uxOpen('messages')],
+    ['项目记忆',()=>uxOpen('memory')],['我的收藏',()=>uxOpen('favorites')],['提示词模板',()=>uxOpen('templates')]
+  ]);
+  section('编辑与发送',[
+    ['全屏编辑',()=>uxOpen('edit')],['发送预览',()=>uxOpen('preview')],['草稿箱',()=>uxOpen('drafts')],
+    ['旁路提问',()=>openBtwModal()],['快捷命令',()=>openSkillsModal()],['发送设置',()=>uxOpen('settings')]
+  ]);
+  const modes=['直接发送','暂存草稿','空闲时发送'];
+  const active=uxEl('queueSend').checked ? 1 : uxEl('whenIdle').checked ? 2 : 0;
+  section('发送方式',modes.map((label,i)=>[(active===i?'✓ ':'')+label,()=>{
+    uxEl('queueSend').checked=i===1;
+    uxEl('whenIdle').checked=i===2;
+    changeSendMode(uxEl(i===1?'queueSend':'whenIdle'));
+  }]));
+  const cmds=['/status','/diff','/model','/btw','/memory','/compact','/skills','/help'];
+  if (['agy','claude'].includes(p.tool)) cmds.push('/artifact');
+  section('常用命令',cmds.map(cmd=>[cmd,()=>runMobQuickCmd(cmd)]));
+  if (activeTab==='tail') {
   const keys = [
     { k: 'C-c', lbl: 'Ctrl+C', act: 'cancel' },
     { k: 'esc', lbl: 'Esc' },
@@ -350,15 +361,15 @@ function openMobQuickSheet() {
     { k: 'down', lbl: '↓' },
     { k: 'left', lbl: '←' },
     { k: 'right', lbl: '→' },
-    { k: 'y', lbl: 'y (允许)', act: 'y' },
-    { k: 'n', lbl: 'n (拒绝)', act: 'n' },
     { k: 'space', lbl: 'Space' },
     { k: 'pgdn', lbl: 'PgDn' },
   ];
   const keyBtns = keys.map(it =>
     `<button type="button" class="mob-act-btn mono${it.act==='cancel'||it.act==='n'?' danger':(it.act==='y'?' ok':'')}" onclick="runMobQuickKey('${it.k}','${it.act||''}')">${it.lbl}</button>`
   ).join('');
-  body.innerHTML = `<div><div class="mob-sec-lbl">常用指令</div><div class="mob-grid">${cmdBtns}</div></div><div><div class="mob-sec-lbl">终端按键</div><div class="mob-grid cols-4">${keyBtns}</div></div>`;
+    uxAdd(body,'div','终端按键','mob-sec-lbl');
+    uxAdd(body,'div','','mob-grid cols-4').innerHTML=keyBtns;
+  }
   openMobSheet('mobQuickSheet');
 }
 async function runMobQuickCmd(cmd) {
@@ -403,9 +414,11 @@ function openMobMoreSheet() {
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');openFavModal()">收藏</button>`,
   ];
   const ops = [
-    `<button type="button" class="mob-act-btn ok" onclick="closeMobSheet('mobMoreSheet');sendApprove('y')">✓ 批准 (y)</button>`,
-    `<button type="button" class="mob-act-btn danger" onclick="closeMobSheet('mobMoreSheet');sendApprove('n')">✗ 拒绝 (n)</button>`,
-    `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');sendCancel()">中断 Ctrl+C</button>`,
+    `<button class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');uxFocus()">专注阅读</button>`,
+    `<button class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');uxOpen('organize')">会话管理</button>`,
+    `<button class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');openInboxModal()">待处理中心</button>`,
+    `<button class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');uxOpen('settings')">外观与发送</button>`,
+    p.status==='running' ? `<button class="mob-act-btn danger" onclick="closeMobSheet('mobMoreSheet');sendCancel()">中断任务</button>` : '',
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');openNewModal()">新建会话</button>`,
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');toggleKeypad()">终端键盘</button>`,
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');openArtifactBrowser()">产物 /artifact</button>`,

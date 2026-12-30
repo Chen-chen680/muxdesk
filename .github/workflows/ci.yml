@@ -40,7 +40,7 @@ jobs:
             node --check "$f"
           done
           python3 -c '
-          s = open("ai_panel/web_assets/styles.css", encoding="utf-8").read()
+          from ai_panel.web_static import APP_CSS as s
           assert s.count("{") == s.count("}"), (s.count("{"), s.count("}"))
           print("CSS BRACES OK:", s.count("{"))
           '
@@ -61,6 +61,7 @@ jobs:
           PYTHONPATH=. python tests/browser_smoke.py
           PYTHONPATH=. python tests/browser_mobile.py
           PYTHONPATH=.:tests python tests/browser_frontend.py
+          PYTHONPATH=.:tests python tests/browser_experience.py
           command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
           python scripts/bench_capture.py --rounds 5
           python scripts/bench_memory.py

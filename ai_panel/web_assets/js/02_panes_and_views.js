@@ -10,7 +10,11 @@ async function apiCmd(cmd, args, nodeOverride, silent) {
       ['send','send_key','approve','cancel'].includes(cmd)) {
     const error = '会话尚未确认，请更新后重试';
     if (!silent) toast(error,true);
-    return {ok:false,error};
+    return {ok:false,error,not_sent:true};
+  }
+  if (cmd === 'approve' && !args?.approval) {
+    const dest=allSessionPanes.find(x=>x.node_id===node && x.pane_id===args.target);
+    return requestApproval(dest,args.decision);
   }
   if (cmd === 'send' && args && !args.instance) {
     const dest = allSessionPanes.find(x => x.node_id === node && x.pane_id === args.target);
@@ -370,11 +374,14 @@ function _saveReadPosMap() {
 }
 function markCurrentTranscriptRead() {
   if (!selectedKey || lastTranscriptMsgCount <= 0 || detailHidden()) return;
+  const pane = currentPane();
+  if (!pane || pane.stale || lastTranscriptKey !== selectedKey || document.hidden) return;
   const prev = readPosMap[selectedKey] || {};
   const nextSig = (lastTranscriptTailInfo && lastTranscriptTailInfo.sig) || '';
   const nextTot = lastTranscriptTotalCount || lastTranscriptMsgCount;
-  if (prev.msgCount !== lastTranscriptMsgCount || prev.totalCount !== nextTot || (nextSig && prev.lastMsgSig !== nextSig)) {
+  if (prev.instance !== pane.instance || prev.msgCount !== lastTranscriptMsgCount || prev.totalCount !== nextTot || (nextSig && prev.lastMsgSig !== nextSig)) {
     readPosMap[selectedKey] = {
+      instance: pane.instance,
       msgCount: lastTranscriptMsgCount,
       totalCount: nextTot,
       mid: lastTranscriptTailInfo?.mid,
@@ -384,6 +391,7 @@ function markCurrentTranscriptRead() {
     };
     _saveReadPosMap();
   }
+  if (typeof uxMarkRead === 'function') uxMarkRead(currentPane());
   if (unreadPanesMap[selectedKey]) {
     delete unreadPanesMap[selectedKey];
     renderList();
@@ -405,7 +413,7 @@ function startNewConvCurrent(ev) {
 
 const _SORT_KEY = 'aip_sort_mode_v1';
 const _COLLAPSED_GRPS_KEY = 'aip_collapsed_grps_v1';
-const _VALID_SORT_MODES = new Set(['smart', 'name', 'recent', 'node']);
+const _VALID_SORT_MODES = new Set(['smart', 'name', 'recent', 'node', 'project', 'custom']);
 let panesReqSeq = 0;
 let sortMode = (function(){ try { const v = localStorage.getItem(_SORT_KEY) || 'smart'; return _VALID_SORT_MODES.has(v) ? v : 'smart'; } catch (_) { return 'smart'; } })();
 let collapsedGroups = (function(){ try { const o = JSON.parse(localStorage.getItem(_COLLAPSED_GRPS_KEY) || '{}'); return (o && typeof o === 'object') ? o : {}; } catch (_) { return {}; } })();
@@ -502,6 +510,7 @@ function applyPaneList(fullData, upserts) {
         if (!p.muted) pushNotif(p, oldSt, p.status);
       }
     }
+    if (typeof uxRestoreRead === 'function') uxRestoreRead(p);
     prevStates.set(rk, p.status);
   }
   if (!seenSeeded && incoming.length) seenSeeded = true;
@@ -552,6 +561,7 @@ function paintPaneList() {
     updateDetailHeader();
     updateMobileBackBadge();
   }
+  if (typeof checkReviewState === 'function') checkReviewState();
   if (typeof updateTabTitleAndFavicon === 'function') updateTabTitleAndFavicon(c);
   if (typeof syncMultiLayoutMeta === 'function' && (!isMobileUI() || multiLayoutActive)) syncMultiLayoutMeta();
   else if (!isMobileUI()) renderWsTabBar();
@@ -584,6 +594,7 @@ function persistDraft(key) {
   }
 }
 function changeSendMode(el) {
+  cancelUXSend();
   if (el.checked) document.getElementById(el.id === 'queueSend' ? 'whenIdle' : 'queueSend').checked = false;
   document.getElementById('sendPromptBtn').textContent = !el.checked ? '发送' : el.id === 'queueSend' ? '暂存草稿' : '空闲时发送';
 }
@@ -753,8 +764,7 @@ function syncWsActionButtons(p) {
   const ab = document.getElementById('wsApproveBtn');
   const rb = document.getElementById('wsRejectBtn');
   const cb = document.getElementById('wsCancelBtn');
-  const hasIp = !!(currentInteractivePrompt && currentInteractiveKey && currentInteractiveKey === selectedKey);
-  const needsApprove = !!(p && (p.status === 'waiting_input' || hasIp));
+  const needsApprove = !!p && !p.stale && p.status === 'waiting_input';
   if (ab) ab.style.display = needsApprove ? 'inline-flex' : 'none';
   if (rb) rb.style.display = needsApprove ? 'inline-flex' : 'none';
   if (cb) {
@@ -821,11 +831,13 @@ function _getFilteredPanes() {
   const q = document.getElementById('searchInput').value.trim().toLowerCase();
   const sf = document.getElementById('statusFilter').value;
   const tf = document.getElementById('toolFilter').value;
-  let items = panes.slice();
-  if (sf === 'attention') items = items.filter(p => ['waiting_input','error','done'].includes(p.status));
-  else if (sf !== 'all') items = items.filter(p => p.status === sf);
+  let items = panes.filter(p => sf === 'archive' ? uxMeta(p).archived :
+    !uxMeta(p).archived || ['waiting_input','error'].includes(p.status));
+  if (sf === 'unread') items = items.filter(p => p.status === 'done' && isPaneUnread(p));
+  else if (sf === 'attention') items = items.filter(p => ['waiting_input','error'].includes(p.status) || (p.status==='done' && isPaneUnread(p)));
+  else if (sf !== 'all' && sf !== 'archive') items = items.filter(p => p.status === sf);
   if (tf !== 'all') items = items.filter(p => p.tool === tf);
-  if (q) items = items.filter(p => (p.session||'').toLowerCase().includes(q) || (p.node_id||'').toLowerCase().includes(q) || (p.title||'').toLowerCase().includes(q) || (p.cwd||'').toLowerCase().includes(q));
+  if (q) items = items.filter(p => [uxMeta(p).group,uxMeta(p).note,uxMeta(p).tags,uxMeta(p).alias].join(' ').toLowerCase().includes(q) || (p.session||'').toLowerCase().includes(q) || (p.node_id||'').toLowerCase().includes(q) || (p.title||'').toLowerCase().includes(q) || (p.cwd||'').toLowerCase().includes(q));
   return { items, hasSearch: !!q };
 }
 
@@ -852,7 +864,18 @@ function getGroupedSortedPanes() {
     groups.push({ id, label, items: list });
   };
 
-  if (sortMode === 'name') {
+  if (sortMode === 'project' || sortMode === 'custom') {
+    const buckets = new Map();
+    for (const p of items) {
+      const label = sortMode === 'project' ? (p.node_id || 'local') + ' · ' + (p.cwd || '无目录') :
+        uxMeta(p).group || '未分组';
+      if (!buckets.has(label)) buckets.set(label,[]);
+      buckets.get(label).push(p);
+    }
+    for (const label of Array.from(buckets.keys()).sort()) {
+      pushGrp(sortMode + ':' + label, label, buckets.get(label), cmpUrgent);
+    }
+  } else if (sortMode === 'name') {
     const pinned = [], ai = [], shells = [];
     items.forEach(p => {
       if (isPanePinned(p.remote_key)) pinned.push(p);
@@ -952,6 +975,10 @@ function _updateGroupHdrEl(el, label, count, collapsed) {
 function _createCardEl(rk) {
   const el = document.createElement('div');
   el.className = 'card';
+  el.tabIndex=0;
+  el.addEventListener('keydown',e=>{
+    if (e.target===el && (e.key==='Enter'||e.key===' ')) { e.preventDefault(); el.click(); }
+  });
   el.dataset.key = rk;
   el.onclick = () => { if (typeof _mobCardSuppressClick !== 'undefined' && _mobCardSuppressClick) return; selectPane(rk); };
   el.innerHTML = `
@@ -973,8 +1000,7 @@ function _createCardEl(rk) {
     </div>
     <div class="card-title" style="display:none"></div>
     <div class="card-qa-row">
-      <button type="button" class="card-qa-btn ok" data-qa="y">✓ 允许</button>
-      <button type="button" class="card-qa-btn deny" data-qa="n">✗ 拒绝</button>
+      <button type="button" class="card-qa-btn ok" data-qa="">核对请求</button>
     </div>`;
   const tb = el.querySelector('.card-term-btn');
   if (tb) tb.onclick = (ev) => {
@@ -1003,8 +1029,11 @@ function _updateCardEl(el, p, sibCount) {
   const pinned = isPanePinned(rk);
   const hasDraft = hasComposerDraft(rk);
   const isUnread = !!(unreadPanesMap[rk] && (rk !== selectedKey || detailHidden()));
-  const age = fmtCardAge(p) + (p.muted ? ' · 静音' : '');
-  const fields = [p.session, p.title, p.status, p.node_id, p.pane_id, p.tool, sibCount,
+  const info=uxMeta(p);
+  const summary = String(p.last_summary || '').trim().split('\n').pop().slice(-120);
+  const elapsed = p.status==='running' && p.status_since ? Math.max(0,Math.floor((Date.now()/1000-p.status_since)/60)) : null;
+  const age = (elapsed===null ? fmtCardAge(p) : elapsed ? '已运行 '+elapsed+'m' : '运行 <1m') + (p.muted ? ' · 静音' : '');
+  const fields = [info.updated, summary, p.instance, p.session, p.title, p.status, p.node_id, p.pane_id, p.tool, sibCount,
                   age, isActive, pinned, hasDraft, isUnread, !!p.stale];
   if (el._fields && fields.every((value, i) => value === el._fields[i])) return;
   el._fields = fields;
@@ -1012,7 +1041,11 @@ function _updateCardEl(el, p, sibCount) {
   const ud = el.querySelector('.unread-glow');
   if (ud) ud.style.display = isUnread ? 'inline-block' : 'none';
   const sn = el.querySelector('.sess-name');
-  if (sn && sn.textContent !== (p.session || '')) sn.textContent = p.session || '';
+  if (sn) {
+    const name=info.alias || p.session || '';
+    if (sn.textContent!==name) sn.textContent=name;
+    sn.title=[p.session,info.note].filter(Boolean).join(' · ');
+  }
   const pb = el.querySelector('.pin-btn');
   if (pb) {
     pb.classList.toggle('pinned', pinned);
@@ -1060,9 +1093,10 @@ function _updateCardEl(el, p, sibCount) {
   if (ag && ag.textContent !== age) ag.textContent = age;
   const tl = el.querySelector('.card-title');
   if (tl) {
-    if (p.title) {
+    const text=[info.tags,info.note,p.title,summary!==p.title && summary].filter(Boolean).join(' · ');
+    if (text) {
       tl.style.display = '';
-      if (tl.textContent !== p.title) tl.textContent = p.title;
+      if (tl.textContent !== text) tl.textContent = text;
     } else tl.style.display = 'none';
   }
   el.dataset.node = p.node_id || 'local';
@@ -1139,6 +1173,7 @@ function renderList() {
 }
 
 function mobileBackToList() {
+  uxFocus(false); cancelUXSend();
   if (!document.body.classList.contains('mobile-detail')) return;
   rememberPosition();
   beginView(null);
@@ -1167,6 +1202,8 @@ function selectPane(key) {
     if (ta) saveComposerDraft(prevKey, ta.value);
   }
   selectedKey = key;
+  if (changed) { cancelUXSend(); uxClose(); }
+  uxRemember(currentPane());
   if (window.innerWidth <= 860) {
     const actEl = document.activeElement;
     if (actEl && (actEl.tagName === 'INPUT' || actEl.tagName === 'TEXTAREA') && typeof actEl.blur === 'function') {
@@ -1260,6 +1297,7 @@ function selectPane(key) {
   if (typeof renderRightOverview === 'function') renderRightOverview();
   syncUrlHash();
   fetchSkillsForCurrent();
+  if (changed && rightPanelOpen) uxWorkTab();
   if (keypadOpen || (rightPanelOpen && rightPanelTab === 'overview')) fetchToolInfo();
 }
 
@@ -1288,13 +1326,13 @@ function updateDetailHeader() {
     return;
   }
   empty.style.display = 'none'; wrap.style.display = 'flex';
-  document.getElementById('dSession').textContent = p.session;
+  document.getElementById('dSession').textContent = uxMeta(p).alias || p.session;
   const b = document.getElementById('dBadge'); b.className = 'badge ' + p.status;
   b.innerHTML = `<span class="dot ${esc(p.status)}"></span>${p.stale ? '采集过期，暂停发送' : esc(STATE_LABEL[p.status]||p.status)}`;
   const dtEl = document.getElementById('dTool'); dtEl.textContent = p.tool; dtEl.setAttribute('data-tool', p.tool);
   const dn = document.getElementById('dNode'); dn.textContent = p.node_id;
   dn.className = p.node_id !== 'local' ? 'node-tag remote' : 'node-tag';
-  document.getElementById('dMeta').textContent = `${p.target} · ${p.cwd||'-'}`;
+  document.getElementById('dMeta').textContent = `${p.target||p.pane_id} · ${p.cwd||'-'}`;
   if (typeof syncWsActionButtons === 'function') syncWsActionButtons(p);
   const mb = document.getElementById('muteBtn');
   mb.textContent = p.muted ? '取消静音' : '静音';
@@ -1304,9 +1342,10 @@ function updateDetailHeader() {
   renderSubwinBar();
 }
 
-function switchTab(tab, fromSelect) {
+function switchTab(tab, fromSelect, diffFile='') {
   const prevTab = activeTab;
   if (prevTab !== tab) {
+    cancelUXSend();
     rememberPosition();
     beginView(currentPane(),tab,performance.now());
     pendingMobileTranscript = null;
@@ -1367,7 +1406,8 @@ function switchTab(tab, fromSelect) {
   if (!fromSelect && tab === 'tail') toggleKeypad(true);
   if (typeof syncBtwBanner === 'function') syncBtwBanner();
   syncUrlHash();
-  refreshActiveTab();
+  if (tab==='git_diff' && diffFile) fetchGitDiff(diffFile);
+  else refreshActiveTab();
   setTimeout(updateJumpPill, 80);
 }
 
@@ -1821,6 +1861,7 @@ let rpRawMode = false;
 let rpCurrentContent = '', rpCurrentType = 'markdown', rpCurrentLang = 'text', rpCurrentTitle = '';
 
 function _syncRightPanelClasses() {
+  uxWorkTab();
   document.body.classList.toggle('right-open', rightPanelOpen);
   document.body.classList.toggle('rp-reader-mode', rightPanelOpen && rightPanelTab === 'reader');
   document.body.classList.toggle('rp-wide', rightPanelOpen && rightPanelWide);
@@ -1848,7 +1889,7 @@ function _syncRightPanelClasses() {
 function openRightPanel(tab) {
   const wasOpen = rightPanelOpen;
   rightPanelOpen = true;
-  if (tab === 'overview' || tab === 'prompts' || tab === 'memory' || tab === 'reader') rightPanelTab = tab;
+  if (tab === 'files' || tab === 'changes' || tab === 'overview' || tab === 'prompts' || tab === 'memory' || tab === 'reader') rightPanelTab = tab;
   try { localStorage.setItem('aip_rp_open', '1'); } catch (_) {}
   _syncRightPanelClasses();
   if (!wasOpen && typeof mobPushLayer === 'function') mobPushLayer('reader');
@@ -1871,7 +1912,7 @@ function toggleRightPanel() {
   else openRightPanel('overview');
 }
 function switchRightTab(tab) {
-  rightPanelTab = (tab === 'reader' || tab === 'prompts' || tab === 'memory') ? tab : 'overview';
+  rightPanelTab = (tab === 'files' || tab === 'changes' || tab === 'reader' || tab === 'prompts' || tab === 'memory') ? tab : 'overview';
   _syncRightPanelClasses();
   if (rightPanelTab === 'overview') renderRightOverview();
   else if (rightPanelTab === 'prompts') { renderPromptOutline(); syncActivePromptOnScroll(); }
@@ -2684,86 +2725,27 @@ async function openArtifact(kind, name, convId, fromBrowser) {
 function toggleMdRaw() { mdShowRaw = !mdShowRaw; document.getElementById('mdRendered').style.display = mdShowRaw?'none':'block'; document.getElementById('mdRaw').style.display = mdShowRaw?'block':'none'; document.getElementById('mdToggleBtn').textContent = mdShowRaw?'渲染预览':'源码'; }
 function copyMdRaw() { copyText(lastMdRaw, '已复制 Markdown'); }
 
-const inboxDrafts = {};
 let inboxActiveTab = 'urgent';
 function isPaneUnread(p) {
   if (!p) return false;
   const rk = p.remote_key || `${p.node_id || 'local'}::${p.pane_id}`;
   return !!(unreadPanesMap[rk] && (rk !== selectedKey || detailHidden()));
 }
-function markPaneRead(rk) {
+function markPaneRead(rk, batch=false) {
   if (!rk) return;
   if (unreadPanesMap[rk]) delete unreadPanesMap[rk];
   const p = allSessionPanes.find(x => (x.remote_key || `${x.node_id || 'local'}::${x.pane_id}`) === rk);
   if (p) {
     seenPaneSigMap[rk] = `${p.status}|${p.last_output_hash || ''}|${String(p.last_summary || '').slice(-32)}`;
     _saveSeenMap();
+    uxMarkRead(p);
   }
-  if (typeof renderList === 'function') renderList();
-}
-function switchInboxTab(tab) {
-  inboxActiveTab = tab === 'done' ? 'done' : 'urgent';
-  const uBtn = document.getElementById('inboxTabUrgent');
-  const dBtn = document.getElementById('inboxTabDone');
-  if (uBtn) uBtn.classList.toggle('btn-active', inboxActiveTab === 'urgent');
-  if (dBtn) dBtn.classList.toggle('btn-active', inboxActiveTab === 'done');
-  openInboxModal();
-}
-function markAllDoneRead() {
-  let cnt = 0;
-  allSessionPanes.forEach(p => {
-    if (p.status === 'done' && isPaneUnread(p)) { markPaneRead(p.remote_key); cnt++; }
-  });
-  if (typeof renderList === 'function') renderList();
-  toast(cnt ? `已将 ${cnt} 个已完工会话标记为已读` : '暂无已完工会话');
-  openInboxModal();
-}
-function onInboxDraftInput(rk, val) { inboxDrafts[rk] = val; }
-function onInboxKeydown(ev, n, p, id, rk) {
-  if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); inboxSend(n, p, id, rk); }
+  if (!batch) renderList();
 }
 async function openTasks() {
   if (typeof startTasks !== 'function' && !await loadFeature('tasks')) return;
   startTasks();
 }
-async function openInboxModal() {
-  document.getElementById('inboxModal').classList.add('open');
-  const body = document.getElementById('inboxBody');
-  const urgent = allSessionPanes.filter(p => p.status === 'waiting_input' || p.status === 'error');
-  const doneUnread = allSessionPanes.filter(p => p.status === 'done' && (typeof isPaneUnread === 'function' ? isPaneUnread(p) : true));
-  const uc = document.getElementById('inboxUrgentCnt'); if (uc) uc.textContent = String(urgent.length);
-  const dc = document.getElementById('inboxDoneCnt'); if (dc) dc.textContent = String(doneUnread.length);
-  const mb = document.getElementById('inboxMarkAllBtn'); if (mb) mb.style.display = (inboxActiveTab === 'done' && doneUnread.length) ? 'inline-flex' : 'none';
-  if (inboxActiveTab === 'done') {
-    if (!doneUnread.length) { body.innerHTML = '<div class="empty" style="padding:36px">所有已完工会话均已查阅</div>'; return; }
-    body.innerHTML = doneUnread.map(p => {
-      const sum = String(p.last_summary || '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').trim().slice(-320);
-      return `<div class="inbox-card">
-        <div class="row" style="justify-content:space-between;flex-wrap:wrap"><div class="row"><span class="badge done">已完成</span><b>${esc(p.session)}</b><span class="node-tag${p.node_id!=='local'?' remote':''}">${esc(p.node_id)}</span><span class="tool-tag">${esc(p.tool)}</span></div><div class="row" style="gap:6px"><button class="btn btn-sm" onclick="markPaneRead('${esc(p.remote_key)}');openInboxModal()">标记已读</button><button class="btn btn-sm btn-primary" onclick="closeModals();selectPane('${esc(p.remote_key)}')">打开</button></div></div>
-        <div class="inbox-pre" style="white-space:pre-wrap">${esc(sum || p.title || '任务已完成')}</div>
-      </div>`;
-    }).join('');
-    return;
-  }
-  if (!urgent.length) { body.innerHTML = '<div class="empty" style="padding:36px">当前所有节点均无待审批或异常会话</div>'; return; }
-  body.innerHTML = '<div style="color:var(--muted);padding:12px">加载上下文...</div>';
-  const cards = await Promise.all(urgent.map(async p => {
-    const t = await apiGet(`/api/tail?node=${encodeURIComponent(p.node_id)}&target=${encodeURIComponent(p.pane_id)}&lines=12`);
-    const ctxHtml = (t && t.ok && t.html) ? t.html : esc((t && t.text) || p.last_summary || '');
-    const id = 'ib_' + p.remote_key.replace(/[^a-zA-Z0-9_]/g,'_');
-    const saved = esc(inboxDrafts[p.remote_key] || '');
-    return `<div class="inbox-card${p.status==='error'?' err':''}">
-      <div class="row" style="justify-content:space-between;flex-wrap:wrap"><div class="row"><span class="badge ${esc(p.status)}">${STATE_LABEL[p.status]||p.status}</span><b>${esc(p.session)}</b><span class="node-tag${p.node_id!=='local'?' remote':''}">${esc(p.node_id)}</span><span class="tool-tag">${esc(p.tool)}</span></div><button class="btn btn-sm" onclick="closeModals();selectPane('${esc(p.remote_key)}')">打开</button></div>
-      <div class="inbox-pre">${ctxHtml}</div>
-      <div class="row" style="flex-wrap:wrap;gap:5px"><button class="btn btn-sm btn-ok" onclick="inboxApprove('${esc(p.node_id)}','${esc(p.pane_id)}','y')">批准 y</button><button class="btn btn-sm btn-warn" onclick="inboxApprove('${esc(p.node_id)}','${esc(p.pane_id)}','n')">拒绝 n</button><button class="kbtn" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','1')">1</button><button class="kbtn" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','2')">2</button><button class="kbtn" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','enter')">Enter</button><button class="btn btn-sm btn-danger" onclick="inboxKey('${esc(p.node_id)}','${esc(p.pane_id)}','c-c')">Ctrl-C</button><input class="input" id="${id}" value="${saved}" oninput="onInboxDraftInput('${esc(p.remote_key)}',this.value)" onkeydown="onInboxKeydown(event,'${esc(p.node_id)}','${esc(p.pane_id)}','${id}','${esc(p.remote_key)}')" placeholder="快速回复 (Enter 发送)..." style="flex:1;min-width:130px;padding:4px 8px"><button class="btn btn-sm btn-primary" onclick="inboxSend('${esc(p.node_id)}','${esc(p.pane_id)}','${id}','${esc(p.remote_key)}')">发送</button></div>
-    </div>`;
-  }));
-  body.innerHTML = cards.join('');
-}
-async function inboxApprove(n,p,d){ await apiCmd('approve',{target:p,decision:d},n); setTimeout(async()=>{await fetchPanes();openInboxModal();},450); }
-async function inboxKey(n,p,k){ await apiCmd('send_key',{target:p,key:k},n,true); setTimeout(async()=>{await fetchPanes();openInboxModal();},350); }
-async function inboxSend(n,p,id,rk){ const el=document.getElementById(id); const txt=(el?el.value:'')||''; if(!txt.trim())return; const res=await apiCmd('send',{target:p,text:txt,force:true},n); if(res&&res.ok&&rk&&inboxDrafts[rk]===txt) delete inboxDrafts[rk]; setTimeout(async()=>{await fetchPanes();openInboxModal();},500); }
-
 const TERM_OVERLAY_CMDS = new Set([
   '/status','/usage','/cost','/context','/quota','/credits',
   '/config','/settings','/permissions','/approvals','/sandbox',

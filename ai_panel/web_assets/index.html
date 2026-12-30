@@ -23,7 +23,7 @@
     <span class="brand-title">MuxDesk</span>
     <span class="sse-dot" id="sseDot" title="正在建立实时推送..."></span>
     <span class="stat-strip">
-      <span class="stat-item" onclick="quickFilterStatus('waiting_input')" title="筛选等待审批"><span class="dot waiting_input"></span><span class="stat-label">待处理</span> <b id="cWait">0</b></span>
+      <span class="stat-item" onclick="quickFilterStatus('waiting_input')" title="筛选待处理"><span class="dot waiting_input"></span><span class="stat-label">待处理</span> <b id="cWait">0</b></span>
       <span class="stat-item" onclick="quickFilterStatus('running')" title="筛选运行中"><span class="dot running"></span><span class="stat-label">运行</span> <b id="cRun">0</b></span>
       <span class="stat-item hide-sm" onclick="quickFilterStatus('done')" title="筛选已完成"><span class="dot done"></span>完成 <b id="cDone">0</b></span>
       <span class="stat-item hide-sm" onclick="quickFilterStatus('error')" title="筛选异常"><span class="dot error"></span>异常 <b id="cErr">0</b></span>
@@ -32,12 +32,12 @@
   <div class="h-right">
     <button type="button" class="btn" id="cmdKBtn" onclick="openCmdPalette()" title="命令面板 (Ctrl/Cmd+K)">
       <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      <span class="lbl-md cmd-k-tag">⌘K</span>
+      <span class="lbl-md cmd-k-tag">全局搜索 · ⌘K</span>
     </button>
     <button class="btn" onclick="openTasks()" title="任务与执行记录">任务</button>
-    <button class="btn" onclick="openInboxModal()" title="待审批">
+    <button class="btn" onclick="openInboxModal()" title="收件箱">
       <svg class="ico" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
-      <span class="lbl-md">待审批</span> <span class="unread-badge" id="inboxBadge" style="display:none">0</span>
+      <span class="lbl-md">收件箱</span> <span class="unread-badge" id="inboxBadge" style="display:none">0</span>
     </button>
     <button type="button" class="btn hide-sm" id="multiLayoutBtn" onclick="openMultiLayoutEntry()" title="多会话分屏布局（左右 / 上下 / 三列 / 四宫格）">
       <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>
@@ -53,6 +53,7 @@
         <span class="hdr-set-dot" id="hdrSettingsDot" style="display:none"></span>
       </button>
       <div class="hdr-set-menu" id="hdrSettingsMenu" role="menu" aria-label="系统菜单">
+        <button class="hdr-mi" onclick="closeHdrSettingsMenu();uxOpen('settings')">外观与发送偏好</button>
         <button type="button" class="hdr-mi" onclick="closeHdrSettingsMenu();openNotifModal()">
           <span class="hdr-mi-l"><svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span>通知中心</span></span>
           <span class="unread-badge" id="notifBadge" style="display:none">0</span>
@@ -116,6 +117,7 @@
     <div class="aside-tools">
       <div class="aside-search-row">
         <input class="input" id="searchInput" enterkeyhint="search" aria-label="搜索会话" placeholder="搜索会话 / 标题 / 目录..." oninput="renderList()">
+        <button class="btn btn-sm" onclick="uxOpen('organize')" title="管理会话分组、备注、归档">管理</button>
         <button type="button" class="btn btn-sm aside-filter-btn" id="asideFilterToggle" onclick="toggleAsideFilters()" title="展开/收起筛选与排序">
           <svg class="ico" viewBox="0 0 24 24" style="width:13px;height:13px"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
           <span>筛选</span>
@@ -126,13 +128,14 @@
         <button type="button" class="qchip active" data-qchip="all" onclick="quickChipStatus('all')">全部</button>
         <button type="button" class="qchip" data-qchip="attention" onclick="quickChipStatus('attention')">待处理</button>
         <button type="button" class="qchip" data-qchip="running" onclick="quickChipStatus('running')">运行中</button>
+        <button class="qchip" data-qchip="unread" onclick="quickChipStatus('unread')">完工未读</button>
       </div>
       <div class="aside-filter-panel" id="asideFilterPanel">
         <div class="row">
           <select class="input" id="nodeFilter" onchange="fetchPanes();syncAsideFilterBadge()" style="padding:4px 5px;font-size:11.5px"><option value="all">全部节点</option></select>
           <select class="input" id="statusFilter" onchange="renderList();syncQuickChipUI();syncAsideFilterBadge()" style="padding:4px 5px;font-size:11.5px">
-            <option value="all">全部状态</option><option value="attention">需要关注</option><option value="running">运行中</option>
-            <option value="waiting_input">等待审批</option><option value="done">已完成</option><option value="error">异常</option><option value="idle">空闲</option>
+            <option value="all">全部状态</option><option value="unread">完工未读</option><option value="archive">已归档</option><option value="attention">需要关注</option><option value="running">运行中</option>
+            <option value="waiting_input">待处理</option><option value="done">已完成</option><option value="error">异常</option><option value="idle">空闲</option>
           </select>
           <select class="input" id="toolFilter" onchange="renderList();syncAsideFilterBadge()" style="padding:4px 5px;font-size:11.5px">
             <option value="all">工具</option><option value="claude">claude</option><option value="codex">codex</option>
@@ -142,6 +145,8 @@
         <div class="row" style="justify-content:space-between">
           <select class="aside-sort-sel" id="sortMode" onchange="onSortModeChange(this.value);syncAsideFilterBadge()" title="左侧会话排序与分组规则">
             <option value="smart">智能分组</option>
+            <option value="project">按项目目录</option>
+            <option value="custom">自定义分组</option>
             <option value="name">固定顺序</option>
             <option value="recent">最近活跃</option>
             <option value="node">按节点</option>
@@ -218,13 +223,16 @@
       <div class="ws-bar">
         <div class="ws-left">
           <button class="btn btn-sm mobile-back-btn" onclick="mobileBackToList()">← 会话 <span class="unread-badge" id="mobileBackBadge" style="display:none">0</span></button>
-          <span class="ws-title" id="dSession">-</span>
-          <span class="badge" id="dBadge">-</span>
+          <button class="ws-title ux-title" id="dSession" title="最近会话与提问目录" onclick="uxOpen('recent')">-</button>
+          <button class="badge" id="dBadge" title="查看执行进展" onclick="openRightPanel('overview')">-</button>
           <span class="tool-tag" id="dTool">-</span>
           <span class="node-tag" id="dNode">local</span>
           <span class="ws-meta hide-sm" id="dMeta">-</span>
         </div>
         <div class="ws-right">
+          <span id="uxModelDock"></span>
+          <button type="button" class="ux-phone btn" data-mob-tab="more" onclick="mobNavGo('more')" aria-label="会话菜单">•••</button>
+          <button type="button" class="btn btn-sm" id="uxFocusBtn" onclick="uxFocus()">专注</button>
           <div class="ws-btw-pill" id="wsBtwPill" style="display:none" title="检测到终端已开启旁路侧栏">
             <button type="button" class="ws-btw-main" onclick="withBtw(() => openBtwDrawerForPane())" id="wsBtwPillOpen">
               <span class="btw-dot"></span><span id="wsBtwPillTxt">Side 分栏已开</span>
@@ -236,7 +244,7 @@
           <button class="btn btn-sm btn-warn" id="wsRejectBtn" style="display:none" onclick="sendApprove('n')" title="拒绝 (n)">拒绝</button>
           <button class="btn btn-sm" id="wsCancelBtn" onclick="sendCancel()" title="中断 (Ctrl-C)">中断</button>
           <button class="btn btn-sm" id="keypadToggleBtn" onclick="toggleKeypad()" title="交互按键">按键</button>
-          <button class="btn btn-sm" id="rightPanelToggleBtn" onclick="toggleRightPanel()" title="右侧产物与子 Agent 面板">面板</button>
+          <button class="btn btn-sm" id="rightPanelToggleBtn" onclick="toggleRightPanel()" title="右侧产物与子 Agent 面板">工作区</button>
           <div class="menu-wrap">
             <button class="btn btn-sm" onclick="toggleMoreMenu(event)">更多</button>
             <div class="menu-pop" id="moreMenu">
@@ -371,8 +379,9 @@
           <div class="img-attach-strip" id="imgAttachStrip"></div>
           <div class="paste-strip" id="sendPasteStrip" style="display:none"></div>
           <div id="memSuggestions" class="mem-suggestions" hidden aria-live="polite"></div>
+          <div id="uxUndo" hidden role="status">3 秒后发送 <button type="button" class="btn" onclick="cancelUXSend()">撤销发送</button></div>
           <div class="composer-row">
-            <button type="button" class="btn mob-quick-btn" id="mobQuickBtn" aria-label="快捷指令与按键" onclick="openMobQuickSheet()" title="快捷指令与按键">/</button>
+            <button type="button" class="btn mob-quick-btn" id="mobQuickBtn" aria-label="添加上下文与工具" onclick="openMobQuickSheet()" title="添加上下文与工具">＋</button>
             <div class="md-inline-wrap send-md-wrap">
               <div class="md-inline-hl send-md-hl" id="sendMdHl" aria-hidden="true"></div>
               <textarea id="sendText" aria-label="输入指令" enterkeyhint="enter" placeholder="支持 Markdown 实时着色、粘贴/拖入图片（/、$ 调用命令）" title="Enter 发送，Shift+Enter 换行（自动续写列表），粘贴或拖入截图自动上传，Ctrl/Cmd+B/I/E/K 快捷排版，↑/↓ 召回历史"></textarea>
@@ -382,7 +391,7 @@
           </div>
           <div class="composer-bar">
             <div class="composer-bar-left">
-              <button class="btn btn-sm" id="modelPickBtn" onclick="toggleModelPop(event)" title="切换模型与思考强度"><span class="mp-dot"></span><span class="mp-txt" id="modelPickTxt">模型</span><span class="mp-chev">▾</span></button>
+              <button class="btn btn-sm" id="modelPickBtn" aria-label="切换模型与思考强度" onclick="toggleModelPop(event)" title="切换模型与思考强度"><span class="mp-dot"></span><span class="mp-txt" id="modelPickTxt">模型</span><span class="mp-chev">▾</span></button>
               <button type="button" class="btn btn-sm" id="imgPickBtn" onclick="pickImageFiles()" title="添加/粘贴图片 (PNG/JPEG/WebP/GIF，最多 4 张，单张 ≤ 8MB)">图片</button>
               <input type="file" id="imgFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" onchange="onImgFilePicked(event)">
               <button type="button" class="btn btn-sm btw-toggle-btn" id="btwToggleBtn" onclick="withBtw(() => toggleBtwDrawer())" title="打开/关闭右侧旁路 /btw · /side 侧栏"><span class="btw-dot"></span><span>/btw</span></button>
@@ -406,6 +415,7 @@
               <div class="menu-wrap pop-up pop-right" id="compOptsWrap">
                 <button type="button" class="btn btn-sm btn-ghost" id="compOptsBtn" onclick="togglePopMenu('compOptsPop',event)" title="发送选项（暂存 / 贴底）">选项 ▾</button>
                 <div class="menu-pop compact-pop" id="compOptsPop" role="menu">
+                  <label class="pop-chk-row"><input type="checkbox" id="uxDelay">直接发送前等待 3 秒</label>
                   <label class="pop-chk-row" title="勾选后暂存在本地，不直接发送给 Agent"><input type="checkbox" id="queueSend" onchange="changeSendMode(this)"> <span>暂存草稿</span></label>
                   <label class="pop-chk-row"><input type="checkbox" id="whenIdle" onchange="changeSendMode(this)"> <span>空闲时发送</span></label>
                   <label class="pop-chk-row"><input type="checkbox" id="memSuggestEnabled" checked> <span>按开发场景推荐记忆</span></label>
@@ -432,12 +442,9 @@
         </button>
         <button type="button" class="mob-nav-btn" data-mob-tab="panel" onclick="mobNavGo('panel')">
           <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="14" y1="3" x2="14" y2="21"/></svg>
-          <span>面板</span>
+          <span>工作区</span>
         </button>
-        <button type="button" class="mob-nav-btn" data-mob-tab="more" onclick="mobNavGo('more')">
-          <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
-          <span>更多</span>
-        </button>
+
       </nav>
     </div>
   </section>
@@ -502,8 +509,10 @@
     <div class="rp-hdr">
       <div class="rp-tabs">
         <button type="button" class="rp-tab active" id="rpTabOverview" onclick="switchRightTab('overview')">概览</button>
-        <button type="button" class="rp-tab" id="rpTabPrompts" onclick="switchRightTab('prompts')">提问 <span class="rp-tab-cnt" id="promptCount">0</span></button>
+        <button type="button" class="rp-tab" id="rpTabPrompts" onclick="switchRightTab('prompts')">目录 <span class="rp-tab-cnt" id="promptCount">0</span></button>
         <button type="button" class="rp-tab" id="rpTabMemory" onclick="switchRightTab('memory')">记忆 <span class="rp-tab-cnt" id="memPendingBadge" style="display:none;background:var(--wait);color:#111113;font-weight:700">0</span></button>
+        <button type="button" class="rp-tab" data-work="files" onclick="switchRightTab('files')">产物</button>
+        <button type="button" class="rp-tab" data-work="changes" onclick="switchRightTab('changes')">改动</button>
         <button type="button" class="rp-tab" id="rpTabReader" onclick="switchRightTab('reader')">阅读</button>
       </div>
       <div class="row" style="gap:4px">
@@ -513,11 +522,13 @@
     </div>
     <div class="rp-file-tabs" id="rpFileTabs" style="display:none" role="tablist" aria-label="已打开文件标签"></div>
     <div class="rp-body" id="rpOverviewBody"></div>
+    <div class="rp-body" id="uxWork" style="display:none"></div>
     <div class="rp-prompts" id="rpPromptsBody" style="display:none">
       <div class="rp-prompts-bar">
         <input class="input" id="promptSearchInput" placeholder="筛选当前会话历史提问..." oninput="renderPromptOutline(true)">
         <button type="button" class="btn btn-sm" onclick="startNewConvCurrent(event)" title="在当前工作目录开启新对话">+ 对话</button>
       </div>
+      <details id="uxSections" hidden><summary>回复标题</summary><div></div></details>
       <div class="rp-prompts-list" id="promptList"></div>
     </div>
     <div class="rp-memory" id="rpMemoryBody" style="display:none">
@@ -772,11 +783,18 @@
     <div id="taskList"></div>
   </div>
 </div></div>
+<div class="modal-bg" id="uxDialog" role="dialog" aria-modal="true" aria-labelledby="uxHeading">
+  <div class="modal wide ux-dialog">
+    <h3><span id="uxHeading"></span><button type="button" class="btn" aria-label="关闭" onclick="uxClose()">✕</button></h3>
+    <div id="uxBody"></div>
+  </div>
+</div>
 <div class="modal-bg" id="inboxModal"><div class="modal wide" style="max-width:780px">
-  <h3><span>收件箱 · 待处理与已完工</span><div class="row"><button class="btn btn-sm" onclick="markAllDoneRead()" id="inboxMarkAllBtn" style="display:none">全部已读</button><button class="btn" onclick="openInboxModal()">刷新</button><button class="btn" onclick="closeModals()">关闭</button></div></h3>
+  <h3><span>待处理中心</span><div class="row"><button class="btn btn-sm" onclick="markAllDoneRead()" id="inboxMarkAllBtn" style="display:none">全部已读</button><button class="btn" onclick="openInboxModal()">刷新</button><button class="btn" onclick="closeModals()">关闭</button></div></h3>
   <div class="row" style="gap:6px;margin-bottom:10px">
     <button type="button" class="btn btn-sm" onclick="openTasks()">任务待办</button>
-    <button type="button" class="btn btn-sm btn-active" id="inboxTabUrgent" onclick="switchInboxTab('urgent')">待审批/异常 <span id="inboxUrgentCnt">0</span></button>
+    <button type="button" class="btn btn-sm btn-active" id="inboxTabUrgent" onclick="switchInboxTab('urgent')">待处理 / 异常 <span id="inboxUrgentCnt">0</span></button>
+    <button type="button" class="btn btn-sm" id="inboxTabOffline" onclick="switchInboxTab('offline')">离线 <span id="inboxOfflineCnt">0</span></button>
     <button type="button" class="btn btn-sm" id="inboxTabDone" onclick="switchInboxTab('done')">已完工未读 <span id="inboxDoneCnt">0</span></button>
   </div>
   <div id="inboxBody" style="max-height:62vh;overflow-y:auto"></div>
@@ -813,7 +831,7 @@
     <div class="kb-row"><span>终端输出查找</span><span><kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd></span></div>
     <div class="kb-row"><span>切换上一 / 下一会话</span><span><kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd></span></div>
     <div class="kb-row"><span>切换视图 Tab（对话~队列）</span><span><kbd>Alt</kbd>+<kbd>1</kbd> ~ <kbd>6</kbd></span></div>
-    <div class="kb-row"><span>打开待审批</span><span><kbd>Alt</kbd>+<kbd>I</kbd></span></div>
+    <div class="kb-row"><span>打开收件箱</span><span><kbd>Alt</kbd>+<kbd>I</kbd></span></div>
     <div class="kb-row"><span>打开产物浏览器</span><span><code>/artifact</code></span></div>
     <div class="kb-row"><span>输入框发送 / 换行</span><span><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></span></div>
     <div class="kb-row"><span>Markdown 加粗/斜体/代码</span><span><kbd>Ctrl/Cmd</kbd>+<kbd>B</kbd>/<kbd>I</kbd>/<kbd>E</kbd></span></div>
@@ -1052,10 +1070,11 @@
   <div class="img-lightbox-path" id="imgLightboxPath"></div>
 </div></div>
 
+<button id="uxExitFocus" class="btn" onclick="uxFocus(false)">退出专注</button>
 <div class="mob-sheet-bg" role="dialog" aria-modal="true" id="mobQuickSheet" onclick="onMobSheetBackdropClick(event,'mobQuickSheet')">
   <div class="mob-sheet" role="dialog" aria-label="快捷指令与按键">
     <div class="mp-handle"></div>
-    <div class="mob-sheet-hdr"><span>快捷指令与按键</span><button type="button" class="btn btn-sm btn-ghost" aria-label="关闭菜单" onclick="closeMobSheet('mobQuickSheet')">✕</button></div>
+    <div class="mob-sheet-hdr"><span>添加上下文与工具</span><button type="button" class="btn btn-sm btn-ghost" aria-label="关闭菜单" onclick="closeMobSheet('mobQuickSheet')">✕</button></div>
     <div id="mobQuickSheetBody" class="mob-sheet-body"></div>
   </div>
 </div>
@@ -1071,7 +1090,7 @@
 <div class="mob-sheet-bg" role="dialog" aria-modal="true" id="mobMoreSheet" onclick="onMobSheetBackdropClick(event,'mobMoreSheet')">
   <div class="mob-sheet" role="dialog" aria-label="更多操作">
     <div class="mp-handle"></div>
-    <div class="mob-sheet-hdr"><span>更多操作</span><button type="button" class="btn btn-sm btn-ghost" aria-label="关闭菜单" onclick="closeMobSheet('mobMoreSheet')">✕</button></div>
+    <div class="mob-sheet-hdr"><span>会话菜单</span><button type="button" class="btn btn-sm btn-ghost" aria-label="关闭菜单" onclick="closeMobSheet('mobMoreSheet')">✕</button></div>
     <div id="mobMoreSheetBody" class="mob-sheet-body"></div>
   </div>
 </div>

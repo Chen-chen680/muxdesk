@@ -1,0 +1,137 @@
+/* Session controls share layout and colors with the existing theme palette. */
+:root { --ux-pad: 12px; --ux-radius: 10px; --ux-leading: 1.6; }
+:root[data-density="compact"] { --ux-pad: 8px; --ux-leading: 1.45; }
+:root[data-density="roomy"] { --ux-pad: 16px; --ux-leading: 1.8; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.list .card, .ux-record, .inbox-card { padding: var(--ux-pad); border-radius: var(--ux-radius); }
+.list .card-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; overflow: hidden; overflow-wrap:anywhere; }
+#transcriptBox .msg-card { line-height: var(--ux-leading); margin-block: calc(var(--ux-pad) / 3); }
+#transcriptBox .msg-foot { flex-wrap:wrap; gap:4px; }
+#transcriptBox .msg-foot button { padding-inline:6px; }
+#transcriptBox .md-table-wrap { overflow:auto; max-width:100%; overscroll-behavior-x:contain; }
+#transcriptBox :is(h1,h2,h3,h4) { scroll-margin-top: 16px; }
+.ux-phone, #uxExitFocus, #uxModelDock:empty { display:none; }
+.ux-title { min-width:0; text-align:left; background:none; border:0; padding:0; cursor:pointer; overflow:hidden; text-overflow:ellipsis; }
+.ux-title::after { content:' ▾'; color:var(--muted); font-size:11px; }
+#dBadge { cursor:pointer; }
+.ux-focus :is(header,aside,.aside-resizer,#wsTabBar,.ws-bar,.tabs,.composer,#mobNavBar,.right-panel) { display:none!important; }
+.ux-focus #uxExitFocus { display:flex; position:fixed; right:14px; top:calc(var(--vv-top, 0px) + env(safe-area-inset-top) + 8px); z-index:20; box-shadow:var(--shadow); }
+.ux-focus #transcriptBox { max-width:880px; margin-inline:auto; padding-top:48px; }
+.ux-focus #viewerArea { padding-bottom:env(safe-area-inset-bottom); }
+.aside-quick-chips,.rp-hdr .rp-tabs { min-width:0; overflow-x:auto; scrollbar-width:thin; }
+.rp-hdr .rp-tabs { flex: 1 1 auto; }
+.rp-hdr .rp-tab,.rp-hdr > .row { flex-shrink:0; white-space:nowrap; }
+.rp-hdr .rp-tab { padding-inline:7px; }
+.lg-lbl { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#uxDialog {z-index:80;}
+#uxDialog .ux-dialog { display:flex; flex-direction:column; width:min(640px, 100%); max-height:min(86dvh,calc(var(--vvh, 100dvh) - 16px)); overflow:hidden; }
+#uxDialog.ux-large .ux-dialog { height:calc(var(--vvh, 100dvh) - 24px); max-height:none; width: min(1120px,100%); max-width:none; }
+#uxDialog h3 { display:flex; align-items:center; justify-content:space-between; gap:8px; overflow-wrap:anywhere; margin-bottom:12px; }
+#uxBody { flex:1; display:flex; flex-direction:column; gap:var(--ux-pad); min-height:0; overflow:auto; overscroll-behavior:contain; padding:3px; }
+#uxBody > * { flex-shrink:0; min-width:0; overflow-wrap:anywhere; }
+#uxBody > :is(.ux-editor,.ux-preview,.ux-code,.ux-results) { flex:1 1 auto; min-height:85px; overflow:auto; }
+#uxBody .ux-editor { font:inherit; line-height:1.65; resize:none; width:100%; }
+#uxBody [hidden], #uxUndo[hidden] { display:none; }
+#uxUndo {display:flex; align-items:center; justify-content:space-between; color:var(--accent); padding:6px 10px; background:var(--accent-soft); border-radius:8px;}
+.ux-sub {font-size:12px; line-height:1.6; color:var(--muted); overflow-wrap:anywhere;}
+.ux-record, .ux-option, .ux-context, .ux-code { background:var(--panel2); border:1px solid var(--border); border-radius:var(--ux-radius); }
+.ux-record + .ux-record, .ux-option + .ux-option {margin-top:8px;}
+.ux-record summary {cursor:pointer; overflow-wrap:anywhere; line-height:1.6;}
+.ux-context,.ux-code {padding:12px; overflow:auto; margin:6px 0;}
+.ux-context,.ux-code.ux-wrap,.ux-record pre {white-space:pre-wrap; overflow-wrap:anywhere; max-height:36vh; font:13px/1.6 ui-monospace,monospace;}
+.ux-code.ux-wrap {max-height:none;}
+#uxWork {overflow:auto; padding:12px;}
+#uxWork .btn, #uxBody > .btn {text-align:left; justify-content:flex-start; height:auto; padding:10px; white-space:normal; overflow-wrap:anywhere; width:100%; }
+#uxWork .btn + .btn {margin-top:5px;}
+#uxWork h4 {margin:12px 0; font-size:13px; color:var(--muted);}
+.ux-field {display:grid; gap:5px; font-size:12px; color:var(--muted);}
+.ux-field input {width:100%;min-width:0;}
+.ux-option,.ux-select,.ux-actions {display:flex; align-items:center; gap:8px;}
+.ux-option {padding:6px 10px;}
+.ux-select {flex:1; min-width:0; overflow-wrap:anywhere; cursor:pointer; min-height:40px;}
+.ux-select input {flex-shrink:0; accent-color:var(--accent);}
+.ux-actions {flex-wrap:wrap;}
+.ux-actions [aria-pressed="true"] {background:var(--accent-soft); color:var(--accent); border-color:var(--accent);}
+#inboxModal .row { flex-wrap:wrap; }
+#inboxBody textarea {display:block; width:100%; margin:8px 0;}
+#inboxBody .inbox-card {margin-bottom:10px;}
+#inboxBody .ux-context {max-height:10em;}
+#uxDialog .btn, #inboxModal .btn, #uxExitFocus { min-height:36px; }
+#mobQuickBtn {display:inline-flex; justify-content:center; flex:none; font-size:19px;}
+#mobQuickSheet.open {display:flex; align-items:flex-end; justify-content:center; position:fixed; inset-inline:0; background:rgba(0,0,0,.42); z-index:66;}
+@media (min-width:861px) {
+  #mobQuickSheet.open {inset:0; align-items:center;}
+  #mobQuickSheet .mob-sheet {width:min(540px,94vw); max-height:84vh; overflow:auto; background:var(--panel); border:1px solid var(--border); padding:20px; border-radius:16px;}
+  #mobQuickSheet .mob-sheet-hdr {display:flex; align-items:center; justify-content:space-between;}
+  #mobQuickSheet .mob-sec-lbl {font-size:12px; color:var(--muted); margin:16px 0 8px;}
+  #mobQuickSheet .mob-grid {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px;}
+  #mobQuickSheet button {justify-content:center; min-height:36px;}
+  #mobQuickBtn {width:38px; height:44px;}
+  .ux-phone.btn {display:none;}
+  .ws-left {min-width:0;}
+  .rp-hdr .rp-tabs {gap:2px;}
+  .rp-hdr .rp-tab {padding-inline:5px;}
+  #uxModelDock {display:none;}
+}
+@media (max-width:860px) {
+  .ws-right > .ux-phone.btn {display:inline-flex;justify-content:center;letter-spacing:1px;}
+  .ws-right > #rightPanelToggleBtn, .composer .composer-bar {display:none!important;}
+  .ws-right > .ux-phone.btn, #uxModelDock > #modelPickBtn, .ux-title, #dBadge, #uxDialog .btn, #inboxModal .btn, #uxExitFocus {
+    min-height:44px; min-width:44px;
+  }
+  #uxModelDock #modelPickBtn {width:44px; padding:0; font-size:12px; justify-content:center;}
+  #uxModelDock #modelPickBtn > * {display:none;}
+  #uxModelDock #modelPickBtn::after {content:'模型';}
+  .ws-bar {padding:calc(env(safe-area-inset-top) + 2px) 6px 2px; gap:3px;}
+  .ws-right,.ws-left {gap:3px;}
+  #dBadge {background:transparent; border:0; font-size:11px; padding:0 3px; justify-content:center;}
+  .mobile-back-btn {padding-inline:5px;}
+  #detailWrap .composer {padding:5px 8px;}
+  #detailWrap .composer-box {row-gap:4px;}
+  #detailWrap .mob-nav-bar { padding:2px 4px calc(2px + env(safe-area-inset-bottom)); }
+  #detailWrap .mob-nav-btn {flex-direction:row; gap:5px;}
+  #detailWrap .mob-nav-btn.active {font-weight:600;}
+  #uxDialog .input,#inboxBody textarea {font-size:16px;}
+  #uxDialog.ux-large .ux-dialog {height:calc(var(--vvh,100dvh) - 16px);padding-bottom:max(12px,env(safe-area-inset-bottom));}
+  #mobQuickSheet .mob-grid {flex:none;}
+  #mobQuickSheet .mob-sec-lbl {margin-bottom:-4px;}
+  #mobQuickSheet .mob-act-btn {white-space:normal;}
+  .aside-quick-chips .qchip {padding-inline:5px;}
+  .aside-tools .aside-search-row > .btn {flex-shrink:0;}
+  .ws-right > #mobWaitPill {padding:0 3px;}
+  #transcriptBox .msg-foot {gap:0;}
+  #transcriptBox .msg-foot button {min-width:44px;min-height:38px;}
+  .rp-hdr .rp-tab {min-height:44px;}
+  .rp-hdr #rpWideBtn {display:none;}
+}
+@media (max-width:379px) {
+  .mobile-back-btn {font-size:0; gap:0;justify-content:center;}
+  .mobile-back-btn::before {content:'‹';font-size:24px;}
+  #dBadge .dot {display:none;}
+  .aside-quick-chips .qchip {font-size:12px;}
+  .ws-right > #mobWaitPill {font-size:0;gap:0;}
+  #mobWaitCnt {font-size:12px;}
+}
+@media (prefers-reduced-motion:reduce) {
+  *,*::before,*::after {animation-duration:.01ms!important; animation-iteration-count:1!important; transition-duration:.01ms!important; scroll-behavior:auto!important;}
+}
+#dBadge { background:transparent; border:0; padding-inline:4px; }
+#uxSections {max-height:40%; overflow:auto; padding:8px 12px; color:var(--muted);}
+#uxSections summary {cursor:pointer;}
+#uxSections .btn {text-align:left; display:block; width:100%; white-space:normal; height:auto; padding:9px; margin-top:4px;}
+.ux-finished {display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:var(--ux-pad); border-radius:var(--ux-radius); background:var(--panel2);}
+.ux-outcome {display:flex; align-items:center; flex-wrap:wrap; gap:8px;}
+.ux-finished strong {color:var(--heading);}
+.ux-finished strong::before {content:''; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--done); margin-right:6px;}
+.ux-steps {padding-left:24px; line-height:1.8; overflow-wrap:anywhere;}
+.ux-steps li::marker {color:var(--accent);}
+#rpOverviewBody .ux-sub {margin-top:5px;}
+#uxWork button span {margin-left:auto;}
+#transcriptBox .msg-foot .msg-copy {font-size:12px; color:var(--muted);}
+#transcriptBox .msg-foot .msg-copy:hover {color:var(--accent);}
+@media(max-width:860px) {
+  .ux-outcome {flex-basis:100%;}
+  .ux-finished .btn {flex:1 1 auto; padding-inline:6px;}
+  .ux-finished .btn, #uxSections .btn {min-height:44px;}
+  #transcriptBox .msg-foot .msg-copy {min-height:44px;}
+}

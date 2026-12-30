@@ -620,7 +620,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Escape') {
     const sheet = document.querySelector('.mob-sheet-bg.open');
-    if (sheet && isMobileUI()) { e.preventDefault(); closeMobSheet(sheet.id); return; }
+    if (sheet) { e.preventDefault(); closeMobSheet(sheet.id); return; }
     const cp = document.getElementById('cmdPalette');
     if (cp && cp.classList.contains('open')) { closeCmdPalette(); return; }
     if (document.getElementById('fontMenu') && document.getElementById('fontMenu').classList.contains('open')) { closeFontMenu(); return; }

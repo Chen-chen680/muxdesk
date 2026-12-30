@@ -1,5 +1,5 @@
 const STATE_LABEL = {
-  waiting_input: '等待审批', running: '运行中', done: '已完成',
+  waiting_input: '待处理', running: '运行中', done: '已完成',
   error: '异常', idle: '空闲', exited: '已退出', shell: 'Shell'
 };
 const PRIO = { waiting_input: 0, error: 1, running: 2, done: 3, idle: 4, shell: 5, exited: 6 };
@@ -871,7 +871,7 @@ function renderMarkdownRich(src, collectCopy, paneCtx) {
         codeCopyStore.push(codeStr);
         copyBtn = `<button class="code-copy" onclick="copyText(codeCopyStore[${cid}],'已复制代码')">复制</button>`;
       }
-      out.push(`<div class="code-block"><div class="code-hdr"><span>${esc(lang)}</span><span class="code-hdr-acts"><button type="button" class="code-copy code-wrap-btn" onclick="toggleCodeBlockWrap(this)" title="切换此代码块软换行">换行</button>${copyBtn}</span></div><pre>${highlightCode(codeStr, lang)}</pre></div>`);
+      out.push(`<div class="code-block"><div class="code-hdr"><span>${esc(lang)}</span><span class="code-hdr-acts"><button type="button" class="code-copy" onclick="uxOpen('code',this.closest('.code-block').querySelector('pre').textContent)">全屏</button><button type="button" class="code-copy code-wrap-btn" onclick="toggleCodeBlockWrap(this)" title="切换此代码块软换行">换行</button>${copyBtn}</span></div><pre>${highlightCode(codeStr, lang)}</pre></div>`);
       continue;
     }
 

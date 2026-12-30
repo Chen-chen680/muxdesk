@@ -11,7 +11,20 @@ function drawRightOverview(force) {
   const parts = [];
 
   // 1) Live activity & subagents
-  const act = lastLiveActivity || null;
+  const facts=uxFacts?.key===previewKey(p,'facts') ? uxFacts : null;
+  const act=facts?.activity || lastLiveActivity || null;
+  const usage=facts?.meta.tokens || act?.last_tokens;
+  const pills=[p.tool, facts?.meta.model, facts?.total && facts.total+' 条消息'];
+  if (usage?.input || usage?.output) pills.push('输入 '+fmtTok(usage.input||0)+' · 输出 '+fmtTok(usage.output||0));
+  parts.push(`<div class="rp-sec"><strong>${esc(uxMeta(p).alias||p.session)}</strong>
+    <div class="ux-sub">${esc(pills.filter(Boolean).join(' · '))}</div>
+    <div class="ux-sub">${esc(p.cwd||p.node_id)}</div></div>`);
+  const steps=Array.isArray(act?.recent_tools)?act.recent_tools.slice(-8):[];
+  if (steps.length) {
+    const time=fmtElapsedIso(act.started_at,p.status_since);
+    parts.push(`<div class="rp-sec"><div class="rp-sec-title">工具调用记录 ${act.active && time?esc(time):''}</div>
+      <ol class="ux-steps">${steps.map(step=>'<li>'+esc(String(step))+'</li>').join('')}</ol></div>`);
+  }
   const subagents = (toolInfoCache && Array.isArray(toolInfoCache.subagents)) ? toolInfoCache.subagents : [];
   let actHtml = `<div class="rp-sec"><div class="rp-sec-title"><span>运行与子 Agent</span><span style="font-variant-numeric:tabular-nums">${esc(STATE_LABEL[p.status]||p.status)}</span></div>`;
   if (act && (act.active || (act.recent_tools || []).length)) {

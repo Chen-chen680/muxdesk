@@ -28,7 +28,7 @@ function setup(key) {
   vm.runInNewContext([
     section("const _DRAFT_KEY =", "function updateMobileBackBadge"),
     section("async function sendDirectCommand", "let activeSkillCat"),
-    section("async function sendPrompt(){", "function retryOptimisticSend"),
+    section("async function sendPrompt(", "function retryOptimisticSend"),
     section("sendTa.addEventListener('input'", "function renderImgAttachStrip"),
     section("async function mlSendFromSlot", "async function mlQuickKey"),
   ].join('\n'), c);

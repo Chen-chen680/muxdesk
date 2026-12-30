@@ -359,7 +359,7 @@ function refreshActiveTab(){
   else if(activeTab==='events') fetchEvents();
   else if(activeTab==='queue') fetchQueue();
 }
-async function sendPrompt(){
+async function sendPrompt(afterDelay=false){
   if (typeof viewIsLocked === 'function' && viewIsLocked(currentPane())) { toast('会话正在更新，草稿已保留',true); return; }
   const p=currentPane(); if(!p)return;
   const ta=document.getElementById('sendText');
@@ -377,6 +377,7 @@ async function sendPrompt(){
     return;
   }
   const wantQueue = document.getElementById('whenIdle').checked;
+  if (!wantQueue && afterDelay !== true && typeof uxDeferSend === 'function' && uxDeferSend(p,rawTxt,curImgs)) return;
   if (!wantQueue && !curImgs.length && txt.trim().toLowerCase() === '/clear') {
     if (!confirm('确认向当前会话发送 /clear 清空对话上下文？')) return;
   }
@@ -451,7 +452,7 @@ function dismissOptimisticMsg() {
   if (activeTab === 'transcript') fetchTranscript(true);
 }
 async function sendApprove(dec){ const p=currentPane(); if(!p)return; if(typeof haptic==='function')haptic(12); await apiCmd('approve',{target:p.pane_id,decision:dec}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
-async function sendCancel(){ const p=currentPane(); if(!p)return; if(typeof haptic==='function')haptic(12); await apiCmd('cancel',{target:p.pane_id}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
+async function sendCancel(){ const p=currentPane(); if(!p || !confirm('中断 '+p.node_id+' · '+p.session+' 的当前任务？'))return; if(typeof haptic==='function')haptic(12); await apiCmd('cancel',{target:p.pane_id}); setTimeout(()=>{fetchPanes();refreshActiveTab();},300); }
 async function sendKey(k, silent){ const p=currentPane(); if(!p)return; await apiCmd('send_key',{target:p.pane_id,key:k},null,!!silent); setTimeout(()=>fetchTail(false),180); }
 async function toggleMute(){ const p=currentPane(); if(!p)return; await apiCmd(p.muted?'unmute':'mute',{target:p.session}); fetchPanes(); }
 let editingQueueId = 0;
@@ -853,8 +854,9 @@ async function sendKeySeq(keys, ownerKey) {
   ipBusy = true;
   try {
     for (let i = 0; i < keys.length; i++) {
-      if (selectedKey !== targetKey) break;
-      await apiCmd('send_key', { target: targetPane, key: keys[i] }, targetNode, true);
+      if (!sameView(p) || viewIsLocked(p)) return;
+      const result=await apiCmd('send_key', {target:targetPane, instance:p.instance, key:keys[i]}, targetNode, true).catch(()=>null);
+      if (!result?.ok) return toast(result?.error || '按键状态未知，请检查终端', true);
       if (i + 1 < keys.length) await new Promise(r => setTimeout(r, 70));
     }
     if (selectedKey !== targetKey) return;
@@ -885,7 +887,9 @@ async function chooseInteractiveOption(idx, ownerKey) {
   if (!ip.options || idx < 0 || idx >= ip.options.length) return;
   if (ip.options[idx].key) {
     if (typeof haptic === 'function') haptic(12);
-    await sendKeySeq([String(ip.options[idx].key)], p.remote_key);
+    const key=String(ip.options[idx].key);
+    if (p.status==='waiting_input' && /^[yn]$/i.test(key)) return requestApproval(p,key.toLowerCase());
+    await sendKeySeq([key], p.remote_key);
     return;
   }
   if (ip.cursor_idx >= 0) {

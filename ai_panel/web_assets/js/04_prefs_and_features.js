@@ -16,16 +16,38 @@ async function apiPostJson(url, body) {
     return null;
   }
 }
+let sendingPrefs=false, prefFailed=false;
 function syncPrefsPatch(patch) {
-  if (!_prefsReady || _suppressPrefSync || !patch) return;
+  if (_suppressPrefSync || !patch) return;
+  if (!_prefsReady && !patch.pane_settings) return;
   Object.assign(_pendingPrefPatch, patch);
+  if (!_prefsReady || sendingPrefs) return;
   clearTimeout(_prefSyncTimer);
-  _prefSyncTimer = setTimeout(() => {
-    const body = _pendingPrefPatch;
-    _pendingPrefPatch = {};
-    apiPostJson('/api/prefs', body);
-  }, 180);
+  _prefSyncTimer = setTimeout(flushPrefs, 180);
 }
+async function flushPrefs() {
+  if (!_prefsReady || sendingPrefs || !Object.keys(_pendingPrefPatch).length) return;
+  const body=_pendingPrefPatch;
+  _pendingPrefPatch={};
+  sendingPrefs=true;
+  const result=await apiPostJson('/api/prefs',body);
+  sendingPrefs=false;
+  if (!result?.ok) {
+    // Preserve edits made while the previous request was in flight.
+    const pending=_pendingPrefPatch;
+    _pendingPrefPatch={...body,...pending};
+    for (const [key,item] of Object.entries(body.pane_settings||{})) {
+      const next=pending.pane_settings?.[key];
+      if (!next || next.instance===item.instance) _pendingPrefPatch.pane_settings[key]={...item,...next};
+    }
+    if (!prefFailed) toast('偏好尚未同步，网络恢复后将重试',true);
+    prefFailed=true;
+    return;
+  }
+  prefFailed=false;
+  if (Object.keys(_pendingPrefPatch).length) syncPrefsPatch({});
+}
+window.addEventListener('online',flushPrefs);
 async function syncStateFromServer() {
   try {
     const pr = await apiGet('/api/prefs');
@@ -33,6 +55,7 @@ async function syncStateFromServer() {
       const p = pr.prefs;
       _suppressPrefSync = true;
       try {
+        uxApplyPrefs(p);
         if (typeof p.theme === 'string' && _THEMES.includes(p.theme)) applyTheme(p.theme);
         if (typeof p.font_fam === 'string' && _FONT_FAMS.some(x => x.id === p.font_fam)) curFontFam = p.font_fam;
         if (p.font_size != null && !isNaN(parseFloat(p.font_size))) {
@@ -83,6 +106,7 @@ async function syncStateFromServer() {
     }
   } catch (_) {}
   _prefsReady = true;
+  if (Object.keys(_pendingPrefPatch).length) syncPrefsPatch({});
 }
 
 /* ---- Font family & size controls ---- */
@@ -375,7 +399,10 @@ const _THEME_DEFS = [
   { id: 'daylight', label: '晴空', group: 'light', swatch: '#ffffff', metaBg: '#f5f7fa' },
   { id: 'mint', label: '薄荷护眼', group: 'light', swatch: '#dcece2', metaBg: '#eef4f0' },
 ];
-const _THEMES = _THEME_DEFS.map(x => x.id);
+const _THEMES = _THEME_DEFS.map(x => x.id).concat('system');
+const uxScheme = matchMedia('(prefers-color-scheme: dark)');
+let uxSystemTheme=false;
+uxScheme.addEventListener?.('change',()=>{ if (uxSystemTheme) applyTheme('system'); });
 function renderThemeMenu(activeId) {
   const menu = document.getElementById('themeMenu');
   if (!menu) return;
@@ -383,20 +410,22 @@ function renderThemeMenu(activeId) {
   const vscode = _THEME_DEFS.filter(x => x.group === 'vscode');
   const light = _THEME_DEFS.filter(x => x.group === 'light');
   const mk = (x) => `<button type="button" class="theme-opt${x.id===activeId?' active':''}" onclick="selectTheme('${x.id}')"><span class="theme-opt-l"><span class="theme-swatch" style="background:${x.swatch}"></span><span>${x.label}</span></span>${x.id===activeId?'<span class="theme-chk">✓</span>':''}</button>`;
-  menu.innerHTML = `<div class="theme-grp">深色</div>${dark.map(mk).join('')}<div class="theme-grp">VS Code 经典深色</div>${vscode.map(mk).join('')}<div class="theme-grp">浅色</div>${light.map(mk).join('')}`;
+  menu.innerHTML = `<button class="theme-opt" onclick="selectTheme('system')">跟随系统${uxSystemTheme?' ✓':''}</button><div class="theme-grp">深色</div>${dark.map(mk).join('')}<div class="theme-grp">VS Code 经典深色</div>${vscode.map(mk).join('')}<div class="theme-grp">浅色</div>${light.map(mk).join('')}`;
 }
 function applyTheme(t) {
-  const def = _THEME_DEFS.find(x => x.id === t) || _THEME_DEFS[0];
+  uxSystemTheme = t==='system';
+  const effective = uxSystemTheme ? (uxScheme.matches ? 'graphite' : 'daylight') : t;
+  const def = _THEME_DEFS.find(x => x.id === effective) || _THEME_DEFS[0];
   document.documentElement.setAttribute('data-theme', def.id);
-  try { localStorage.setItem('aip_theme', def.id); } catch (_) {}
+  try { localStorage.setItem('aip_theme', uxSystemTheme ? 'system' : def.id); } catch (_) {}
   const lbl = document.getElementById('themeLabel');
   const sw = document.getElementById('themeSwatch');
-  if (lbl) lbl.textContent = def.label;
+  if (lbl) lbl.textContent = uxSystemTheme ? '跟随系统' : def.label;
   if (sw) sw.style.background = def.swatch;
   const metaTc = document.querySelector('meta[name="theme-color"]');
   if (metaTc) metaTc.setAttribute('content', def.metaBg || (def.group === 'light' ? '#f4f1ea' : '#111113'));
   renderThemeMenu(def.id);
-  syncPrefsPatch({ theme: def.id });
+  syncPrefsPatch({ theme: uxSystemTheme ? 'system' : def.id });
 }
 function toggleThemeMenu(ev) {
   if (ev) ev.stopPropagation();

@@ -262,6 +262,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
   const showAct = !!((act && act.active) || p.status === 'running' || (ls && ls.status_line) || optActive);
   const qItems = panePendingQueue(p);
   const meta = data.meta || {};
+  uxFacts = {key:previewKey(p,'facts'), meta, activity:data.live_activity, total:lastTranscriptTotalCount};
   const tok = meta.tokens || (act && act.last_tokens) || null;
   if (!data.available && !msgs.length && !optActive) {
     const isOldAgent = p.node_id !== 'local' && String(data.message || '').includes('远端节点暂请');
@@ -421,7 +422,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     }
     const favActive = isBookmarked(p.remote_key, rawText);
     const favBtn = rawText ? `<button class="msg-copy msg-fav${favActive?' active':''}" onclick="toggleMsgBookmark(${mid},'${esc(m.role)}','${esc(m.ts||'')}',this)" title="${favActive?'取消收藏':'收藏此条消息'}">${favActive?'★ 已收藏':'☆ 收藏'}</button>` : '';
-    const footHtml = rawText ? `<div class="msg-foot">${ts ? `<span>${esc(ts)}</span>` : ''}${quoteJumpHtml}${favBtn}<button class="msg-copy" onclick="copyText(msgCopyStore[${mid}],'已复制')">复制</button></div>` : '';
+    const footHtml = rawText ? `<div class="msg-foot">${ts ? `<span>${esc(ts)}</span>` : ''}${quoteJumpHtml}<button class="msg-copy" onclick="uxMessage(this,'quote')">引用</button>${favBtn}<button class="msg-copy" onclick="uxMessage(this,'message')" aria-label="消息操作">•••</button><button class="msg-copy" onclick="copyText(msgCopyStore[${mid}],'已复制')">复制</button></div>` : '';
     const msgIdAttr = isUser ? ` id="umsg_${idx}" data-msg-idx="${idx}"` : '';
     let userImgsHtml = '';
     if (isUser && m.text) {
@@ -446,7 +447,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     const roleHdr = !isUser
       ? `<div class="msg-role-hdr"><span class="msg-role-dot"></span><span class="msg-role-name">${esc(String(data.tool || p.tool || 'AI').toUpperCase())}</span>${ts ? `<span class="msg-role-ts">${esc(ts)}</span>` : ''}</div>`
       : '';
-    cardsArr.push(`${dividerHtml}<div${msgIdAttr} data-row="${idx}" data-mid="${esc(m.mid || '')}" data-msig="${esc(_mSig)}" class="msg-card${isUser?' user':''}">${roleHdr}${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`);
+    cardsArr.push(`${dividerHtml}<div${msgIdAttr} data-row="${idx}" data-copy="${mid}" data-mid="${esc(m.mid || '')}" data-msig="${esc(_mSig)}" class="msg-card${isUser?' user':''}">${roleHdr}${toolHtml}${userImgsHtml}${wrappedBody}${footHtml}</div>`);
     nextSigs.push(_mSig);
     nextMsgEnds.push(msgCopyStore.length);
     nextCodeEnds.push(codeCopyStore.length);
@@ -499,6 +500,16 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     }
   }
 
+  if (p.status==='done' && !optActive && _lastAsst) {
+    const facts=[];
+    if (act?.tool_count) facts.push('工具调用 '+Number(act.tool_count)+' 次');
+    if (sessionFileRefs.length) facts.push('引用 '+sessionFileRefs.length+' 个文件');
+    actHtml+=`<div class="ux-finished"><div class="ux-outcome"><strong>本轮已结束</strong>
+      <span class="ux-sub">${esc(facts.join(' · '))}</span></div>
+      <button class="btn btn-sm" onclick="openRightPanel('changes')">工作区改动</button>
+      <button class="btn btn-sm" onclick="openRightPanel('files')">查看产物</button>
+      <button class="btn btn-sm" onclick="uxContinue()">继续提问</button></div>`;
+  }
   let qHtml = '';
   if (qItems.length) {
     qHtml = qItems.map(it => `<div class="queue-inline-card">
@@ -537,6 +548,8 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     if (scroller) scroller.scrollLeft = x;
   }
   lastTranscriptKey = key; lastTranscriptSig = sig;
+  if (rightPanelOpen && rightPanelTab==='prompts') uxOutline();
+  if (rightPanelOpen && rightPanelTab==='files') uxWorkTab();
   if (typeof renderRightOverview === 'function') renderRightOverview();
   if (pendingJumpIdx !== null) {
     const targetIdx = pendingJumpIdx;
@@ -584,6 +597,7 @@ function togglePromptsPanel() {
   else openRightPanel('prompts');
 }
 function renderPromptOutline(fromSearch) {
+  if (rightPanelOpen && rightPanelTab==='prompts') uxOutline();
   if (rightPanelOpen && rightPanelTab === 'prompts' && historyWindow?.before && !historyRequest) loadEarlier(true);
   if (isMobileUI() && (!rightPanelOpen || rightPanelTab !== 'prompts')) return;
   const list = document.getElementById('promptList');

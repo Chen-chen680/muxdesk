@@ -1,6 +1,7 @@
 """Authenticated node/session lists, browser commands and incremental events."""
 
 import json
+import re
 import time
 from typing import Any, Dict, List
 
@@ -161,6 +162,75 @@ def stream(self, app, since=""):
     return
 
 
+def pane_preferences(raw):
+    """Only sync labels and opaque reading cursors, never draft or message text."""
+    result = {}
+    limits = {"alias": 60, "note": 240, "tags": 80, "group": 40}
+    for key, item in list(raw.items())[:300]:
+        if not isinstance(key, str) or "::" not in key or len(key) > 180 or not isinstance(item, dict):
+            continue
+        inst = item.get("instance")
+        if not isinstance(inst, str) or not inst or len(inst) > 256:
+            continue
+        patch = {"instance": inst, "updated": int(time.time() * 1000)}
+        for field, size in limits.items():
+            if isinstance(item.get(field), str):
+                patch[field] = item[field].strip()[:size]
+        if isinstance(item.get("archived"), bool):
+            patch["archived"] = item["archived"]
+        for field in ("read", "mid"):
+            value = item.get(field)
+            if isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9-]{0,64}", value):
+                patch[field] = value
+        result[key] = patch
+    return result
+
+
+def approve_current(app, user, node, args):
+    """Recheck the displayed terminal and claim the prompt once across browser tabs."""
+    from .agent_shared import tail_signature
+    target = args.get("target")
+    snapshot = args.get("approval")
+    invalid = {"ok": False, "not_sent": True, "error": "请求已变化、已处理或已过期，请刷新后重新核对"}
+    if (not isinstance(target, str) or not re.fullmatch(r"%[0-9]+", target)
+            or not isinstance(snapshot, dict) or args.get("decision") not in ("y", "n", "1", "2", "3", "enter")):
+        return invalid
+
+    def current():
+        if node == "local":
+            pane = app.store.get_pane(target)
+        else:
+            pane = app.hub.remote_pane(node, target) if app.hub.is_online(node) else None
+        return (pane and pane.get("status") == "waiting_input" and not pane.get("stale")
+                and pane.get("instance") and pane.get("last_output_hash")
+                and all(pane.get(f) == snapshot.get(f) for f in ("instance", "last_output_hash", "status_since")))
+
+    def execute(cmd, payload):
+        if node == "local":
+            return app.router.execute(cmd, payload, source="web:" + user)
+        return app.hub.call_node(node, cmd, payload)
+
+    if not current():
+        return invalid
+    context = execute("tail", {"target": target, "lines": 24})
+    if not context.get("ok") or (context.get("sig") or tail_signature(24, context)) != snapshot.get("sig"):
+        return invalid
+    key = (node, target, snapshot["instance"], snapshot["last_output_hash"], snapshot.get("status_since"))
+    with app.review_lock:
+        if key in app.reviewed or not current():
+            return invalid
+        if len(app.reviewed) >= 2048:
+            app.reviewed.pop(next(iter(app.reviewed)))
+        app.reviewed[key] = True
+    # A failed transport can mean the key already arrived. Never auto-retry.
+    result = execute("approve", {"target": target, "decision": args["decision"],
+                                 "instance": snapshot["instance"], "review_sig": snapshot["sig"]})
+    if not result.get("ok") and result.get("not_sent"):
+        with app.review_lock:
+            app.reviewed.pop(key, None)
+    return result
+
+
 def command(self, app, user):
     data = self._read_json()
     if not isinstance(data, dict):
@@ -181,7 +251,9 @@ def command(self, app, user):
         return
     if cmd == "send" and args.get("mode") == "when_idle":
         args["queue"] = True
-    if node_id and node_id != "local":
+    if cmd == "approve":
+        res = approve_current(app, user, node_id, args)
+    elif node_id and node_id != "local":
         if cmd not in _REMOTE_ALLOWED_COMMANDS:
             self._send_json(400, {"ok": False, "error": "command '{}' not supported on remote node".format(cmd)})
             return

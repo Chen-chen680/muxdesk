@@ -189,8 +189,17 @@ class CommandRouter:
             pane = self._resolve_pane(target)
             pid = pane["pane_id"] if pane else target
             with self.commands.locks[("local", pid)]:
+                if args.get("instance"):
+                    pane = self._resolve_pane(pid)
+                    if not pane or args["instance"] != pane.get("instance"):
+                        return {"ok": False, "not_sent": True, "error": "目标会话已变化，请刷新"}
                 if pane and pane.get("instance") and not tmux_ctl.verify_instance(pane):
-                    return {"ok": False, "error": "目标会话已变化，请刷新"}
+                    return {"ok": False, "not_sent": True, "error": "目标会话已变化，请刷新"}
+                if c == "approve" and args.get("review_sig"):
+                    from .agent_shared import tail_signature
+                    tail = self._cmd_tail({"target": pid, "lines": 24}, source)
+                    if not tail.get("ok") or tail_signature(24, tail) != args["review_sig"]:
+                        return {"ok": False, "not_sent": True, "error": "终端请求已变化，请重新核对"}
                 return fn(args, source)
         return fn(args, source)
 

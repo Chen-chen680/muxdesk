@@ -13,10 +13,14 @@ _JS_MODULES = (
     "01_core.js",
     "18_view_state.js",
     "19_history.js",
+    "24_ux.js",
     "02_panes_and_views.js",
     "22_transcript.js",
     "03_controls.js",
     "23_composer.js",
+    "25_tools.js",
+    "26_review.js",
+    "27_work.js",
     "21_btw.js",
     "04_prefs_and_features.js",
     "05_data_viewer.js",
@@ -46,7 +50,7 @@ def load_login_html():
 
 
 def load_styles_css():
-    return _read_asset("styles.css")
+    return _read_asset("styles.css") + "\n" + _read_asset("experience.css")
 
 
 def load_app_js():
@@ -99,6 +103,9 @@ APP_CSS = load_styles_css()
 APP_JS = load_app_js()
 CSS_HASH = hashlib.sha1(APP_CSS.encode("utf-8")).hexdigest()[:12]
 _FEATURES = {
+    "tools": ("25_tools.js",),
+    "review": ("26_review.js",),
+    "work": ("27_work.js",),
     "layout": ("07_multi_layout.js",),
     "btw": ("21_btw.js",),
     "models": ("16_models.js",),

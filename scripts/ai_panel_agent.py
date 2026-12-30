@@ -2276,8 +2276,19 @@ class RemoteAgent:
                 return {"ok": False, "error": "排队由 Hub 调度，请升级 Hub", "not_sent": True}
             return self._deliver(target, args, cmd == "deliver")
 
+        if cmd in ("approve", "send_key") and args.get("instance"):
+            target = str(args.get("target", ""))
+            rc, out, _ = run_cmd(["tmux", "display-message", "-p", "-t", target,
+                                  "#{pid}:#{session_created}:#{pane_pid}:#{pane_current_command}"])
+            if rc or out.strip() != args["instance"]:
+                return {"ok": False, "not_sent": True, "error": "目标会话已变化，请刷新"}
+
         if cmd == "approve":
             target = str(args.get("target", ""))
+            if args.get("review_sig"):
+                tail = self._execute("tail", {"target": target, "lines": 24})
+                if not tail.get("ok") or tail.get("sig") != args["review_sig"]:
+                    return {"ok": False, "not_sent": True, "error": "终端请求已变化，请重新核对"}
             dec = str(args.get("decision", "y")).lower()
             key = {"y": "y", "yes": "y", "n": "n", "no": "n", "enter": "Enter"}.get(dec, dec)
             if key not in ("y", "n", "Enter", "1", "2", "3"):

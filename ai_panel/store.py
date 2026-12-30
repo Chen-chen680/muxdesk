@@ -730,11 +730,21 @@ class StateStore:
                 return {}
 
     def set_user_prefs(self, username: str, prefs: Dict[str, Any]) -> Dict[str, Any]:
-        merged = self.get_user_prefs(username)
-        for k, v in (prefs or {}).items():
-            if isinstance(k, str) and len(k) <= 40:
-                merged[k] = v
         with self._lock:
+            merged = self.get_user_prefs(username)
+            for k, v in (prefs or {}).items():
+                if k == "pane_settings" and isinstance(v, dict):
+                    # Apply per-pane patches atomically. Reading on a second device
+                    # must never erase a label or archive decision.
+                    current = merged.get(k) or {}
+                    for key, patch in v.items():
+                        prev = current.pop(key, {})
+                        if prev.get("instance") != patch["instance"]:
+                            prev = {}
+                        current[key] = dict(prev, **patch)
+                    merged[k] = dict(list(current.items())[-300:])
+                elif isinstance(k, str) and len(k) <= 40:
+                    merged[k] = v
             self._conn.execute(
                 "INSERT OR REPLACE INTO user_prefs (username, prefs_json, updated_at) VALUES (?, ?, ?)",
                 (username, json.dumps(merged, ensure_ascii=False), time.time()),

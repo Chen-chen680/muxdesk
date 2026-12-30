@@ -56,6 +56,7 @@ function _mlSaveState() {
 }
 
 function _syncMultiModeUI() {
+  if (multiLayoutActive) cancelUXSend();
   try {
     localStorage.setItem('aip_layout_open_v1', multiLayoutActive ? '1' : '0');
     if (multiLayoutActive) {
@@ -776,7 +777,8 @@ async function mlSendKey(idx, keyName) {
   const lay = _mlActiveLayout();
   const p = lay && lay.slots[idx] ? _mlFindPane(lay.slots[idx].key) : null;
   if (!p) return;
-  await apiCmd('send_key', { target: p.pane_id, key: keyName }, p.node_id, true);
+  if (p.status==='waiting_input' && /^[yn]$/i.test(keyName)) return requestApproval(p,keyName.toLowerCase());
+  await apiCmd('send_key', {target:p.pane_id, instance:p.instance, key:keyName}, p.node_id, true);
   setTimeout(() => { mlRefreshSlot(idx, false); fetchPanes(); }, 350);
 }
 function mlOpenModelForSlot(idx, ev) {

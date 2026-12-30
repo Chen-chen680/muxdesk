@@ -378,7 +378,7 @@ function exportBookmarksMd() {
 updateFavCount();
 
 const _THEME_DEFS = [
-  { id: 'graphite', label: '石墨', group: 'dark', swatch: '#18181b', metaBg: '#111113' },
+  { id: 'graphite', label: '石墨', group: 'dark', swatch: '#222b43', metaBg: '#171b26' },
   { id: 'slate', label: '靛青', group: 'dark', swatch: '#1e293b', metaBg: '#0f172a' },
   { id: 'tokyo', label: '东京夜', group: 'dark', swatch: '#24283b', metaBg: '#16161e' },
   { id: 'nord', label: '极光', group: 'dark', swatch: '#4c566a', metaBg: '#242933' },
@@ -396,21 +396,24 @@ const _THEME_DEFS = [
   { id: 'night-owl', label: 'Night Owl', group: 'vscode', swatch: '#7fdbca', metaBg: '#01111d' },
   { id: 'synthwave84', label: "SynthWave '84", group: 'vscode', swatch: '#ff7edb', metaBg: '#1f1c2e' },
   { id: 'paper', label: '暖纸', group: 'light', swatch: '#f4f1ea', metaBg: '#f4f1ea' },
-  { id: 'daylight', label: '晴空', group: 'light', swatch: '#ffffff', metaBg: '#f5f7fa' },
+  { id: 'daylight', label: '晴空', group: 'light', swatch: '#edf0ff', metaBg: '#ffffff' },
   { id: 'mint', label: '薄荷护眼', group: 'light', swatch: '#dcece2', metaBg: '#eef4f0' },
 ];
 const _THEMES = _THEME_DEFS.map(x => x.id).concat('system');
 const uxScheme = matchMedia('(prefers-color-scheme: dark)');
 let uxSystemTheme=false;
 uxScheme.addEventListener?.('change',()=>{ if (uxSystemTheme) applyTheme('system'); });
+function currentTheme() {
+  return uxSystemTheme ? 'system' : document.documentElement.dataset.theme;
+}
 function renderThemeMenu(activeId) {
   const menu = document.getElementById('themeMenu');
   if (!menu) return;
   const dark = _THEME_DEFS.filter(x => x.group === 'dark');
   const vscode = _THEME_DEFS.filter(x => x.group === 'vscode');
   const light = _THEME_DEFS.filter(x => x.group === 'light');
-  const mk = (x) => `<button type="button" class="theme-opt${x.id===activeId?' active':''}" onclick="selectTheme('${x.id}')"><span class="theme-opt-l"><span class="theme-swatch" style="background:${x.swatch}"></span><span>${x.label}</span></span>${x.id===activeId?'<span class="theme-chk">✓</span>':''}</button>`;
-  menu.innerHTML = `<button class="theme-opt" onclick="selectTheme('system')">跟随系统${uxSystemTheme?' ✓':''}</button><div class="theme-grp">深色</div>${dark.map(mk).join('')}<div class="theme-grp">VS Code 经典深色</div>${vscode.map(mk).join('')}<div class="theme-grp">浅色</div>${light.map(mk).join('')}`;
+  const mk = (x) => `<button type="button" aria-pressed="${x.id===activeId}" class="theme-opt${x.id===activeId?' active':''}" onclick="selectTheme('${x.id}')"><span class="theme-opt-l"><span class="theme-swatch" style="background:${x.swatch}"></span><span>${x.label}</span></span>${x.id===activeId?'<span class="theme-chk">✓</span>':''}</button>`;
+  menu.innerHTML = `<button class="theme-opt${uxSystemTheme?' active':''}" aria-pressed="${uxSystemTheme}" onclick="selectTheme('system')">跟随系统${uxSystemTheme?' ✓':''}</button><div class="theme-grp">深色</div>${dark.map(mk).join('')}<div class="theme-grp">VS Code 经典深色</div>${vscode.map(mk).join('')}<div class="theme-grp">浅色</div>${light.map(mk).join('')}`;
 }
 function applyTheme(t) {
   uxSystemTheme = t==='system';
@@ -424,7 +427,8 @@ function applyTheme(t) {
   if (sw) sw.style.background = def.swatch;
   const metaTc = document.querySelector('meta[name="theme-color"]');
   if (metaTc) metaTc.setAttribute('content', def.metaBg || (def.group === 'light' ? '#f4f1ea' : '#111113'));
-  renderThemeMenu(def.id);
+  renderThemeMenu(currentTheme());
+  if (typeof syncThemePicker === 'function') syncThemePicker();
   syncPrefsPatch({ theme: uxSystemTheme ? 'system' : def.id });
 }
 function toggleThemeMenu(ev) {
@@ -441,8 +445,7 @@ function closeThemeMenu() {
 }
 function selectTheme(id) { applyTheme(id); closeThemeMenu(); }
 function cycleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme') || 'graphite';
-  applyTheme(_THEMES[(_THEMES.indexOf(cur) + 1) % _THEMES.length]);
+  applyTheme(_THEMES[(_THEMES.indexOf(currentTheme()) + 1) % _THEMES.length]);
 }
 applyTheme((function(){ try { return localStorage.getItem('aip_theme') || 'graphite'; } catch (_) { return 'graphite'; } })());
 

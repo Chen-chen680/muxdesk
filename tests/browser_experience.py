@@ -214,6 +214,45 @@ def review(page, requests, panes, messages):
     print("Stale approval disabled, offline node visible, simulated double click submitted once")
 
 
+def appearance(page, requests, panes, messages):
+    """Exercise the real theme picker, saved preference and pre-paint bootstrap."""
+    from ai_panel.web_static import BOOT_JS, LOGIN_HTML
+
+    page.route("**/api/prefs", lambda r: r.fulfill(json=dict(ok=True, prefs={})))
+    page.emulate_media(color_scheme="dark")
+    page.evaluate("uxOpen('settings')")
+    page.wait_for_selector(".palette-grid")
+    assert page.locator("[data-palette]").count() == page.evaluate("_THEMES.length")
+    page.tap("[data-palette=system]")
+    page.wait_for_function("() => currentTheme()==='system' && document.documentElement.dataset.theme==='graphite'")
+    page.emulate_media(color_scheme="light")
+    page.wait_for_function("() => document.documentElement.dataset.theme==='daylight'")
+    assert page.locator("#themeMenu [aria-pressed=true]").count() == 1
+    assert page.locator("[data-palette][aria-pressed=true]").get_attribute("data-palette") == "system"
+    page.tap(".palette-more summary")
+    assert page.evaluate("""() => {
+      const host=uxEl('uxBody');
+      return host.scrollWidth<=host.clientWidth+1 &&
+        Array.from(host.querySelectorAll('[data-palette]')).every(b=>b.offsetHeight>=44 && b.offsetWidth>=44);
+    }""")
+    page.tap("[data-palette=tokyo]")
+    page.emulate_media(color_scheme="dark")
+    page.wait_for_function("() => currentTheme()==='tokyo' && localStorage.getItem('aip_theme')==='tokyo'")
+    page.tap("[data-palette=daylight]")
+    page.wait_for_function("() => !sendingPrefs && !Object.keys(_pendingPrefPatch).length")
+    page.route("**/static/app.js*", lambda r: r.fulfill(
+        content_type="application/javascript; charset=utf-8",
+        body="window.themeBeforeApp=document.documentElement.dataset.theme;\n" + BOOT_JS))
+    page.reload()
+    page.wait_for_function("() => window.themeBeforeApp==='daylight' && currentTheme()==='daylight'")
+    page.route("**/login", lambda r: r.fulfill(content_type="text/html; charset=utf-8", body=LOGIN_HTML))
+    page.goto("http://phone.test/login")
+    assert page.evaluate("""() => document.documentElement.dataset.theme==='daylight' &&
+        document.querySelector('.logo svg') && document.body.scrollWidth<=innerWidth""")
+    assert not requests["/api/command"]
+    print("Theme gallery, system changes, saved colors before boot and login OK")
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -222,5 +261,6 @@ if __name__ == "__main__":
             exercise(browser.new_page(viewport=dict(width=1280, height=840)), review)
             exercise(browser.new_page(viewport=dict(width=1280, height=840)), preferences)
             exercise(browser.new_page(viewport=dict(width=390, height=844), is_mobile=True, has_touch=True), delayed_send)
+            exercise(browser.new_page(viewport=dict(width=320, height=568), is_mobile=True, has_touch=True), appearance)
         finally:
             browser.close()

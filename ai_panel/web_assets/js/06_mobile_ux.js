@@ -325,29 +325,51 @@ function openMobQuickSheet() {
   const body = document.getElementById('mobQuickSheetBody');
   if (!body) return;
   body.replaceChildren();
-  const section=(title, actions)=>{
+  const section=(title, actions, selected)=>{
     uxAdd(body,'div',title,'mob-sec-lbl');
     const grid=uxAdd(body,'div','','mob-grid');
-    for(const [label,run] of actions) uxBtn(grid,label,()=>{
-      closeMobSheet('mobQuickSheet');
-      if (sameView(p)) run();
-    },'mob-act-btn');
+    for (const [i,[label,run,path]] of actions.entries()) {
+      const button=uxBtn(grid,label,()=>{
+        closeMobSheet('mobQuickSheet');
+        if (sameView(p)) run();
+      },'mob-act-btn');
+      if (path) {
+        const ns='http://www.w3.org/2000/svg';
+        const icon=document.createElementNS(ns,'svg');
+        icon.setAttribute('viewBox','0 0 24 24');
+        icon.setAttribute('class','ico');
+        icon.setAttribute('aria-hidden','true');
+        const stroke=document.createElementNS(ns,'path');
+        stroke.setAttribute('d',path);
+        icon.append(stroke);
+        button.prepend(icon);
+      }
+      if (selected!==undefined) button.setAttribute('aria-pressed',String(i===selected));
+    }
   };
   section('添加上下文',[
-    ['上传图片',pickImageFiles],['文件引用',()=>uxOpen('files')],['引用消息',()=>uxOpen('messages')],
-    ['项目记忆',()=>uxOpen('memory')],['我的收藏',()=>uxOpen('favorites')],['提示词模板',()=>uxOpen('templates')]
+    ['上传图片',pickImageFiles,'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2ZM3 17l6-6 4 4 3-3 5 5M15 8h.01'],
+    ['文件引用',()=>uxOpen('files'),'M5 3h9l5 5v13H5ZM14 3v6h5M9 13h6M9 17h4'],
+    ['引用消息',()=>uxOpen('messages'),'M5 4h14q2 0 2 2v10q0 2-2 2H9l-6 3V6q0-2 2-2ZM9 9l-1 3h2m5-3-1 3h2'],
+    ['项目记忆',()=>uxOpen('memory'),'M12 6Q8 3 3 5v14q6-2 9 1 3-3 9-1V5q-5-2-9 1v14'],
+    ['我的收藏',()=>uxOpen('favorites'),'m12 3 3 6 6.5 1-4.8 4.6 1.2 6.4-5.9-3-5.9 3 1.2-6.4L2.5 10 9 9Z'],
+    ['提示词模板',()=>uxOpen('templates'),'M3 4h18v16H3ZM3 10h18M10 10v10']
   ]);
   section('编辑与发送',[
-    ['全屏编辑',()=>uxOpen('edit')],['发送预览',()=>uxOpen('preview')],['草稿箱',()=>uxOpen('drafts')],
-    ['旁路提问',()=>openBtwModal()],['快捷命令',()=>openSkillsModal()],['发送设置',()=>uxOpen('settings')]
+    ['全屏编辑',()=>uxOpen('edit'),'M9 4H4v5m11 11h5v-5M6 18l1-4L18 3l3 3-11 11Z'],
+    ['发送预览',()=>uxOpen('preview'),'M2 12q10-16 20 0-10 16-20 0ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0'],
+    ['草稿箱',()=>uxOpen('drafts'),'M3 13l3-9h12l3 9v7H3ZM3 13h6l1 3h4l1-3h6'],
+    ['旁路提问',()=>openBtwModal(),'M6 3v18M6 17C6 9 17 15 17 6m-4 1 4-4 4 4'],
+    ['快捷命令',()=>openSkillsModal(),'m5 6 6 6-6 6m8 0h6'],
+    ['发送设置',()=>uxOpen('settings'),'M3 7h3m5 0h10M3 17h10m5 0h3M6 5h5v4H6ZM13 15h5v4h-5Z']
   ]);
   const modes=['直接发送','暂存草稿','空闲时发送'];
   const active=uxEl('queueSend').checked ? 1 : uxEl('whenIdle').checked ? 2 : 0;
-  section('发送方式',modes.map((label,i)=>[(active===i?'✓ ':'')+label,()=>{
+  section('发送方式',modes.map((label,i)=>[label,()=>{
     uxEl('queueSend').checked=i===1;
     uxEl('whenIdle').checked=i===2;
     changeSendMode(uxEl(i===1?'queueSend':'whenIdle'));
-  }]));
+  }]),active);
   const cmds=['/status','/diff','/model','/btw','/memory','/compact','/skills','/help'];
   if (['agy','claude'].includes(p.tool)) cmds.push('/artifact');
   section('常用命令',cmds.map(cmd=>[cmd,()=>runMobQuickCmd(cmd)]));

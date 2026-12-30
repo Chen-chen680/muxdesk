@@ -121,11 +121,45 @@ function uxOrganize() {
   search.oninput=render;
   render();
 }
+// Scope each miniature to the real palette. Only the root changes on selection.
+function syncThemePicker() {
+  for (const button of uxEl('uxBody').querySelectorAll('[data-palette]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.palette === currentTheme()));
+  }
+}
+function themePicker(body) {
+  uxAdd(body,'strong','界面主题');
+  function grid(parent, items, cls='') {
+    const row=uxAdd(parent,'div','','palette-grid '+cls);
+    for (const item of items) {
+      const button=uxBtn(row,'',()=>applyTheme(item.id),'palette-choice');
+      button.dataset.palette=item.id;
+      const preview=uxAdd(button,'span','','palette-preview');
+      preview.setAttribute('aria-hidden','true');
+      if (item.id!=='system') preview.dataset.theme=item.id;
+      for (const part of ['sidebar','message','reply','submit']) uxAdd(preview,'i','','sample-'+part);
+      uxAdd(button,'span',item.label,'palette-name');
+    }
+  }
+  const primary=['graphite','daylight'];
+  grid(body,[{id:'system',label:'跟随系统'},..._THEME_DEFS.filter(x=>primary.includes(x.id))]);
+  const more=uxAdd(body,'details','','palette-more');
+  const others=_THEME_DEFS.filter(x=>!primary.includes(x.id));
+  const selected=others.find(x=>x.id===currentTheme());
+  more.open=!!selected;
+  uxAdd(more,'summary','更多主题 · '+others.length);
+  for (const [group,name] of [['light','浅色'],['dark','深色'],['vscode','编辑器主题']]) {
+    uxAdd(more,'div',name,'ux-sub');
+    grid(more,others.filter(x=>x.group===group),'palette-small');
+  }
+  syncThemePicker();
+}
 function uxSettings() {
   const body=uxDialog('外观与发送偏好');
+  const settings=uxAdd(body,'div','','ux-settings');
   function choices(label,options,value,change) {
-    uxAdd(body,'strong',label);
-    const row=uxAdd(body,'div','','ux-actions');
+    uxAdd(settings,'strong',label);
+    const row=uxAdd(settings,'div','','ux-actions density-options');
     for(const [id,name] of options) {
       const b=uxBtn(row,name,()=>{
         change(id);
@@ -134,21 +168,21 @@ function uxSettings() {
       b.setAttribute('aria-pressed',String(id===value));
     }
   }
-  choices('主题',[['system','跟随系统'],['graphite','深色'],['daylight','浅色']],
-    uxSystemTheme?'system':document.documentElement.dataset.theme,applyTheme);
+  themePicker(settings);
   choices('信息密度',[['compact','紧凑'],['normal','标准'],['roomy','舒适']],
     document.documentElement.dataset.density||'normal',density=>{
       document.documentElement.dataset.density=density;
       syncPrefsPatch({density});
     });
+  uxAdd(settings,'strong','发送与阅读');
   for (const [id,label] of [['uxDelay','直接发送普通消息前等待 3 秒，可撤销'],['autoScroll','跟随最新回复'],['memSuggestEnabled','推荐相关记忆']]) {
-    const line=uxAdd(body,'label','','ux-select');
-    const input=uxAdd(line,'input'); input.type='checkbox';
+    const line=uxAdd(settings,'label','','ux-select');
+    const input=uxAdd(line,'input'); input.type='checkbox'; input.setAttribute('role','switch');
     input.checked=uxEl(id).checked;
     input.onchange=()=>{ if (input.checked!==uxEl(id).checked) uxEl(id).click(); };
     uxAdd(line,'span',label);
   }
-  uxAdd(body,'small','快捷命令、终端按键和队列操作立即生效。等待期间切换会话、离开页面或修改正文会取消发送。','ux-sub');
+  uxAdd(settings,'small','快捷命令、终端按键和队列操作立即生效。等待期间切换会话、离开页面或修改正文会取消发送。','ux-sub');
 }
 function uxPicker(kind,p) {
   const titles={files:'文件引用',messages:'引用消息',templates:'提示词模板',favorites:'我的收藏',memory:'项目记忆',drafts:'本机草稿箱'};

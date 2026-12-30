@@ -26,7 +26,7 @@ from .view_reads import ViewReads
 from .agent_shared import tail_signature
 from .router import CommandRouter
 from .tasks import TaskService
-from .web_static import APP_CSS, APP_HTML, APP_HTML_SPLIT, BOOT_JS, FEATURE_JS, FEATURE_VERSIONS, CSS_HASH, JS_HASH, LOGIN_HTML
+from .web_static import BRAND_SVG, APP_CSS, APP_HTML, APP_HTML_SPLIT, BOOT_JS, FEATURE_JS, FEATURE_VERSIONS, CSS_HASH, JS_HASH, LOGIN_HTML
 
 logger = logging.getLogger("ai_panel.web")
 
@@ -569,8 +569,8 @@ class WebConsoleServer:
                         "description": "Zero-dependency tmux mission control for AI coding CLIs",
                         "start_url": "/",
                         "display": "standalone",
-                        "background_color": "#111113",
-                        "theme_color": "#161619",
+                        "background_color": "#11151f",
+                        "theme_color": "#171b26",
                         "icons": [
                             {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
                         ],
@@ -579,14 +579,7 @@ class WebConsoleServer:
                     return
 
                 if path == "/icon.svg":
-                    svg = (
-                        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">'
-                        '<rect width="192" height="192" rx="40" fill="#161619"/>'
-                        '<rect x="20" y="20" width="152" height="152" rx="28" fill="#f4f4f5"/>'
-                        '<text x="96" y="114" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Inter,sans-serif" '
-                        'font-size="68" font-weight="800" letter-spacing="-3" fill="#111113">MX</text>'
-                        '</svg>'
-                    ).encode("utf-8")
+                    svg = BRAND_SVG.encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
                     self.send_header("Content-Length", str(len(svg)))

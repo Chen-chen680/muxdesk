@@ -45,8 +45,17 @@ def _read_asset(*parts):
         return f.read()
 
 
+BRAND_SVG = _read_asset("brand.svg").strip()
+
+
+def _load_page(name):
+    return (_read_asset(name)
+            .replace("<!--MUXDESK_MARK-->", BRAND_SVG)
+            .replace("/*__MUXDESK_THEME__*/", _read_asset("theme-init.js")))
+
+
 def load_login_html():
-    return _read_asset("login.html")
+    return _load_page("login.html")
 
 
 def load_styles_css():
@@ -58,7 +67,7 @@ def load_app_js():
 
 
 def load_app_html():
-    html_skel = _read_asset("index.html")
+    html_skel = _load_page("index.html")
     css = load_styles_css()
     js = load_app_js()
     return (
@@ -86,7 +95,7 @@ _EARLY_READ = """<script>
 
 def load_app_html_split(css_hash="", js_hash=""):
     """Return lightweight HTML shell referencing versioned immutable static assets."""
-    html_skel = _read_asset("index.html")
+    html_skel = _load_page("index.html")
     c_ver = css_hash or CSS_HASH
     j_ver = js_hash or JS_HASH
     return (

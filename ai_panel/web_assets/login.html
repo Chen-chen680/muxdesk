@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#111113">
+<meta name="theme-color" content="#171b26">
+<script type="text/javascript">/*__MUXDESK_THEME__*/</script>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/manifest.json">
@@ -11,67 +12,65 @@
 <title>MuxDesk · 登录</title>
 <style>
   :root {
-    --bg: #111113;
-    --panel: #18181b;
-    --border: rgba(255, 255, 255, 0.085);
-    --text: #ececef;
-    --muted: #8b8b93;
-    --accent: #e4e4e7;
-    --danger: #f87171;
+    color-scheme:dark;
+    --bg:#11151f; --panel:#171b26; --field:#11151f;
+    --text:#f5f7ff; --muted:#a0abc4; --border:#323a4f;
+    --primary:#adbaff; --on-primary:#111a44; --danger:#ff8e98;
+    --glow:rgba(105,117,244,.15); --shadow:rgba(5,9,23,.3);
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root:is([data-theme="daylight"],[data-theme="mint"],[data-theme="paper"]) {
+    color-scheme:light;
+    --bg:#f3f5fb; --panel:#fff; --field:#fcfcff;
+    --text:#171e36; --muted:#596683; --border:#d8deec;
+    --primary:#4d55d2; --on-primary:#fff; --danger:#bf3048;
+    --glow:rgba(105,117,244,.11); --shadow:rgba(44,57,107,.10);
+  }
+  * { box-sizing:border-box; margin:0; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    background: radial-gradient(circle at 50% 0%, #1c1c21 0%, var(--bg) 55%);
-    color: var(--text); min-height: 100vh; display: flex;
-    align-items: center; justify-content: center; padding: 20px;
-    -webkit-font-smoothing: antialiased;
+    font-family:-apple-system,BlinkMacSystemFont,"Inter","PingFang SC","Microsoft YaHei",sans-serif;
+    background:radial-gradient(ellipse at 50% 24%,var(--glow),transparent 62%),var(--bg);
+    color:var(--text); min-height:100vh; min-height:100dvh; display:grid;
+    place-items:center; padding:20px; -webkit-font-smoothing:antialiased;
   }
   .card {
-    width: 100%; max-width: 372px; background: var(--panel);
-    border: 1px solid var(--border); border-radius: 16px; padding: 34px 28px 28px;
-    box-shadow: 0 24px 60px rgba(0, 0, 0, .48);
+    width:min(100%,384px); min-width:0; background:var(--panel); padding:32px clamp(20px,6vw,32px) 28px;
+    border:1px solid var(--border); border-radius:22px; box-shadow:0 22px 68px var(--shadow);
   }
-  .brand { display: flex; align-items: center; gap: 11px; margin-bottom: 8px; }
-  .logo {
-    width: 32px; height: 32px; border-radius: 9px;
-    background: #f4f4f5; color: #111113;
-    display: flex; align-items: center; justify-content: center;
-    font-weight: 800; font-size: 13px; letter-spacing: -.4px;
+  .brand { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
+  .logo { display:flex; width:40px; height:40px; }
+  .logo svg { width:100%; height:100%; }
+  h1 { font-size:23px; font-weight:700; letter-spacing:-.6px; }
+  .sub { font-size:14px; color:var(--muted); margin-bottom:26px; line-height:1.6; }
+  label { display:block; font-size:13px; font-weight:500; margin-bottom:8px; }
+  input,button {
+    width:100%; height:46px; font-family:inherit; font-size:15px; border-radius:12px;
+    padding:0 13px; border:0;
   }
-  h1 { font-size: 19px; font-weight: 600; letter-spacing: -.3px; }
-  .sub { font-size: 13px; color: var(--muted); margin-bottom: 24px; line-height: 1.5; }
-  label { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-bottom: 6px; }
-  input {
-    width: 100%; background: #111113; border: 1px solid var(--border); color: var(--text);
-    border-radius: 9px; padding: 10px 12px; font-size: 14px; margin-bottom: 14px; outline: none;
-    transition: border-color .15s, box-shadow .15s;
-  }
-  input:focus { border-color: rgba(255, 255, 255, .28); box-shadow: 0 0 0 3px rgba(255, 255, 255, .06); }
-  button {
-    width: 100%; background: #f4f4f5; color: #111113; font-weight: 600; font-size: 13.5px;
-    border: none; border-radius: 9px; padding: 11px; cursor: pointer; margin-top: 4px;
-    transition: opacity .15s, transform .1s;
-  }
-  button:hover { opacity: .92; }
-  button:active { transform: translateY(1px); }
-  button:disabled { opacity: .55; cursor: wait; }
-  .err { margin-top: 12px; font-size: 12.5px; color: var(--danger); min-height: 18px; text-align: center; }
+  input { background:var(--field); border:1px solid var(--border); color:var(--text); margin-bottom:19px; }
+  input::placeholder { color:var(--muted); font-size:14px; }
+  input:focus { border-color:var(--primary); outline:3px solid var(--glow); }
+  button { background:var(--primary); color:var(--on-primary); font-weight:600; cursor:pointer; margin-top:6px; }
+  button:focus-visible { outline:2px solid var(--primary); outline-offset:3px; }
+  button:hover { filter:brightness(1.06); }
+  button:disabled { opacity:.55; cursor:wait; }
+  .err { margin-top:14px; font-size:13px; color:var(--danger); text-align:center; }
+  .err:empty { display:none; }
+  @media(max-width:860px) {input {font-size:16px;}}
 </style>
 </head>
 <body>
   <form class="card" id="loginForm">
     <div class="brand">
-      <div class="logo">AI</div>
+      <div class="logo"><!--MUXDESK_MARK--></div>
       <h1>MuxDesk</h1>
     </div>
-    <p class="sub">多机 tmux AI 会话统一控制台</p>
+    <p class="sub">登录后继续管理各节点的 AI 会话</p>
     <label for="username">账号</label>
-    <input id="username" name="username" autocomplete="username" autofocus required placeholder="username">
+    <input id="username" name="username" autocomplete="username" autofocus required placeholder="输入账号">
     <label for="password">密码</label>
     <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="输入访问密码">
-    <button type="submit" id="submitBtn">登 录</button>
-    <div class="err" id="errBox"></div>
+    <button type="submit" id="submitBtn">登录</button>
+    <div class="err" id="errBox" role="alert"></div>
   </form>
 <script>
 document.getElementById('loginForm').addEventListener('submit', async (e) => {

@@ -422,7 +422,7 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     }
     const favActive = isBookmarked(p.remote_key, rawText);
     const favBtn = rawText ? `<button class="msg-copy msg-fav${favActive?' active':''}" onclick="toggleMsgBookmark(${mid},'${esc(m.role)}','${esc(m.ts||'')}',this)" title="${favActive?'取消收藏':'收藏此条消息'}">${favActive?'★ 已收藏':'☆ 收藏'}</button>` : '';
-    const footHtml = rawText ? `<div class="msg-foot">${ts ? `<span>${esc(ts)}</span>` : ''}${quoteJumpHtml}<button class="msg-copy" onclick="uxMessage(this,'quote')">引用</button>${favBtn}<button class="msg-copy" onclick="uxMessage(this,'message')" aria-label="消息操作">•••</button><button class="msg-copy" onclick="copyText(msgCopyStore[${mid}],'已复制')">复制</button></div>` : '';
+    const footHtml = rawText ? `<div class="msg-foot">${ts ? `<span>${esc(ts)}</span>` : ''}${quoteJumpHtml}<button class="msg-copy msg-quote" onclick="uxMessage(this,'quote')">引用</button>${favBtn}<button class="msg-copy" onclick="uxMessage(this,'message')" aria-label="消息操作">•••</button><button class="msg-copy msg-clipboard" onclick="copyText(msgCopyStore[${mid}],'已复制')">复制</button></div>` : '';
     const msgIdAttr = isUser ? ` id="umsg_${idx}" data-msg-idx="${idx}"` : '';
     let userImgsHtml = '';
     if (isUser && m.text) {

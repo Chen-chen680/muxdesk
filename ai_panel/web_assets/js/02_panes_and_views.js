@@ -2691,9 +2691,9 @@ function markPaneRead(rk, batch=false) {
   }
   if (!batch) renderList();
 }
-async function openTasks() {
+async function openTasks(id, step) {
   if (typeof startTasks !== 'function' && !await loadFeature('tasks')) return;
-  startTasks();
+  startTasks(id, step);
 }
 const TERM_OVERLAY_CMDS = new Set([
   '/status','/usage','/cost','/context','/quota','/credits',

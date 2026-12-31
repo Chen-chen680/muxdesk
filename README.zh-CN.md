@@ -48,6 +48,7 @@
 | **手机端远程操控** | 响应式主从切换布局、`100dvh` 键盘安全区 Markdown 输入栏、返回按钮跨会话未读徽标、一键 `y`/`n`/Ctrl-C 审批与交互按键栏。 |
 | **完整 CLI 能力适配** | 支持 `/model` 与 `/effort` 切换、`/status` / `/usage` / `/cost`（含周额度进度条）、Skills 与斜杠命令发现、Git Diff 预览与复制（`+N/-M`）、可视化目录选择与新建目录。 |
 | **多机 Hub 统一接入** | 远端机器仅需一条 `curl` + `python3` 命令即可接入（支持一键与批量 `self_update` 升级），统一在一个网页中管理。 |
+| **可视化工作流** | 在「任务 → 开发与验证模板」中为实现、测试、审查和汇总选择会话。桌面可连线，手机可勾选依赖。支持并行执行、按需传递摘要、人工核对和失败交接。[使用与验证说明](docs/A2A_WORKFLOW_PLAN.zh-CN.md) |
 | **跨节点 A2A 调用** | 支持任意机器上的 Agent 或脚本通过 Bearer `agent_token` 发现、查看、发送指令、`ask`（发送并等待回复）或 `spawn` 远端新会话。 |
 | **隐私与安全优先** | 默认清洗 ANSI 转义与自动脱敏常见 API Key / Token，控制 socket 权限 `0600`，Web 端使用 PBKDF2-HMAC-SHA256 密码哈希，Hook 安装默认 `--dry-run`。 |
 
@@ -175,6 +176,8 @@ nohup python3 ai_panel_agent.py \
 ### 跨节点 Agent-to-Agent（A2A）调用
 
 默认本机 Hub 可以读取配置或本机数据库中自动生成的令牌。指定外部 Hub 时通过 `--token` 或 `AI_PANEL_TOKEN` 提供对应令牌。`ask` 成功返回 0，等待审批返回 2，超时返回 124，错误或会话退出返回 1。
+
+**升级至 0.3.43**　沿用 schema v5。先暂停任务，核对在途指令并备份配置和数据库，再重启 Hub，刷新已打开的页面。工作流默认开放跨节点结果传递，每次跨节点交接都需要人工批准。分阶段开放可设置 `MUXDESK_WORKFLOWS=read` 或 `run`。回退旧版前请隔离新格式任务，参见[工作流发布前检查](docs/A2A_WORKFLOW_PLAN.zh-CN.md#发布前检查)。
 
 **升级至 0.3.42**　沿用 schema v5。先更新 Hub 并刷新页面，再逐个更新 Agent 以启用增量心跳。旧版 Agent 仍可发送完整快照。
 
@@ -306,7 +309,7 @@ python3 -m unittest discover -s tests -q
 
 [前端优化计划](docs/FRONTEND_PLAN.zh-CN.md)涵盖手机端阅读稳定性、会话切换、长对话加载和首屏性能的验收标准。
 
-- [ ] 基于 A2A 的多 Agent 可视化工作流编排（DAG / 并行协作）
+- [ ] [基于 A2A 的多 Agent 可视化工作流编排（DAG / 并行协作）](docs/A2A_WORKFLOW_PLAN.zh-CN.md) · 核心功能已实现，待真机和生产灰度验收
 - [x] 提供 `bin/muxdesk` CLI 命令别名（与 `bin/ai-panel` 并存）
 - [x] 通用 Slack / Discord / Telegram / 自定义 Webhook 通知适配器与免打扰时段
 - [x] SSE 实时推送（`/api/events_stream`）与轮询兜底

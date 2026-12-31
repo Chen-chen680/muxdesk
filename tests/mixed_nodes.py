@@ -37,7 +37,7 @@ def exercise(daemon, network, capture):
 
     def target(node):
         pane = hub.remote_pane(node, "%0")
-        assert pane["status"] == "idle" and pane["can_deliver"], pane["status"]
+        assert pane["status"] in ("idle", "done") and pane["can_deliver"], pane["status"]
         return dict(node=node, target="%0", instance=pane["instance"])
 
     first = target("first")
@@ -71,6 +71,35 @@ def exercise(daemon, network, capture):
     assert all(hub.is_online(n) for n in nodes)
     assert [capture(n).count(marker) for n in nodes] == [0, 0, 1]
     print("Offline pause, handoff, confirmation, reconnect and no replay verified", flush=True)
+
+    # Use the same pane id on two machines and verify the actual terminal receipts.
+    spec = dict(project="fixture", title="DAG", parallel=2,
+                nodes=[dict(first, key="source", prompt="inspect-"+marker),
+                       dict(target("second"), key="sink", prompt="join-"+marker)],
+                edges=[{"from": "source", "to": "sink", "share": "summary"}])
+    report = web.tasks.execute("ci", dict(spec, action="validate"))
+    assert not report["errors"] and report["transfers"][0]["cross_node"]
+    task = web.tasks.execute("ci", dict(spec, action="save_draft"))
+    act("start")
+    wait(lambda: current()["state"] == "paused", "unknown terminal-only source result")
+    source = current()["steps"][0]
+    assert source["state"] == "unknown"
+    act("confirm", step=1, attempt=source["runs"][-1]["id"], summary="version-verified")
+    act("start")
+    sink = current()["steps"][1]
+    assert sink["state"] == "approval" and "version-verified" in sink["preview"]["prompt"]
+    assert "join-"+marker not in capture("second")
+    act("approve", step=2)
+    act("start")
+    wait(lambda: current()["state"] == "paused", "unknown terminal-only sink result")
+    sink = current()["steps"][1]
+    assert sink["state"] == "unknown"
+    assert capture("second").count("join-"+marker) == 1 and "version-verified" in capture("second")
+    assert "inspect-"+marker not in capture("second")
+    assert "join-"+marker not in capture("first") and marker not in capture("legacy")
+    act("confirm", step=2, attempt=sink["runs"][-1]["id"], summary="checked sink receipt")
+    assert current()["state"] == "done"
+    print("DAG cross-node approval and selected result transfer verified", flush=True)
 
 
 def server(host):

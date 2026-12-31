@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-AGENT_VERSION = "0.3.42"
+AGENT_VERSION = "0.3.43"
 SEP = "<<<AIP>>>"
 BRAILLE_RE = re.compile(r"[\u2800-\u28ff]")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -4171,7 +4171,7 @@ def handle_mcp_request(
     msg: Dict[str, Any],
     search_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
-    version: str = "0.3.42",
+    version: str = "0.3.43",
     get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     feedback_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
@@ -4311,7 +4311,7 @@ def serve_mcp_stdio(
     propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     in_stream: Optional[TextIO] = None,
     out_stream: Optional[TextIO] = None,
-    version: str = "0.3.42",
+    version: str = "0.3.43",
     get_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     flag_stale_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     feedback_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,

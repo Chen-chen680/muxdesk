@@ -625,8 +625,20 @@ class WebConsoleServer:
                     self._send_json(200, dict(ok=True, **app.router.metrics.snapshot()), cache_control="no-store")
                     return
 
+                if path == "/api/tasks/detail":
+                    try:
+                        task = app.tasks.detail(user, qs.get("id", [""])[0], qs.get("since_revision", [None])[0])
+                    except ValueError as exc:
+                        self._send_json(404, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(200, {"ok": True, "task": task, "unchanged": task is None,
+                                          "mode": app.tasks.mode})
+                    return
+
                 if path == "/api/tasks":
-                    self._send_json(200, {"ok": True, "tasks": app.router.store.list_tasks(username=user)})
+                    items = (app.tasks.list_summaries(user) if qs.get("view") == ["summary"]
+                             else app.router.store.list_tasks(username=user))
+                    self._send_json(200, {"ok": True, "tasks": items, "mode": app.tasks.mode})
                     return
 
                 if path == "/api/me":
@@ -1108,7 +1120,8 @@ class WebConsoleServer:
                     except ValueError as exc:
                         self._send_json(400, {"ok": False, "error": str(exc)})
                         return
-                    self._send_json(200, {"ok": True, "task": task})
+                    field = "report" if data.get("action") in ("validate", "preflight") else "task"
+                    self._send_json(200, {"ok": True, field: task})
                     return
 
                 if path == "/api/ku_doc":

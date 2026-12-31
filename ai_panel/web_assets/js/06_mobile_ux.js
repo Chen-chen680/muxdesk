@@ -440,6 +440,7 @@ function openMobMoreSheet() {
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');openFavModal()">收藏</button>`,
   ];
   const ops = [
+    `<button class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');openTasks()">任务与工作流</button>`,
     `<button class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');uxFocus()">专注阅读</button>`,
     `<button class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');uxOpen('organize')">会话管理</button>`,
     `<button class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');openInboxModal()">待处理中心</button>`,

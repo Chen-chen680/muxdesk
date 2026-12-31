@@ -549,3 +549,91 @@ aside, .right-panel { background:var(--bg); }
 @media(max-width:375px) {
   #dBadge {display:none;}
 }
+
+/* Workflow editor and run inspector. Keep the page and graph scroll regions independent. */
+#tasksModal [hidden] {display:none!important}
+#workflow {
+  position:relative;display:grid;grid-template-rows:auto auto auto minmax(0,1fr);
+  padding:0;max-width:1520px;width:97vw;height:92vh;height:min(94dvh,var(--vvh,94dvh));
+  max-height:none;overflow:hidden;color:var(--text);font-size:13px;line-height:1.5;
+}
+#workflow.expanded {position:fixed;inset:0;width:100%;max-width:none;height:var(--vvh,100dvh);border-radius:0}
+.wf-bar,.wf-tools,.wf-buttons,.wf-actions,.wf-heading,.wf-body {display:flex;align-items:center;gap:6px;min-width:0}
+.wf-bar,.wf-tools,.wf-status {padding:10px 16px;flex-wrap:wrap;border-bottom:1px solid var(--border)}
+.wf-tools {padding-block:7px;background:var(--panel2)}
+.wf-actions,.wf-buttons {flex-wrap:wrap}
+.wf-heading {flex:1;font-weight:600;overflow-wrap:anywhere}
+#workflow .wf-heading label {margin:0;min-width:0;flex:1}
+#workflow .wf-heading label:last-child {flex:0 0 66px}
+#workflow .input {width:100%;min-width:0;margin:3px 0;padding:7px 9px;line-height:1.5}
+#workflow textarea.input {height:auto;resize:vertical}
+.wf-status,.wf-legend {color:var(--muted);font-size:12px}
+.wf-status {max-height:82px;overflow:auto;padding-block:7px;overflow-wrap:anywhere}
+.wf .bad {color:var(--err)}
+.wf-body {position:relative;align-items:stretch;min-height:0;gap:0}
+.wf-view,.wf-library,.wf-inspector,.wf-preview {overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
+.wf-library,.wf-inspector {padding:14px;background:var(--panel)}
+.wf-library {flex:0 0 188px;border-right:1px solid var(--border)}
+.wf-inspector {flex:0 0 clamp(280px,25vw,380px);border-left:1px solid var(--border)}
+.wf-kicker {display:block;margin:12px 0 7px;color:var(--accent);font-size:12px}
+.wf-library .btn {height:auto;padding:7px 9px;margin-bottom:7px;white-space:normal;width:100%;text-align:left;justify-content:flex-start;line-height:1.6}
+.wf-inspector>.btn {margin:6px 6px 6px 0}
+#workflow .wf-check {display:flex;align-items:center;gap:8px;color:var(--text);cursor:pointer;margin:0;min-height:34px}
+.wf-check input {flex:none;width:16px;height:16px;accent-color:var(--accent)}
+.wf-view {flex:1;min-width:0;background:radial-gradient(var(--border) 1px,transparent 1.2px) 0 0/18px 18px,var(--bg)}
+.wf-area {overflow:hidden}
+.wf-plane {position:relative;transform-origin:top left}
+.wf-plane svg {position:absolute;inset:0;pointer-events:none}
+.wf-plane svg>path {fill:none;stroke:var(--muted);stroke-width:1.6;stroke-dasharray:5 4}
+.wf-plane svg>path.shared {stroke-dasharray:none}
+.wf-plane svg>path.lit {stroke:var(--accent);stroke-width:2.2}
+.wf-card {position:absolute;--signal:var(--muted);background:var(--panel);border:1px solid var(--border-strong);border-radius:13px;box-shadow:0 4px 10px #0001}
+.wf-card.selected,.wf-card.linking {border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.wf-card[data-state="running"] {--signal:var(--accent)}
+.wf-card[data-state="done"] {--signal:var(--done)}
+.wf-card:is([data-state="review"],[data-state="approval"],[data-state="waiting_input"]) {--signal:var(--wait)}
+.wf-card:is([data-state="offline"],[data-state="failed"],[data-state="unknown"],[data-state="input_blocked"]) {--signal:var(--err)}
+#workflow .wf-select {display:flex;flex-direction:column;align-items:stretch;justify-content:center;text-align:left;gap:4px;width:100%;height:100%;padding:11px 19px 11px 14px;background:transparent;border:0;color:var(--muted);font-size:12px}
+#workflow .wf-select:hover {background:var(--accent-soft)}
+.wf-select>* {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wf-select strong {font-size:15px;color:var(--text)}
+.wf-state {color:var(--signal);font-weight:600;font-variant-numeric:tabular-nums}
+.wf-grip {position:absolute;right:6px;top:2px;padding:0 6px;cursor:grab;user-select:none;touch-action:none;font-size:22px;color:var(--muted)}
+#workflow .wf-out {display:grid;place-content:center;position:absolute;right:-14px;top:calc(50% - 14px);width:28px;height:28px;min-height:0;min-width:0;padding:0;border-radius:50%;background:var(--panel2);color:var(--accent);border:1px solid currentColor}
+.wf-view.is-list {padding:4px 16px 24px;background:var(--bg)}
+.wf-view.is-list .wf-card {position:relative;margin:7px 4px}
+.wf-view.is-list .wf-select>* {white-space:normal;overflow-wrap:anywhere}
+.wf-preview {position:absolute;inset:0;z-index:4;background:var(--bg);padding:14px}
+.wf-report {max-width:760px;margin:auto;background:var(--panel);padding:20px;border:1px solid var(--border);border-radius:14px}
+.wf-report h3 {margin-top:16px}
+.wf pre {background:var(--bg);white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;border-radius:9px;font:inherit;margin:8px 0}
+.wf p {margin:8px 0}
+#workflow:not(.editing) .wf-library,#workflow .wf-narrow,#workflow .wf-toggle-library {display:none}
+@media (max-width:1180px) {
+  #workflow .wf-toggle-library,#workflow .wf-library .wf-narrow {display:inline-flex}
+  #workflow:not(.library-open) .wf-library,.wf-legend {display:none}
+  .wf-library {position:absolute;inset:0 auto 0 0;width:240px;z-index:2;border-right:1px solid var(--border)}
+}
+@media (max-width:860px) {
+  #workflow {width:100%;height:calc(var(--vvh,100dvh) - 16px);max-height:calc(var(--vvh,100dvh) - 16px);border-radius:15px}
+  #workflow .btn,#workflow .wf-check,#workflow .input {min-height:44px}
+  #workflow .input {font-size:16px}
+  #workflow .wf-narrow {display:inline-flex;position:sticky;top:0;z-index:1;background:var(--panel2)}
+  #workflow:not(.inspecting) .wf-inspector {display:none}
+  .wf-bar,.wf-tools,.wf-status {padding:6px 8px}
+  .wf-bar {gap:4px}
+  .wf-heading {flex-basis:100%;order:-1}
+  .wf-actions {flex:1;justify-content:flex-end}
+  .wf-bar .btn,.wf-tools .btn {font-size:12px;padding:5px 8px}
+  .wf-tools {flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}
+  .wf-tools .btn {flex:none;min-width:44px}
+  .wf-inspector {position:absolute;inset:0;z-index:2;border:0;padding:0 14px 24px}
+  .wf-inspector>.wf-narrow {float:right;margin-left:6px}
+  .wf-inspector>.wf-field:first-of-type {clear:both}
+  .wf-preview {padding:6px}
+  .wf-report {padding:12px}
+  #workflow.inspecting .wf-tools,#workflow.library-open .wf-tools {display:none}
+  #workflow.inspecting .wf-body,#workflow.library-open .wf-body {grid-row:4}
+  #workflow.inspecting .wf-status,#workflow.library-open .wf-status {grid-row:3}
+  #workflow.inspecting .wf-bar,#workflow.library-open .wf-bar {display:none}
+}

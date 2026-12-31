@@ -109,8 +109,10 @@ def exercise(web, daemon, inject):
         note.wait_for()
         assert "No execution" in note.input_value()
         page.locator('[data-action="close-note"]').click()
-        page.locator("#taskList .task-flow button").first.click()
-        assert page.locator("#taskList [data-step] details").first.evaluate("el => el.open")
+        page.get_by_text("查看工作流", exact=True).first.click()
+        page.locator("#workflow .wf-card").first.click()
+        assert "No execution" in page.locator(".wf-inspector").inner_text()
+        page.locator("#workflow .wf-back").click()
         page.locator("#taskBlocked").check()
         assert page.locator("#taskList h4").count() == 0
         page.locator("#taskBlocked").uncheck()

@@ -820,6 +820,11 @@ class StateStore:
             self._conn.commit()
 
     # --- Internal app metadata (never exposed to browser) ---
+    def task_versions(self, username):
+        with self._lock:
+            return [(r[0], r[1]) for r in self._conn.execute(
+                "SELECT id, revision FROM tasks WHERE username=? ORDER BY updated DESC", (username,))]
+
     def list_tasks(self, username=None, state=None):
         where, params = [], []
         if username is not None:

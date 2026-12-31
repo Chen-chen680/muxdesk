@@ -777,7 +777,7 @@
 </main>
 
 <!-- Modals -->
-<div class="modal-bg" id="tasksModal"><div class="modal wide" style="max-width:940px">
+<div class="modal-bg" id="tasksModal"><div id="taskHome" class="modal wide" style="max-width:940px">
   <h3>项目工作台 <span class="row"><button class="btn" data-action="refresh">刷新</button><button class="btn" onclick="closeModals()">关闭</button></span></h3>
   <div style="max-height:68vh;overflow:auto">
     <div class="row task-filters">
@@ -789,7 +789,11 @@
     <details id="taskMetrics"><summary>系统响应与采集</summary>
       <div id="taskMetricsBody" aria-live="polite"></div>
     </details>
-    <details id="taskNew"><summary>＋ 新建任务</summary>
+    <div class="ux-actions task-create">
+      <button type="button" class="btn btn-primary" data-action="workflow">＋ 新建工作流</button>
+      <button type="button" class="btn" data-action="diamond">开发与验证模板</button>
+    </div>
+    <details id="taskNew"><summary>使用简单表单新建任务</summary>
       <form id="taskForm">
         <div class="row"><input class="input" name="project" required maxlength="160" placeholder="项目">
           <input class="input" name="title" required maxlength="160" placeholder="任务名称">
@@ -810,7 +814,9 @@
     </div>
     <div id="taskList"></div>
   </div>
-</div></div>
+</div>
+<div class="modal" id="workflow" role="dialog" aria-label="工作流" hidden></div>
+</div>
 <div class="modal-bg" id="uxDialog" role="dialog" aria-modal="true" aria-labelledby="uxHeading">
   <div class="modal wide ux-dialog">
     <h3><span id="uxHeading"></span><button type="button" class="btn" aria-label="关闭" onclick="uxClose()">✕</button></h3>

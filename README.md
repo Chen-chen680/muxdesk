@@ -48,6 +48,7 @@ If you run multiple AI coding agents inside `tmux` panes, you know the pain:
 | **Mobile-ready remote control** | Master-detail responsive layout, `100dvh` safe-area composer, auto-sizing Markdown input, unread attention badge on back button, one-tap `y`/`n`/Ctrl-C approval, and interactive keypad. |
 | **Full CLI parity** | Switch `/model` and `/effort`, inspect `/status` / `/usage` / `/cost` (including weekly quota bars), browse discovered Skills & slash commands, inspect/copy Git diffs (`+N/-M`), and navigate/create working directories visually. |
 | **Multi-machine Hub** | Join any remote machine with one `curl` + `python3` agent command (`self_update` & bulk upgrade supported) and manage every node from a single Web UI. |
+| **Visual workflows** | Build a DAG from existing sessions, run tests and review in parallel, then approve the final handoff. Use the canvas on desktop or select dependencies in the mobile list. [Usage and verification in Chinese](docs/A2A_WORKFLOW_PLAN.zh-CN.md) |
 | **Cross-node A2A API & CLI** | Let any agent discover, inspect, message, `ask` (send & wait for reply), or `spawn` sessions on local or remote nodes. |
 | **Privacy & safety first** | ANSI stripping, automatic secret/token redaction, `0600` Unix control socket, PBKDF2-HMAC-SHA256 Web auth, and optional `--dry-run` hook installation. |
 
@@ -176,6 +177,8 @@ Once connected, remote machines enjoy the **same** Chat transcript view, termina
 Choose **Save draft** for browser-only storage per node and pane. **Send when idle** adds the prompt to the Hub queue. Delivery pauses for approval prompts. Old remote agents need an upgrade for queued delivery.
 
 The **Tasks** panel stores project steps and run history. Select the target, earlier step numbers, optional approval gates and a concurrency limit of 1–4. Save, then explicitly start the workflow. Review interrupted runs in the terminal before confirming, handing off or retrying. Dependencies control order. Use shared artifact paths when a later session needs earlier results.
+
+**Upgrading to 0.3.43** keeps schema v5. Pause tasks, check in-flight commands and back up the database and configuration before restarting the Hub. Reload open browser tabs. Cross-node result sharing requires explicit approval. Set `MUXDESK_WORKFLOWS=read` for read-only workflows or `run` to block cross-node result sharing. Isolate workflow records before reverting to an older Hub.
 
 **Upgrading to 0.3.42** — The database stays at schema v5. Update the Hub first, reload the Web UI, then update Agents to enable incremental heartbeats. Older Agents continue to send full snapshots.
 
@@ -309,7 +312,7 @@ The [development plan (in Chinese)](docs/DEVELOPMENT_PLAN.zh-CN.md) outlines mil
 
 See the [performance and collaboration roadmap (in Chinese)](docs/PERFORMANCE_ROADMAP.zh-CN.md) for the workspace, incremental updates, memory search and reproducible benchmarks.
 
-- [ ] Multi-agent visual workflow orchestration (DAG / parallel hand-offs built on A2A)
+- [ ] Multi-agent visual workflow orchestration (DAG / parallel hand-offs built on A2A) · [Core implementation ready, device and rollout checks pending](docs/A2A_WORKFLOW_PLAN.zh-CN.md)
 - [x] Optional CLI binary alias (`bin/muxdesk`) alongside `bin/ai-panel`
 - [x] Generic Slack / Discord / Telegram / Webhook notification adapters + quiet hours
 - [x] SSE real-time push (`/api/events_stream`) with graceful polling fallback

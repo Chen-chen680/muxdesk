@@ -119,6 +119,29 @@ function showReviewInbox(){
     }
   }
   if (!body.children.length) uxAdd(body,'p','当前没有相关会话','empty');
+  if (inboxActiveTab==='urgent') {
+    const group=uxAdd(body,'section');
+    apiGet('/api/tasks?view=summary').then(res=>{
+      if (!res?.ok || !group.isConnected || !uxEl('inboxModal').classList.contains('open')) return;
+      const labels={approval:'待批准',review:'待核对',input_blocked:'输入待补充',failed:'失败',
+        offline:'离线',unknown:'结果未知',waiting_input:'等待输入'};
+      let count=0;
+      for (const task of res.tasks) {
+        if (task.state==='archived') continue;
+        for (const s of task.steps) {
+          if (!labels[s.state]) continue;
+          const row=uxAdd(group,'article','','inbox-card');
+          uxAdd(row,'strong',task.title+' · '+(s.label||'#'+s.id));
+          uxBtn(row,labels[s.state]+' →',()=>openTasks(task.id,s.id),'btn-sm');
+          count++;
+        }
+      }
+      if (count) {
+        body.querySelector(':scope > .empty')?.remove();
+        uxEl('inboxUrgentCnt').textContent=issues.length+count;
+      }
+    }).catch(()=>{ if (group.isConnected) uxAdd(group,'p','未能获取工作流待办，请刷新','ux-sub'); });
+  }
   uxBtn(body,'刷新',async()=>{
     await Promise.all([fetchPanes(),fetchNodes()]);
     if (uxEl('inboxModal').classList.contains('open')) showReviewInbox();

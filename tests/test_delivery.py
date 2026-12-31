@@ -526,6 +526,26 @@ class DeliveryTests(unittest.TestCase):
         req = urllib.request.Request(self.url + "/api/tasks", headers=self.headers)
         with self.opener.open(req, timeout=3) as resp:
             self.assertEqual(json.load(resp)["tasks"][0]["id"], created["id"])
+        spec = dict(action="save_draft", project="P", title="DAG",
+                    nodes=[dict(data["steps"][0], key="a")])
+        for action in ("validate", "save_draft"):
+            req = urllib.request.Request(self.url + "/api/tasks", json.dumps(dict(spec, action=action)).encode(),
+                                         self.headers)
+            with self.opener.open(req, timeout=3) as resp:
+                result = json.load(resp)
+            if action == "validate":
+                self.assertEqual(result["report"]["errors"], [])
+        draft = result["task"]
+        path = "/api/tasks/detail?id=" + draft["id"]
+        for url, field in (("/api/tasks?view=summary", "tasks"), (path, "task"),
+                           (path + "&since_revision=" + str(draft["revision"]), "unchanged")):
+            with self.opener.open(urllib.request.Request(self.url + url, headers=self.headers), timeout=3) as resp:
+                result = json.load(resp)
+            self.assertTrue(result[field])
+            if field == "tasks":
+                self.assertNotIn("prompt", result[field][0]["steps"][0])
+            if field == "unchanged":
+                self.assertIsNone(result["task"])
         self.assertFalse(self.cmd("send", dict(target="%1", text="test", instance="reused"))["ok"])
         self.send.assert_not_called()
 

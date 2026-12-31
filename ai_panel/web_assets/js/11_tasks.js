@@ -1,5 +1,5 @@
 // Task definitions are drafts until the operator starts them. Keep stale buttons versioned.
-function startTasks() {
+function startTasks(id, step) {
   const modal = document.getElementById('tasksModal');
   const form = document.getElementById('taskForm');
   const steps = document.getElementById('taskSteps');
@@ -11,10 +11,48 @@ function startTasks() {
   const archive = document.getElementById('taskArchived');
   const labels = {draft:'草稿', running:'执行中', paused:'已暂停', done:'完成', archived:'已归档',
     pending:'待执行', approval:'待批准', waiting_input:'会话等待输入', offline:'会话失联',
-    failed:'失败', unknown:'结果未知'};
+    failed:'失败', unknown:'结果未知', review:'结果待核对', input_blocked:'输入待补充'};
   closeModals();
   modal.classList.add('open');
-  if (modal.refreshTasks) { modal.refreshTasks(); return; }
+  if (modal.showTasks) { modal.showTasks(id, step); return; }
+  let editor, mode='full', opening=0;
+  const home=uxEl('taskHome'), root=uxEl('workflow');
+  async function openFlow(options) {
+    const request=++opening;
+    if (editor && !editor.leave()) return;
+    if (typeof createWorkflow!=='function' && !await loadFeature('workflow')) return;
+    if (!modal.classList.contains('open') || request!==opening) return;
+    clearTimeout(timer);
+    sequence++;
+    editor?.destroy();
+    home.hidden=true;
+    root.hidden=false;
+    editor=createWorkflow(root,labels,options,()=>{
+      editor.destroy();
+      editor=null;
+      root.hidden=true;
+      home.hidden=false;
+      refresh();
+    });
+  }
+  modal.showTasks=(taskId, idx)=>{
+    if (taskId) return openFlow({id:taskId, step:idx});
+    if (editor) editor.resume();
+    else refresh();
+  };
+  modal.querySelector('[data-action=workflow]').onclick=()=>openFlow({project:project.value});
+  modal.querySelector('[data-action=diamond]').onclick=()=>openFlow({project:project.value,template:true});
+  new MutationObserver(()=>{
+    if (!modal.classList.contains('open')) {
+      clearTimeout(timer);
+      editor?.suspend();
+    }
+  }).observe(modal,{attributes:true,attributeFilter:['class']});
+  document.addEventListener('visibilitychange',()=>{
+    if (!modal.classList.contains('open')) return;
+    if (!document.hidden) modal.showTasks();
+    else { clearTimeout(timer); editor?.suspend(); }
+  });
   const element = (parent, tag, text, cls) => {
     const el = document.createElement(tag);
     if (cls) el.className = cls;
@@ -59,7 +97,7 @@ function startTasks() {
       approval.checked = !!(spec.gate || spec.approved_by);
     }
   }
-  const needsReview = s => ['approval','offline','unknown','failed','waiting_input'].includes(s.state);
+  const needsReview = s => ['approval','offline','unknown','failed','waiting_input','review','input_blocked'].includes(s.state);
   let sequence = 0, timer, tasks = [], noteSeq = 0;
   function draw() {
     const rows = tasks.filter(t => (archive.checked || t.state !== 'archived') &&
@@ -90,7 +128,10 @@ function startTasks() {
       const table = element(box,'table');
       const header = element(table,'tr');
       for (const col of ['环节','样本','P50 (ms)','P95 (ms)','P99 (ms)']) element(header,'th',col);
-      const names = {poll:'完整轮询', focused_poll:'当前会话轮询', capture:'终端采集'};
+      const names = {poll:'完整轮询', focused_poll:'当前会话轮询', capture:'终端采集',workflow_ready:'工作流就绪到派发',workflow_join:'分支汇合等待',workflow_unknown:'结果未知',workflow_retry:'重试',workflow_done:'步骤完成',
+        workflow_blocked_pane:'会话占用',workflow_blocked_directory:'目录占用',workflow_blocked_slot:'等待并发槽位',
+        workflow_input_blocked:'输入待补充',workflow_approval:'待批准',workflow_review:'待核对',workflow_offline:'会话离线',
+        workflow_failed:'步骤失败',workflow_waiting_input:'等待输入'};
       for (const [key, row] of Object.entries(res.timings)) {
         const tr = element(table,'tr');
         for (const v of [names[key] || key, row.samples, row.p50_ms, row.p95_ms, row.p99_ms]) element(tr,'td',v);
@@ -134,16 +175,19 @@ function startTasks() {
     clearTimeout(timer);
     const seq = ++sequence;
     try {
-      const res = await apiGet('/api/tasks');
+      const res = await apiGet('/api/tasks?view=summary');
       if (seq !== sequence || !res || !res.ok) return;
+      const same=tasks.length===res.tasks.length && tasks.every((t,i)=>t.id===res.tasks[i].id&&t.revision===res.tasks[i].revision);
       tasks = res.tasks;
+      mode=res.mode||'full';
+      modal.querySelector('.task-create').hidden=mode==='read';
       const selected = project.value;
       const names = [...new Set(tasks.map(t=>t.project))].sort();
       project.replaceChildren(new Option('全部项目',''), ...names.map(name=>new Option(name,name)));
       if (names.includes(selected)) project.value = selected;
-      draw();
+      if (!same || !list.childNodes.length) draw();
       showMetrics();
-      if (modal.classList.contains('open') && tasks.some(t => t.steps.some(s => s.state === 'running'))) {
+      if (modal.classList.contains('open') && !editor && !document.hidden && tasks.some(t => t.state==='running' || t.steps.some(s => s.state === 'running'))) {
         timer = setTimeout(refresh, 3000);
       }
     } catch (e) { toast('无法读取任务，请刷新',true); }
@@ -165,65 +209,22 @@ function startTasks() {
     const progress = element(card,'progress');
     progress.max = t.steps.length;
     progress.value = completed;
-    function action(parent,label,action,step,extra) {
-      const button = element(parent,'button',label,'btn btn-sm');
-      button.onclick = async () => {
-        const input = extra ? extra() : {};
-        if (!input) return;
-        button.disabled = true;
-        await post({id:t.id,revision:t.revision,action,step,...input});
-        button.disabled = false;
-      };
-    }
-    const flow = element(card,'div',undefined,'task-flow');
-    const stages = new Map();
-    for (const s of t.steps) {
-      const col = 1 + Math.max(0,...s.after.map(id=>stages.get(id)));
-      stages.set(s.id,col);
-      const step = element(flow,'button','#' + s.id + ' ' + labels[s.state],'btn btn-sm');
-      step.style.gridColumn = String(col);
-      step.dataset.state = s.state;
-      step.title = s.after.length ? '依赖 ' + s.after.join(', ') : '无前置依赖';
-      step.onclick = () => {
-        const detail = card.querySelector('[data-step="' + s.id + '"] details');
-        detail.open = true;
-        detail.scrollIntoView({block:'nearest'});
-      };
-    }
-    element(card,'button','生成交接草稿','btn btn-sm').onclick = () => preview(t);
-    element(card,'button','复用步骤','btn btn-sm').onclick = () => template(t.steps,t.title,t.parallel);
-    if (['draft','paused'].includes(t.state)) action(card,'启动 / 继续','start');
-    if (t.state === 'running') action(card,'暂停后续步骤','pause');
-    else if (t.state !== 'archived') action(card,'归档','archive');
-    for (const s of t.steps) {
-      const row = element(card,'div');
-      row.dataset.step = s.id;
-      const deps = s.after.length ? ' ← ' + s.after.join(', ') : '';
-      element(row,'p','#' + s.id + deps + ' · ' + s.node + ' / ' + s.session + ' ' + s.target +
-        ' · ' + labels[s.state] + (s.gate ? ' · 需批准' : ''));
-      const details = element(row,'details');
-      element(details,'summary', s.prompt.slice(0,70) + ' · ' + s.runs.length + ' 次执行');
-      element(details,'pre',s.prompt).style.whiteSpace='pre-wrap';
-      for (const r of s.runs) {
-        element(details,'p',r.node + ' / ' + r.session + ' ' + r.target + ' · ' + labels[r.state] +
-          ' · ' + new Date(r.start*1000).toLocaleString() + ' · ' + r.id.slice(0,8));
-        element(details,'pre',r.summary || '').style.whiteSpace='pre-wrap';
+    const bar=element(card,'div',undefined,'ux-actions');
+    const blocked=t.steps.filter(needsReview);
+    const label=t.workflow && t.state==='draft' && mode!=='read'?'编辑工作流':'查看工作流';
+    uxBtn(bar, label, ()=>openFlow({id:t.id}),'btn-sm btn-primary');
+    if (mode!=='read') uxBtn(bar, '复制为草稿', ()=>openFlow({id:t.id,copy:true}),'btn-sm');
+    uxBtn(bar, '生成交接草稿', ()=>preview(t),'btn-sm');
+    if (!t.workflow) uxBtn(bar, '复用步骤', async()=>{
+      const data=await apiGet('/api/tasks/detail?id='+encodeURIComponent(t.id));
+      if (data?.ok) template(data.task.steps,t.title,t.parallel);
+    },'btn-sm');
+    if (blocked.length) {
+      const group=element(card,'div',undefined,'ux-actions');
+      for (const s of blocked) {
+        const b=uxBtn(group,(s.label||'#'+s.id)+' · '+labels[s.state],()=>openFlow({id:t.id,step:s.id}),'btn-sm');
+        b.dataset.state=s.state;
       }
-      if (s.summary) element(row,'p',s.summary + ' ' + (s.artifact || ''));
-      const record = () => {
-        const summary = prompt('填写核对后的结果摘要', s.summary || '');
-        return summary ? {summary,artifact:prompt('产物位置（可选）', s.artifact || '') || ''} : null;
-      };
-      if (s.state === 'done' && t.state !== 'archived') action(row,'记录产物','record',s.id,record);
-      if (t.state !== 'paused') continue;
-      if (s.state === 'approval') action(row,'批准本步','approve',s.id);
-      if (!['waiting_input','failed','offline','unknown'].includes(s.state)) continue;
-      element(row,'p','请先在会话中处理审批或核对结果。重试或交接后，点击继续才会再次发送。');
-      action(row,'确认完成','confirm',s.id,record);
-      const checked = () => confirm('已确认上次执行不会继续，允许再次发送本步指令？');
-      action(row,'准备重试','retry',s.id,()=>checked() ? {checked:true} : null);
-      const select = targets(row);
-      action(row,'交接','handoff',s.id,()=>select.value && checked() ? {checked:true,...JSON.parse(select.value)} : null);
     }
     element(card,'hr');
   }
@@ -265,5 +266,5 @@ function startTasks() {
     submit.disabled = false;
   };
   addStep();
-  refresh();
+  modal.showTasks(id,step);
 }

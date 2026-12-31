@@ -20,6 +20,8 @@ def workspace(page, requests, panes, messages):
     diffs, patches = [], []
 
     def git_diff(route):
+        if "mode=summary" in route.request.url:
+            return route.fulfill(json=dict(ok=True, is_git=True, changed_count=1, branch="main"))
         diffs.append(route.request.url)
         route.fulfill(json=dict(ok=True, is_git=True, files=[dict(path="main.py", status="M")],
                                 recent_commits=[dict(short_hash="abc1234", subject="Demo commit")]))
@@ -478,10 +480,99 @@ def harness_controls(page, requests, panes, messages):
     print("Claude, Antigravity, Cursor fast variants and guarded native interactions OK")
 
 
+def session_navigation(page, requests, panes, messages):
+    mobile = page.viewport_size["width"] <= 860
+    items = [dict(id=11, target="%1", node="remote", status="pending", text="other node")]
+    page.route("**/api/queue?*", lambda r: r.fulfill(json=dict(ok=True, items=items)))
+    page.route("**/api/git_diff?*", lambda r: r.fulfill(json=dict(
+        ok=True, is_git=True, branch="demo", changed_count=2, files=[],
+        diff="diff --git a/main.py b/main.py\n+nav needle\n+next needle")))
+    page.route("**/api/cli_status?*", lambda r: r.fulfill(json=dict(
+        ok=True, model="demo", effort="high", context_window=1000, context_used_pct=36.5)))
+    page.route("**/api/events?*", lambda r: r.fulfill(json=dict(ok=True, events=[
+        dict(kind="transition", ts=42, new_status="done", message="completed"),
+        dict(kind="command", ts=43, new_status="idle", message="approve(y): ok"),
+        dict(kind="transition", ts=44, new_status="error", message="check this"),
+        dict(kind="queue_failed", ts=45, new_status="error", message="another node")])))
+    page.evaluate("()=>{resizeKeyboard(innerHeight);clearTimeout(pollTimer);selectPane('local::%1')}")
+    page.wait_for_function("!waitingView && !transcriptBusy && gitSnapshot?.count===2")
+    assert page.locator(".tab-group .tab").count() == 3
+    assert page.locator(".change-count:visible").inner_text() == "2"
+    page.evaluate("fetchQueue()")
+    pill = page.locator("#composerQueuePill")
+    assert not pill.is_visible()
+    page.fill("#sendText", "未发送的草稿")
+    page.evaluate("()=>{cancelViewerScrollSettle();const v=uxEl('viewerArea');v.scrollTop=v.scrollHeight/2}")
+    page.wait_for_timeout(120)
+    anchor = page.evaluate("""()=>{const v=uxEl('viewerArea');
+        const el=Array.from(v.querySelectorAll('.msg-card[data-msig]')).find(n=>n.offsetTop>=v.scrollTop);
+        window.navAnchor=el;return el.getBoundingClientRect().top-v.getBoundingClientRect().top;}""")
+    page.click("#navPrompts")
+    page.wait_for_selector(".prompt-item")
+    page.click(".rp-hdr button[onclick='closeRightPanel()']")
+    page.wait_for_function("!_mobPopping && !rightPanelOpen")
+    assert abs(anchor - page.evaluate("navAnchor.getBoundingClientRect().top-uxEl('viewerArea').getBoundingClientRect().top")) < 3
+    if mobile:
+        page.tap("[data-mob-tab=more]")
+        page.tap("#mobMoreSheetBody button[onclick*='tool_info']")
+    else:
+        page.click("#navTools")
+    page.wait_for_function("uxEl('sessionOverview').innerText.includes('63.5%')")
+    assert "demo · high" in page.inner_text("#sessionOverview")
+    page.click('[data-session-tool="events"]')
+    page.wait_for_function("uxEl('eventsBox').innerText.includes('completed')")
+    page.check("#onlyProblems")
+    assert page.locator(".activity-item").count() == 1
+    assert "check this" in page.inner_text("#eventsBox")
+    page.click('[data-session-tool="queue"]')
+    assert "other node" not in page.inner_text("#queueBox")
+    page.locator("#queueBox").get_by_text("全部会话", exact=True).click()
+    assert "other node" in page.inner_text("#queueBox")
+    page.click(".rp-hdr button[onclick='closeRightPanel()']")
+    page.wait_for_function("!_mobPopping && !rightPanelOpen")
+    record = dict(id=12, target="%1", node="local", status="pending", text="local command")
+    items.append(record)
+    page.evaluate("fetchQueue()")
+    assert pill.inner_text() == "排队 1"
+    record.update(status="unknown", sent_at=46)
+    page.evaluate("fetchQueue()")
+    assert pill.inner_text() == "待核对 1"
+    pill.click()
+    assert "other node" not in page.inner_text("#queueBox")
+    assert "重试" not in page.inner_text("#queueBox")
+    record.update(status="failed", sent_at=47)
+    page.evaluate("fetchQueue()")
+    assert "重试" in page.inner_text("#queueBox")
+    page.locator("#queueBox").get_by_text("去终端核对").click()
+    page.wait_for_function("activeTab==='tail' && !_mobPopping && !tailBusy")
+    if not mobile:
+        page.keyboard.press("Escape")
+        page.wait_for_function("!rightPanelOpen")
+    page.click("#termFindBtn")
+    page.fill("#termSearchInput", "terminal")
+    assert page.locator("#tailPre mark.cur").count() == 1
+    page.click("[data-mob-tab=git_diff]" if mobile else "[data-tab=git_diff]")
+    page.wait_for_selector("#gitDiffBox .diff-file-blk")
+    page.click("#termFindBtn")
+    page.fill("#termSearchInput", "needle")
+    assert page.inner_text("#termSearchCnt") == "1/2"
+    page.press("#termSearchInput", "Enter")
+    assert page.inner_text("#termSearchCnt") == "2/2"
+    page.press("#termSearchInput", "Escape")
+    assert not page.locator("#gitDiffBox mark").count()
+    assert "nav needle" in page.inner_text("#gitDiffBox")
+    assert page.input_value("#sendText") == "未发送的草稿"
+    page.evaluate("selectPane('local::%2')")
+    assert not pill.is_visible() and not page.locator(".change-count:visible").count()
+    print("Session navigation: drawer, anchor, scoped receipt, activity and diff search OK", flush=True)
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         try:
+            exercise(browser.new_page(viewport=dict(width=1280, height=800)), session_navigation)
+            exercise(browser.new_page(viewport=dict(width=320, height=640), is_mobile=True, has_touch=True), session_navigation)
             exercise(browser.new_page(viewport=dict(width=320, height=568), is_mobile=True, has_touch=True), result_copy)
             exercise(browser.new_page(viewport=dict(width=1280, height=840)), stable_typing)
             phone = browser.new_page(viewport=dict(width=390, height=844), is_mobile=True, has_touch=True)

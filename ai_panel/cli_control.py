@@ -250,6 +250,7 @@ def _read_codex_rollout_stats(cwd: str) -> Dict[str, Any]:
         return {"quotas": _build_codex_quotas(_find_latest_codex_rate_limits())}
     model = ""
     effort = ""
+    approval_policy = ""
     last_tokens: Dict[str, int] = {}
     total_tokens: Dict[str, int] = {}
     ctx_window = 0
@@ -266,6 +267,8 @@ def _read_codex_rollout_stats(cwd: str) -> Dict[str, Any]:
         ot = o.get("type")
         p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
         if ot == "turn_context":
+            if isinstance(p.get("approval_policy"), str):
+                approval_policy = p["approval_policy"]
             if p.get("model"):
                 model = str(p["model"]).strip()
             if p.get("effort"):
@@ -307,6 +310,7 @@ def _read_codex_rollout_stats(cwd: str) -> Dict[str, Any]:
         "source_file": os.path.basename(fp),
         "model": model,
         "effort": effort,
+        "approval_policy": approval_policy,
         "last_tokens": last_tokens,
         "total_tokens": total_tokens,
         "context_window": ctx_window,
@@ -732,6 +736,7 @@ def get_cli_status(
         "cwd": cwd,
         "model": stats.get("model", ""),
         "effort": stats.get("effort", ""),
+        "approval_policy": stats.get("approval_policy", ""),
         "last_tokens": stats.get("last_tokens") or {},
         "total_tokens": stats.get("total_tokens") or {},
         "context_window": int(stats.get("context_window") or 0),

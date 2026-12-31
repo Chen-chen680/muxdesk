@@ -548,6 +548,9 @@ function drawTranscript(data, p, key, manual, isNew, box, v, expand) {
     if (scroller) scroller.scrollLeft = x;
   }
   lastTranscriptKey = key; lastTranscriptSig = sig;
+  if (termSearchOpen && termSearchQuery.trim() && activeTab==='transcript' && !historyWindow?.before && !expandEarlierMessages) {
+    applyTermSearch(false);
+  }
   if (rightPanelOpen && rightPanelTab==='prompts') uxOutline();
   if (rightPanelOpen && rightPanelTab==='files') uxWorkTab();
   if (typeof renderRightOverview === 'function') renderRightOverview();
@@ -724,5 +727,7 @@ async function fetchGitDiff(filePath) {
   const seq = ++diffSeq;
   const key = selectedKey;
   if (typeof loadGitDiff !== 'function' && !await loadFeature('diff')) return;
-  if (seq === diffSeq && key === selectedKey) return loadGitDiff(filePath, seq);
+  if (seq !== diffSeq || key !== selectedKey) return;
+  await loadGitDiff(filePath, seq);
+  if (seq===diffSeq && key===selectedKey && activeTab==='git_diff' && termSearchOpen) applyTermSearch(false);
 }

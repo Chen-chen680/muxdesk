@@ -134,8 +134,12 @@ uxEl('uxDelay').onchange=()=>{
   cancelUXSend();
   try { localStorage.setItem('mux_delay',uxEl('uxDelay').checked?'1':'0'); } catch (_) {}
 };
+const navHome=uxEl('sessionActions').parentNode;
 const uxModelHome=uxEl('modelPickBtn').parentNode;
 function uxDockModel(){
+  const nav=uxEl('sessionActions'), mobile=innerWidth<=860;
+  const parent=mobile ? uxEl('uxModelDock').parentNode : navHome;
+  if (nav.parentNode!==parent) parent.insertBefore(nav,parent.querySelector(mobile?'[data-mob-tab=more]':'.session-extra'));
   const dock=innerWidth<=860 ? uxEl('uxModelDock') : uxModelHome;
   if (uxEl('modelPickBtn').parentNode!==dock) dock.prepend(uxEl('modelPickBtn'));
 }

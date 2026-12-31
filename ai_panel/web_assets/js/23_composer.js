@@ -609,7 +609,7 @@ document.addEventListener('keydown', (e) => {
     const k = String(e.key || '').toLowerCase();
     if (k === 'k') { e.preventDefault(); openCmdPalette(); return; }
     if (e.key === '\\' && typeof toggleLeftSidebar === 'function') { e.preventDefault(); toggleLeftSidebar(); return; }
-    if (k === 'f' && (activeTab === 'tail' || activeTab === 'transcript') && selectedKey) { e.preventDefault(); openTermSearch(); return; }
+    if (k === 'f' && selectedKey) { e.preventDefault(); openTermSearch(); return; }
   }
   if (mod && e.shiftKey && !e.altKey && !e.isComposing && String(e.key || '').toLowerCase() === 'z') {
     if (typeof multiLayoutActive !== 'undefined' && multiLayoutActive && typeof mlToggleZoom === 'function') {
@@ -653,7 +653,7 @@ document.addEventListener('keydown', (e) => {
     if (document.getElementById('mlPickerPop') && document.getElementById('mlPickerPop').classList.contains('open')) { closeMlPicker(); return; }
     if (document.getElementById('mlHandoffPop') && document.getElementById('mlHandoffPop').classList.contains('open')) { closeMlHandoffPop(); return; }
     if (document.getElementById('dirModal').classList.contains('open')) { closeDirPicker(); return; }
-    if (termSearchOpen && activeTab === 'tail') { closeTermSearch(); return; }
+    if (termSearchOpen) { closeTermSearch(); return; }
     const kwIns = document.getElementById('kuInsertModal');
     if (kwIns && kwIns.style.display === 'flex' && typeof kuCloseInsertModal === 'function') { kuCloseInsertModal(); return; }
     const kwBm = document.getElementById('kuBlockMenu');
@@ -662,6 +662,10 @@ document.addEventListener('keydown', (e) => {
     if (typeof kuEditorState !== 'undefined' && kuEditorState.open) {
       if (kuEditorState.findOpen) { toggleKuFindBar(false); return; }
       if (kuEditorState.zen) { toggleKuZenMode(false); return; }
+    }
+    if (rightPanelOpen && ['prompts','overview'].includes(rightPanelTab) &&
+        !document.querySelector('.modal-bg.open,.menu-pop.open,.ac-pop.open')) {
+      closeRightPanel(); return;
     }
     closeModals(); closeMoreMenu(); closeAc();
   }

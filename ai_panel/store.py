@@ -590,14 +590,18 @@ class StateStore:
             row = self._conn.execute("SELECT * FROM command_queue WHERE id=?", (qid,)).fetchone()
             return dict(row) if row else None
 
-    def claim_queue(self, qid):
+    def claim_queue(self, qid, retry_failed_at=None):
         token = uuid.uuid4().hex
+        # Compare the exact failed attempt, including its completion time. A
+        # stale button must not claim a later failure, or an unknown receipt.
+        expected = "pending" if retry_failed_at is None else "failed"
         with self._lock, self._conn:
             cur = self._conn.execute(
-                "UPDATE command_queue SET status='dispatching', claim=? WHERE id=? AND status='pending' "
+                "UPDATE command_queue SET status='dispatching', claim=? WHERE id=? AND status=? "
+                "AND (? IS NULL OR sent_at=?) "
                 "AND NOT EXISTS (SELECT 1 FROM command_queue busy WHERE busy.status='dispatching' "
                 "AND busy.node=command_queue.node AND busy.target=command_queue.target)",
-                (token, qid))
+                (token, qid, expected, retry_failed_at, retry_failed_at))
             return self.get_queue_item(qid) if cur.rowcount else None
 
     def finish_queue(self, item, status, result, event=None):
@@ -613,7 +617,7 @@ class StateStore:
     def cancel_queue(self, qid):
         with self._lock, self._conn:
             return bool(self._conn.execute(
-                "UPDATE command_queue SET status='cancelled' WHERE id=? AND status IN ('pending','review','unknown')",
+                "UPDATE command_queue SET status='cancelled' WHERE id=? AND status IN ('pending','review','unknown','failed')",
                 (qid,)).rowcount)
 
     def recover_queue(self):

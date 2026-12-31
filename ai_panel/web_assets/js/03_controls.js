@@ -330,9 +330,6 @@ function refreshActiveTab(){
   if(activeTab==='transcript') fetchTranscript(true);
   else if(activeTab==='tail') fetchTail(false);
   else if(activeTab==='git_diff') fetchGitDiff('');
-  else if(activeTab==='tool_info') fetchToolInfo();
-  else if(activeTab==='events') fetchEvents();
-  else if(activeTab==='queue') fetchQueue();
 }
 async function sendPrompt(afterDelay=false){
   if (typeof viewIsLocked === 'function' && viewIsLocked(currentPane())) { toast('会话正在更新，草稿已保留',true); return; }
@@ -407,7 +404,6 @@ async function sendPrompt(afterDelay=false){
     fetchPanes();
     if(activeTab==='transcript') fetchTranscript(true);
     else if(activeTab==='tail') setTimeout(()=>fetchTail(false),180);
-    else if(activeTab==='queue') renderQueueBox();
   } else {
     if (selectedKey !== p.remote_key) return;
     if (!wantQueue && activeTab === 'transcript') {
@@ -469,7 +465,11 @@ document.getElementById('editQueueText').addEventListener('keydown', (e) => {
 });
 async function dropQueue(id){ await apiCmd('drop_queue',{id},'local'); await fetchQueue(); if(activeTab==='transcript') fetchTranscript(true); }
 async function sendQueueNow(id){ const d=await apiCmd('send_queue_now',{id},'local'); if(d&&d.ok) toast(`已立即发送 #${id}`); await fetchQueue(); fetchPanes(); if(activeTab==='transcript') fetchTranscript(true); }
-async function clearQueueHistory(){ await apiCmd('clear_queue_history',{},'local'); await fetchQueue(); }
+async function clearQueueHistory(){
+  if (!confirm('清空全部会话的发送历史？包括发送失败记录，排队中和待核对消息会保留。')) return;
+  await apiCmd('clear_queue_history',{},'local');
+  await fetchQueue();
+}
 
 const FOLDER_ICO = '<svg class="ico" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
 const FILE_ICO = '<svg class="ico" style="width:12px;height:12px" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';

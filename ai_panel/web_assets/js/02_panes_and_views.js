@@ -322,7 +322,7 @@ const unreadPanesMap = {};
 let seenSeeded = Object.keys(seenPaneSigMap).length > 0;
 let pendingReadAnchor = 0, pendingReadState = null, _suppressAutoReadUntil = 0;
 let lastTranscriptMsgCount = 0, lastTranscriptTotalCount = 0, lastTranscriptTailInfo = null;
-let lastLiveActivity = null, sessionFileRefs = [], activeDiffCount = 0;
+let lastLiveActivity = null, sessionFileRefs = [];
 
 function _txMsgSig(m) {
   if (!m) return '';
@@ -1254,11 +1254,11 @@ function selectPane(key) {
     document.getElementById('dimBadge').textContent = '';
     document.getElementById('tailPre').textContent = '';
     expandEarlierMessages = null;
-    lastTranscriptKey = ''; lastTranscriptSig = ''; lastEventsSig = ''; activeDiffFile = ''; activeDiffMode = 'work'; activeDiffCommit = ''; lastGitDiffText = '';
+    lastTranscriptKey = ''; lastTranscriptSig = ''; activeDiffFile = ''; activeDiffMode = 'work'; activeDiffCommit = ''; lastGitDiffText = '';
     histIdx = -1; histDraft = ''; histItems = [];
     lastTranscriptPrompts = []; lastTranscriptAssistant = ''; activePromptIdx = -1; pendingJumpIdx = null; lastPromptsSig = '';
     lastTranscriptMsgCount = 0; lastTranscriptTotalCount = 0; lastTranscriptTailInfo = null;
-    lastLiveActivity = null; sessionFileRefs = []; activeDiffCount = 0;
+    lastLiveActivity = null; sessionFileRefs = []; resetSessionTools();
     sessionKuDocs = []; sessionBackendKuRefs = []; kuPanelResults = []; kuPanelMsg = ''; kuPanelMode = ''; kuPanelBusy = false; kuLastQuery = '';
     expandedUserFolds.clear(); expandedToolFolds.clear();
     if (typeof syncBtwDrawerForSelectedPane === 'function') syncBtwDrawerForSelectedPane(key);
@@ -1270,7 +1270,8 @@ function selectPane(key) {
     seenPaneSigMap[key] = `${p.status}|${p.last_output_hash || ''}|${String(p.last_summary || '').slice(-32)}`;
     _saveSeenMap();
     currentInteractivePrompt = null; currentInteractiveKey = ''; lastInteractiveSig = ''; renderInteractivePrompt(null, '');
-    clearTermSearchState();
+    closeTermSearch();
+    uxEl('termSearchInput').value='';
     closeModelPop();
     setModelButtonLabel(p.tool, '', '');
     const psInp = document.getElementById('promptSearchInput'); if (psInp) psInp.value = '';
@@ -1293,12 +1294,12 @@ function selectPane(key) {
   }
   if (typeof ensureWsTab === 'function') ensureWsTab(key);
   beginView(p,activeTab,started);
-  renderList(); updateDetailHeader(); updateMobileBackBadge(); renderPromptOutline(); updateComposerQueuePill(); switchTab(activeTab, true);
+  renderList(); updateDetailHeader(); updateMobileBackBadge(); renderPromptOutline(); switchTab(activeTab, true);
   if (typeof renderRightOverview === 'function') renderRightOverview();
   syncUrlHash();
   fetchSkillsForCurrent();
   if (changed && rightPanelOpen) uxWorkTab();
-  if (keypadOpen || (rightPanelOpen && rightPanelTab === 'overview')) fetchToolInfo();
+  if (keypadOpen && !viewReads.has('tool_info')) fetchToolInfo();
 }
 
 function renderSubwinBar() {
@@ -1340,11 +1341,18 @@ function updateDetailHeader() {
   if (typeof syncBtwBanner === 'function') syncBtwBanner();
   if (typeof syncWsBtwPill === 'function') syncWsBtwPill(p);
   renderSubwinBar();
+  updateSessionNav(p);
 }
 
 function switchTab(tab, fromSelect, diffFile='') {
+  // Legacy links and Alt+4…6 open the inspector over the current view.
+  if (['tool_info','events','queue'].includes(tab)) {
+    if (tab==='queue') queueScope='current';
+    return showSessionTool(tab==='tool_info'?'overview':tab);
+  }
   const prevTab = activeTab;
   if (prevTab !== tab) {
+    if (termSearchOpen) closeTermSearch();
     cancelUXSend();
     rememberPosition();
     beginView(currentPane(),tab,performance.now());
@@ -1368,16 +1376,11 @@ function switchTab(tab, fromSelect, diffFile='') {
   document.getElementById('transcriptBox').style.display = tab === 'transcript' ? 'flex' : 'none';
   document.getElementById('tailPre').style.display = tab === 'tail' ? 'block' : 'none';
   document.getElementById('gitDiffBox').style.display = tab === 'git_diff' ? 'block' : 'none';
-  document.getElementById('toolInfoBox').style.display = tab === 'tool_info' ? 'block' : 'none';
-  document.getElementById('eventsBox').style.display = tab === 'events' ? 'block' : 'none';
-  document.getElementById('queueBox').style.display = tab === 'queue' ? 'block' : 'none';
+  uxEl('navPrompts').hidden=tab!=='transcript';
   if (typeof syncMobNavUI === 'function') syncMobNavUI();
   document.getElementById('termControls').style.display = tab === 'tail' ? 'flex' : 'none';
   const ttBtn = document.getElementById('termToggleBtn');
   if (ttBtn && !ttBtn.classList.contains('tab')) ttBtn.classList.toggle('btn-active', tab === 'tail');
-  const tsb = document.getElementById('termSearchBar');
-  if (tsb && tab !== 'tail') tsb.classList.remove('open');
-  else if (tsb && tab === 'tail' && termSearchOpen) tsb.classList.add('open');
   if (viewerEl) viewerEl.classList.toggle('term-mode', tab === 'tail');
   const ipCard = document.getElementById('interactivePromptCard');
   if (ipCard) {
@@ -1446,15 +1449,15 @@ function clearTermSearchState() {
   if (cnt) cnt.textContent = '0/0';
 }
 function openTermSearch() {
-  if (activeTab !== 'tail' && activeTab !== 'transcript') switchTab('transcript');
+  if (isMobileUI() && rightPanelOpen) { closeRightPanel(); if (rightPanelOpen) return; }
   termSearchOpen = true;
   const bar = document.getElementById('termSearchBar');
   const inp = document.getElementById('termSearchInput');
   const btn = document.getElementById('termFindBtn');
   if (bar) bar.classList.add('open');
-  if (btn) btn.classList.add('btn-active');
+  if (btn) btn.setAttribute('aria-expanded','true');
   if (inp) {
-    inp.placeholder = activeTab === 'transcript' ? '查找对话内容...' : '查找终端文本...';
+    inp.placeholder = {transcript:'查找对话',tail:'查找终端',git_diff:'查找改动'}[activeTab];
     inp.focus();
     inp.select();
   }
@@ -1467,8 +1470,9 @@ function closeTermSearch() {
   const btn = document.getElementById('termFindBtn');
   const pre = document.getElementById('tailPre');
   if (bar) bar.classList.remove('open');
-  if (btn) btn.classList.remove('btn-active');
-  if (pre && lastRenderedTailHtml) pre.innerHTML = lastRenderedTailHtml;
+  if (btn) btn.setAttribute('aria-expanded','false');
+  clearDiffMarks();
+  if (activeTab==='tail' && pre && lastRenderedTailHtml) pre.innerHTML = lastRenderedTailHtml;
   const tbox = document.getElementById('transcriptBox');
   if (tbox) tbox.querySelectorAll('.msg-card.chat-hit').forEach(el => el.classList.remove('chat-hit', 'chat-hit-cur'));
   chatSearchHits = [];
@@ -1532,13 +1536,19 @@ function applyTermSearch(shouldScroll) {
   const inp = document.getElementById('termSearchInput');
   termSearchQuery = inp ? inp.value : '';
   const q = termSearchQuery.trim();
+  if (activeTab==='git_diff') {
+    clearDiffMarks();
+    highlightTailDom(uxEl('gitDiffBox'),q);
+    if (shouldScroll) termSearchIdx=0;
+    return updateTermSearchCurrent(shouldScroll);
+  }
   if (activeTab === 'transcript') {
     const box = document.getElementById('transcriptBox');
     const cnt = document.getElementById('termSearchCnt');
     if (!box) return;
     if (q && historyWindow?.before) {
       const target = selectedKey;
-      loadEarlier(true).then(ok => { if (ok && target === selectedKey && inp.value === termSearchQuery) applyTermSearch(shouldScroll); });
+      loadEarlier(true).then(ok => { if (ok && target === selectedKey && activeTab==='transcript' && inp.value === termSearchQuery) applyTermSearch(shouldScroll); });
       return;
     }
     if (q && expandEarlierMessages) expandEarlierMessages();
@@ -1552,7 +1562,7 @@ function applyTermSearch(shouldScroll) {
         chatSearchHits.push(el);
       }
     });
-    if (shouldScroll) termSearchIdx = 0;
+    if (shouldScroll || termSearchIdx < 0) termSearchIdx = 0;
     if (termSearchIdx >= chatSearchHits.length) termSearchIdx = 0;
     if (cnt) cnt.textContent = chatSearchHits.length ? `${termSearchIdx + 1}/${chatSearchHits.length}` : '0/0';
     if (chatSearchHits.length) {
@@ -1740,77 +1750,18 @@ function panePendingQueue(p) {
   if (!p) return [];
   return pendingQueueItems.filter(it => it.node === p.node_id && it.target === p.pane_id);
 }
-function updateComposerQueuePill() {
-  const pill = document.getElementById('composerQueuePill');
-  if (!pill) return;
-  const p = currentPane();
-  const cnt = p ? panePendingQueue(p).length : 0;
-  if (cnt > 0) { pill.style.display = 'inline-flex'; pill.textContent = `排队 ${cnt}`; }
-  else { pill.style.display = 'none'; }
-}
-
-async function fetchEvents() {
-  if (detailHidden()) return;
-  const p = currentPane();
-  const q = p && p.node_id === 'local' ? '&pane_id=' + encodeURIComponent(p.pane_id) : '';
-  const data = await apiGet('/api/events?limit=60' + q);
-  if (!data || !data.ok || detailHidden() || p?.remote_key !== currentPane()?.remote_key) return;
-  const items = data.events || [], sig = items.length ? `${p?p.remote_key:''}|${items[0].id}|${items.length}` : 'empty';
-  if (sig === lastEventsSig) return; lastEventsSig = sig;
-  document.getElementById('eventsBox').innerHTML = items.length ? items.map(e => `<div class="ev-item"><div class="ev-top"><span>[${esc(e.kind)}] ${esc(e.old_status)} → ${esc(e.new_status)} (${esc(e.source)})</span><span>${new Date((e.ts||0)*1000).toLocaleTimeString()}</span></div><div style="white-space:pre-wrap;color:var(--text-soft)">${esc((e.message||'').slice(0,400))}</div></div>`).join('') : '<div class="empty">暂无事件</div>';
-}
-const QUEUE_STATUS_LABEL = { pending: '排队中', dispatching: '投递中', unknown: '结果未知，请核对终端', review: '待确认，请核对后手动提交', sent: '已发送', failed: '失败', cancelled: '已取消' };
-function setQueueScope(sc) {
-  queueScope = sc === 'current' ? 'current' : 'all';
-  renderQueueBox();
-}
-function renderQueueBox() {
-  const box = document.getElementById('queueBox');
-  if (!box) return;
-  const p = currentPane();
-  const visible = (queueScope === 'current' && p)
-    ? queueItemsAll.filter(it => it.node === p.node_id && it.target === p.pane_id)
-    : queueItemsAll;
-  const pendCnt = visible.filter(it => it.status === 'pending').length;
-  const histCnt = visible.filter(it => ['sent','failed','cancelled'].includes(it.status)).length;
-  const toolbar = `<div class="queue-toolbar">
-    <div class="row" style="gap:6px">
-      <button class="btn btn-sm${queueScope==='current'?' btn-active':''}" onclick="setQueueScope('current')">当前会话</button>
-      <button class="btn btn-sm${queueScope==='all'?' btn-active':''}" onclick="setQueueScope('all')">全部会话</button>
-      <span style="font-size:11.5px;color:var(--muted);margin-left:4px">排队 ${pendCnt} · 历史 ${histCnt}</span>
-    </div>
-    <button class="btn btn-sm" onclick="clearQueueHistory()" ${histCnt?'':'disabled'}>清空历史</button>
-  </div>`;
-  const body = visible.length ? visible.map(it => {
-    const st = it.status || 'pending';
-    const ts = it.sent_at || it.created_at;
-    const acts = st === 'pending'
-      ? `<span class="row" style="gap:4px"><button class="btn btn-sm" onclick="openEditQueueModal(${it.id})">编辑</button><button class="btn btn-sm" onclick="sendQueueNow(${it.id})">立即发送</button><button class="btn btn-sm btn-danger" onclick="dropQueue(${it.id})">取消</button></span>`
-      : (st === 'unknown' || st === 'review')
-      ? `<button class="btn btn-sm" onclick="dropQueue(${it.id})">已核对，移入历史</button>`
-      : `<span style="font-size:11px;color:var(--muted)">${ts ? new Date(ts*1000).toLocaleTimeString() : ''}</span>`;
-    const meta = [it.node, it.session || it.target, it.tool || '', it.source || ''].filter(Boolean).join(' · ');
-    const note = (st !== 'pending' && it.result) ? `<div style="font-size:11px;color:var(--muted);margin-top:4px">${esc(it.result)}</div>` : '';
-    return `<div class="ev-item">
-      <div class="ev-top">
-        <span class="row" style="gap:6px;flex-wrap:wrap"><span class="q-status ${esc(st)}">${QUEUE_STATUS_LABEL[st]||esc(st)}</span><span>#${it.id}</span><span>${esc(meta)}</span></span>
-        ${acts}
-      </div>
-      <div style="white-space:pre-wrap;word-break:break-word;color:var(--text-soft)">${esc(it.text)}</div>
-      ${note}
-    </div>`;
-  }).join('') : '<div class="empty" style="padding:28px">暂无队列记录</div>';
-  setHtmlIfChanged(box, toolbar + body);
-}
+let queueRead=0, queueApplied=0;
 async function fetchQueue() {
+  const seq=++queueRead;
   const data = await apiGet('/api/queue?status=all');
-  if (!data || !data.ok) return;
+  if (!data?.ok || seq<queueApplied) return;
+  queueApplied=seq;
   queueItemsAll = data.items || [];
   pendingQueueItems = queueItemsAll.filter(it => it.status === 'pending');
-  document.getElementById('qCount').textContent = pendingQueueItems.length;
+  if (sessionToolVisible('events') && typeof drawActivity==='function') drawActivity();
   updateComposerQueuePill();
   const qSig = queueItemsAll.map(it => `${it.id}:${it.status}:${(it.text||'').length}:${(it.text||'').slice(0,24)}`).join('|');
-  renderQueueBox();
+  if (sessionToolVisible('queue') && typeof renderQueueBox==='function') renderQueueBox();
   if (qSig !== lastQueueSig) {
     lastQueueSig = qSig;
     if (selectedKey && activeTab === 'transcript') fetchTranscript(false);
@@ -1843,15 +1794,6 @@ async function fetchToolInfo() {
   if (!sameView(p)) return;
   toolInfoCache = data.data;
   document.getElementById('toolShortcuts').innerHTML = (toolInfoCache.shortcuts||[]).map(s => `<button class="kbtn tool" title="${esc(s.desc||'')}" onclick="sendKey('${esc(s.key)}')">${esc(s.label)}</button>`).join('');
-  let h = '';
-  if ((toolInfoCache.extra_launch_hints||[]).length) h += `<div class="info-sec"><h4>快捷启动命令</h4><div class="row" style="flex-wrap:wrap">` + toolInfoCache.extra_launch_hints.map(x => `<button class="btn" onclick="insertCommand('${esc(x.cmd)}')">${esc(x.label)}: <code>${esc(x.cmd)}</code></button>`).join('') + `</div></div>`;
-  if ((toolInfoCache.plans||[]).length) h += `<div class="info-sec"><h4>Claude Plans (${toolInfoCache.plans.length}) — 点击预览</h4>` + toolInfoCache.plans.map(pl => `<div class="ev-item" style="cursor:pointer" onclick="openArtifact('claude_plan','${esc(pl.name)}','')"><div class="ev-top"><b style="color:var(--accent)">${esc(pl.name)}</b><span>预览</span></div><div style="color:var(--muted)">${esc(pl.preview)}</div></div>`).join('') + `</div>`;
-  if ((toolInfoCache.subagents||[]).length) h += `<div class="info-sec"><h4>Claude 子 Agent (${toolInfoCache.subagents.length})</h4>` + toolInfoCache.subagents.map(sa => `<div class="ev-item"><div class="ev-top"><b>${esc(sa.id)}</b><span>${esc(sa.type)}</span></div><div style="color:var(--muted)">${esc(sa.project)}</div></div>`).join('') + `</div>`;
-  if ((toolInfoCache.sessions||[]).length) h += `<div class="info-sec"><h4>Claude 会话 (${toolInfoCache.sessions.length})</h4>` + toolInfoCache.sessions.map(s => `<div class="ev-item"><div class="ev-top"><b>${esc(s.name)}</b><span>${esc(s.status)} · v${esc(s.version)}</span></div><div style="color:var(--muted)">${esc(s.cwd)}</div></div>`).join('') + `</div>`;
-  if ((toolInfoCache.models||[]).length) h += `<div class="info-sec"><h4>Codex 可用模型</h4><div class="row" style="flex-wrap:wrap">` + toolInfoCache.models.map(m => `<span class="tool-tag" style="padding:3px 7px;font-size:11.5px;text-transform:none">${esc(m)}</span>`).join('') + `</div></div>`;
-  if ((toolInfoCache.recent_prompts||[]).length) h += `<div class="info-sec"><h4>Codex 近期指令（点击填入）</h4>` + toolInfoCache.recent_prompts.map(rp => `<div class="ev-item" style="cursor:pointer" onclick="insertCommand('${esc(rp.text).replace(/'/g,'')}')">${esc(rp.text)}</div>`).join('') + `</div>`;
-  if ((toolInfoCache.conversations||[]).length) h += `<div class="info-sec"><h4>agy 最近对话与 Artifacts <button type="button" class="btn btn-sm" style="margin-left:8px" onclick="openArtifactBrowser()">打开产物浏览器</button></h4>` + toolInfoCache.conversations.map(c => `<div class="ev-item"><div class="ev-top"><b>${esc(c.short_id)}${c.current?' <span class="art-badge cur">当前会话</span>':''}</b><span>${esc(c.id)}</span></div><div class="row" style="flex-wrap:wrap;gap:5px;margin-top:4px">${(c.artifacts||[]).length ? c.artifacts.map(a => `<button class="btn btn-sm" style="padding:2px 7px;font-size:11px" onclick="openArtifact('agy_artifact','${esc(a)}','${esc(c.id)}')">${esc(a)}</button>`).join('') : '<span style="color:var(--muted)">(无 .md 产物)</span>'}</div></div>`).join('') + `</div>`;
-  document.getElementById('toolInfoBox').innerHTML = h || '<div class="empty">当前工具暂无额外元数据</div>';
   if (typeof renderRightOverview === 'function') renderRightOverview();
 }
 
@@ -1877,23 +1819,25 @@ function _syncRightPanelClasses() {
   if (tPr) tPr.classList.toggle('active', rightPanelTab === 'prompts');
   if (tMm) tMm.classList.toggle('active', rightPanelTab === 'memory');
   if (tRd) tRd.classList.toggle('active', rightPanelTab === 'reader');
-  const ovB = document.getElementById('rpOverviewBody');
+  syncSessionTools();
   const prB = document.getElementById('rpPromptsBody');
   const mmB = document.getElementById('rpMemoryBody');
   const rdB = document.getElementById('rpReaderBody');
-  if (ovB) ovB.style.display = rightPanelTab === 'overview' ? 'block' : 'none';
   if (prB) prB.style.display = rightPanelTab === 'prompts' ? 'flex' : 'none';
   if (mmB) mmB.style.display = rightPanelTab === 'memory' ? 'flex' : 'none';
   if (rdB) rdB.style.display = rightPanelTab === 'reader' ? 'flex' : 'none';
   const wb = document.getElementById('rpWideBtn');
   if (wb) wb.textContent = rightPanelWide ? '还原' : '加宽';
 }
-function openRightPanel(tab) {
+function openRightPanel(tab, tool='overview') {
+  if (tab==='overview') sessionTool=tool;
   const wasOpen = rightPanelOpen;
+  if (!wasOpen) rememberPosition();
   rightPanelOpen = true;
   if (tab === 'files' || tab === 'changes' || tab === 'overview' || tab === 'prompts' || tab === 'memory' || tab === 'reader') rightPanelTab = tab;
   try { localStorage.setItem('aip_rp_open', '1'); } catch (_) {}
   _syncRightPanelClasses();
+  if (!wasOpen && currentPane()) restorePosition(currentPane(),activeTab,uxEl('viewerArea'));
   if (!wasOpen && typeof mobPushLayer === 'function') mobPushLayer('reader');
   if (typeof syncMobNavUI === 'function') syncMobNavUI();
   if (rightPanelTab === 'overview') renderRightOverview();
@@ -1903,10 +1847,12 @@ function openRightPanel(tab) {
 function closeRightPanel() {
   if (kuEditorState.open && kuEditorState.dirty && !window.confirm('当前 ku-doc 有未保存的改动，确定收起面板吗？')) return;
   const wasOpen = rightPanelOpen;
+  if (wasOpen) rememberPosition();
   rightPanelOpen = false;
   try { localStorage.setItem('aip_rp_open', '0'); } catch (_) {}
   _syncRightPanelClasses();
   if (typeof syncMobNavUI === 'function') syncMobNavUI();
+  if (wasOpen && currentPane()) restorePosition(currentPane(),activeTab,uxEl('viewerArea'));
   if (wasOpen) mobPopLayer('reader');
 }
 function toggleRightPanel() {
@@ -1914,6 +1860,7 @@ function toggleRightPanel() {
   else openRightPanel('overview');
 }
 function switchRightTab(tab) {
+  if (tab==='overview') sessionTool='overview';
   rightPanelTab = (tab === 'files' || tab === 'changes' || tab === 'reader' || tab === 'prompts' || tab === 'memory') ? tab : 'overview';
   _syncRightPanelClasses();
   if (rightPanelTab === 'overview') renderRightOverview();
@@ -2516,14 +2463,14 @@ async function openKuDoc(url, title, skipConfirm, docId, autoEdit) {
 let overviewLoadPending = false;
 function renderRightOverview(force) {
   if (!rightPanelOpen || rightPanelTab !== 'overview') return;
-  if (!toolInfoCache && currentPane() && !viewReads.has('tool_info')) fetchToolInfo();
-  if (typeof drawRightOverview === 'function') return drawRightOverview(force);
+  if (typeof drawRightOverview === 'function') return renderSessionTool(force);
   if (overviewLoadPending) return;
   overviewLoadPending = true;
-  document.getElementById('rpOverviewBody').textContent = '正在加载概览…';
+  uxEl('rpOverviewBody').textContent = '正在加载概览…';
   loadFeature('overview').then(ok => {
     overviewLoadPending = false;
     if (ok && typeof drawRightOverview === 'function') renderRightOverview();
+    else toast('会话工具加载失败，请重新打开',true);
   });
 }
 const _RP_W_KEY = 'aip_rp_w_v1';

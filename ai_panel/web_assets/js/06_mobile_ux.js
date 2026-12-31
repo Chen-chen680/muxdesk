@@ -427,8 +427,8 @@ function openMobMoreSheet() {
   const body = document.getElementById('mobMoreSheetBody');
   if (!body) return;
   const navBtns = [
-    `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');switchTab('tool_info')">详情</button>`,
-    `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');switchTab('events')">日志</button>`,
+    `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');switchTab('tool_info')">概览</button>`,
+    `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');switchTab('events')">动态</button>`,
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');switchTab('queue')">队列</button>`,
     `<button type="button" class="mob-act-btn" onclick="closeMobSheet('mobMoreSheet');refreshActiveTab()">刷新</button>`,
   ];
@@ -456,7 +456,7 @@ function openMobMoreSheet() {
     `<button type="button" class="mob-act-btn danger" onclick="closeMobSheet('mobMoreSheet');killCurrentPane()">关闭窗格</button>`,
     `<button type="button" class="mob-act-btn danger" onclick="closeMobSheet('mobMoreSheet');openKillModal()">关闭会话</button>`,
   ].filter(Boolean);
-  body.innerHTML = `<div><div class="mob-sec-lbl">快捷工具</div><div class="mob-grid cols-4">${toolBtns.join('')}</div></div><div><div class="mob-sec-lbl">更多视图</div><div class="mob-grid cols-4">${navBtns.join('')}</div></div><div><div class="mob-sec-lbl">会话操作</div><div class="mob-grid">${ops.join('')}</div></div>`;
+  body.innerHTML = `<div><div class="mob-sec-lbl">会话工具</div><div class="mob-grid cols-4">${navBtns.join('')}</div></div><div><div class="mob-sec-lbl">快捷工具</div><div class="mob-grid cols-4">${toolBtns.join('')}</div></div><div><div class="mob-sec-lbl">会话操作</div><div class="mob-grid">${ops.join('')}</div></div>`;
   openMobSheet('mobMoreSheet');
 }
 

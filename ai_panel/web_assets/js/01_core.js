@@ -13,9 +13,9 @@ let wheelLock = false, keypadOpen = false;
 let tailReqSeq = 0, tailBusy = false, lastRenderedTailKey = '', lastRenderedTailHtml = '', forceTailBottom = false;
 let forceTranscriptBottom = false;
 const tabScrollStateMap = {};
-let transcriptReqSeq = 0, transcriptBusy = false, lastTranscriptKey = '', lastTranscriptSig = '', lastEventsSig = '';
+let transcriptReqSeq = 0, transcriptBusy = false, lastTranscriptKey = '', lastTranscriptSig = '';
 let optimisticMsg = null, fastPollUntil = 0, pollTimer = null, actDetailsOpen = false;
-let queueItemsAll = [], pendingQueueItems = [], queueScope = 'all', lastQueueSig = '';
+let queueItemsAll = [], pendingQueueItems = [], queueScope = 'current', lastQueueSig = '';
 let prevStates = new Map(), notifHistory = [], unreadNotifs = 0;
 let browserNotifEnabled = (typeof Notification !== 'undefined' && Notification.permission === 'granted' && localStorage.getItem('aip_bnotif') === '1');
 let soundNotifEnabled = localStorage.getItem('aip_sound') !== '0'; // enabled by default (works over HTTP!)

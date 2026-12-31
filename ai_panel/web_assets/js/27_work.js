@@ -22,6 +22,7 @@ async function showWorkTab(tab,p,el) {
   const qs=new URLSearchParams({node:p.node_id,target:p.pane_id,cwd:p.cwd||'',mode:'work'});
   const data=await apiGet('/api/git_diff?'+qs).catch(()=>null);
   if (!current()) return;
+  setGitSnapshot(data);
   if (!data?.ok || !data.is_git) {
     status.textContent=data?.error||data?.message||'暂时无法获取 Git 改动';
     uxBtn(el,'重新读取',uxWorkTab);return;

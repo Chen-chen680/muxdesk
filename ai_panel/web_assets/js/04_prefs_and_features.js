@@ -488,7 +488,7 @@ function buildCmdItems(qRaw) {
     { group: '快捷操作', label: '交接摘要（跨会话/跨节点）', sub: 'Handoff', kw: 'handoff summary export send', run: () => openHandoffModal(), needPane: true },
     { group: '快捷操作', label: '打开用量与额度', sub: 'Usage', kw: 'usage quota status weekly', run: () => openStatusModal(), needPane: true },
     { group: '快捷操作', label: '切换模型', sub: 'Model', kw: 'model switch effort', run: () => toggleModelPop(), needPane: true },
-    { group: '快捷操作', label: '对话 / 终端查找', sub: 'Ctrl/Cmd+F', kw: 'find search terminal chat grep 查找 搜索', run: () => openTermSearch(), needPane: true },
+    { group: '快捷操作', label: '在对话、终端或改动中查找', sub: 'Ctrl/Cmd+F', kw: 'find search terminal chat grep 查找 搜索', run: () => openTermSearch(), needPane: true },
     { group: '快捷操作', label: '切换到对话视图', sub: 'Transcript', kw: 'chat transcript markdown', run: () => switchTab('transcript'), needPane: true },
     { group: '快捷操作', label: '切换到终端视图', sub: 'Terminal', kw: 'terminal tail raw', run: () => switchTab('tail'), needPane: true },
     { group: '快捷操作', label: '查看收藏', sub: `${bookmarks.length} 条`, kw: 'bookmark fav star', run: () => openFavModal() },
@@ -807,7 +807,7 @@ function onPageResume() {
   fetchPanes();
   if (selectedKey && activeTab === 'transcript') fetchTranscript(false);
   else if (selectedKey && activeTab === 'tail') fetchTail(true);
-  else if (activeTab === 'events') fetchEvents();
+  if (typeof fetchEvents==='function') fetchEvents();
 }
 let _loadedAppEtag = '';
 let _reloadBannerDismissed = '';
@@ -893,7 +893,7 @@ function connectEventStream() {
       } else if (selectedKey && (isWild || changedKeys.includes(selectedKey))) {
         if (activeTab === 'transcript') fetchTranscript(false);
         else if (activeTab === 'tail') fetchTail(true);
-      } else if (activeTab === 'events') fetchEvents();
+      }
     };
     es.addEventListener('state', onState);
     if (es === early) {
@@ -943,7 +943,7 @@ function scheduleNextPoll() {
         refreshMultiLayoutSlots(false);
       } else if (selectedKey && activeTab === 'transcript') fetchTranscript(false);
       else if (selectedKey && activeTab === 'tail') fetchTail(true);
-      else if (activeTab === 'events') fetchEvents();
+      if (typeof fetchEvents==='function') fetchEvents(true);
       if (!fast || (Math.floor(Date.now() / 800) % 2 === 0)) {
         if (!sseLive || Date.now() - lastPaneReconcile >= 30000) {
           fetchNodes(); fetchPanes();

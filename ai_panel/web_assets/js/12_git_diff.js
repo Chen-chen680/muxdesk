@@ -80,7 +80,8 @@ async function loadGitDiff(filePath, seq) {
     commit: activeDiffCommit || '',
   });
   const data = await apiGet('/api/git_diff?' + qs.toString());
-  if (seq !== diffSeq || p.remote_key !== selectedKey) return;
+  if (seq !== diffSeq || !sameView(p)) return;
+  setGitSnapshot(data);
   if (!data || !data.ok) { box.innerHTML = `<div class="empty">${esc((data && data.error) || '读取失败')}</div>`; return; }
   if (!data.is_git) { lastGitDiffText = ''; box.innerHTML = `<div class="empty">${esc(data.message || '非 Git 仓库')}</div>`; return; }
 

@@ -932,6 +932,11 @@ class WebConsoleServer:
                     except ValueError:
                         limit = 60
                     pane_id = qs.get("pane_id", [""])[0]
+                    node_id = qs.get("node", ["local"])[0]
+                    if node_id != "local":
+                        events = app.hub.remote_events(node_id, pane_id, limit)
+                        self._send_json(200, {"ok": True, "events": events})
+                        return
                     res = app.router.execute(
                         "events", {"limit": limit, "pane_id": pane_id}, source="web:{}".format(user)
                     )

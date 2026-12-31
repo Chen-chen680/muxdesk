@@ -174,8 +174,10 @@ def exercise(page, scenario=None):
     tap("[data-mob-tab=more]")
     layer("sheet:mobMoreSheet")
     tap("#mobMoreSheetBody button[onclick*='events']")
+    layer("reader")
+    assert page.evaluate("sessionToolVisible('events') && activeTab === 'transcript' && parseUrlHash().tab === 'transcript'")
+    tap(".rp-hdr button[onclick='closeRightPanel()']")
     layer("detail")
-    assert page.evaluate("activeTab === 'events' && parseUrlHash().tab === 'events'")
     tap("[data-mob-tab=tail]")
     page.wait_for_function("() => activeTab === 'tail' && !tailBusy")
     assert page.locator("#tailPre").inner_text() == "terminal output"

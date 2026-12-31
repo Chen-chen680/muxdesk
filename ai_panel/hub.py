@@ -44,6 +44,7 @@ class NodeHub:
         self._memories_rev_fn = memories_rev_fn
         self._lock = threading.RLock()
         self._nodes: Dict[str, Dict[str, Any]] = {}
+        self._activity = {}  # node -> current pane instance -> bounded status transitions
         self._node_persist_meta: Dict[str, Any] = {}
         self._best_agent_ver: Dict[str, Tuple[Tuple[int, ...], str, float]] = {}
         self._dup_agent_vers: Dict[str, Dict[str, float]] = {}
@@ -140,6 +141,22 @@ class NodeHub:
                 "last_seen": now,
                 "skills_summary": payload.get("skills_summary") or {},
             }
+            # Heartbeats already carry the status. Keep a short, content-free
+            # history without sending RPCs or writing output to the local log.
+            previous = self._activity.get(node_id, {})
+            activity = {}
+            for pane in norm_panes:
+                pid = pane["pane_id"]
+                identity = (pane.get("instance"), pane.get("pane_pid"), pane.get("session"))
+                owner, rows = previous.get(pid, (None, None))
+                if owner != identity:
+                    rows = collections.deque(maxlen=60)
+                status = str(pane.get("status", "idle"))
+                if not rows or rows[0]["new_status"] != status:
+                    rows.appendleft(dict(kind="transition", ts=now, source=node_id, pane_id=pid,
+                                         session=pane.get("session"), new_status=status))
+                activity[pid] = (identity, rows)
+            self._activity[node_id] = activity
             self._nodes[node_id] = node_rec
             self._queues.setdefault(node_id, collections.deque())
             self._get_cond(node_id)
@@ -211,6 +228,11 @@ class NodeHub:
             rpc.event.set()
             return True
 
+    def remote_events(self, node_id, pane_id, limit):
+        with self._lock:
+            entry = self._activity.get(node_id, {}).get(pane_id)
+            return [dict(row) for row in entry[1]][:max(1, limit)] if entry else []
+
     def remote_pane(self, node_id, target):
         with self._lock:
             node = self._nodes.get(node_id) or {}
@@ -259,6 +281,7 @@ class NodeHub:
         with self._lock:
             if nid in self._nodes:
                 self._nodes.pop(nid, None)
+                self._activity.pop(nid, None)
                 existed = True
             self._node_persist_meta.pop(nid, None)
             self._best_agent_ver.pop(nid, None)

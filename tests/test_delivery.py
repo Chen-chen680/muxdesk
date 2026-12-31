@@ -73,6 +73,26 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 400)
             self.assertEqual(web.hub.remote_pane("remote", "%1")["session"], "one")
 
+    def test_activity_scoped_to_remote_node_and_instance(self):
+        web = self.server()
+
+        def events(node):
+            url = self.url + "/api/events?node=" + node + "&pane_id=%251"
+            req = urllib.request.Request(url, headers=self.headers)
+            with self.opener.open(req, timeout=3) as response:
+                return [e["new_status"] for e in json.load(response)["events"]]
+
+        for node, status in [("other", "error"), ("remote", "running"),
+                             ("remote", "running"), ("remote", "done")]:
+            web.hub.heartbeat(dict(node_id=node, panes=[dict(self.pane, status=status)]))
+        self.assertEqual(events("remote"), ["done", "running"])
+        self.assertEqual(events("other"), ["error"])
+        self.assertEqual(events("missing"), [])
+        web.hub.heartbeat(dict(node_id="remote", panes=[dict(self.pane, pane_pid=777, status="idle")]))
+        self.assertEqual(events("remote"), ["idle"])
+        web.hub.heartbeat(dict(node_id="remote", panes=[]))
+        self.assertEqual(events("remote"), [])
+
     def test_concurrent_short_connections(self):
         web = self.server()
         self.assertGreaterEqual(web._server.request_queue_size, 64)
@@ -262,6 +282,22 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT * FROM command_queue WHERE status='pending'").fetchall(), [])
         conn.close()
 
+    def test_explicit_retry_is_bound_to_one_failed_attempt(self):
+        qid = self.enqueue()
+        self.send.return_value = (False, "not sent")
+        self.d._dispatch_queue()
+        failed = self.store.get_queue_item(qid)
+        self.assertEqual(failed["status"], "failed")
+        retry = dict(id=qid, retry_failed_at=failed["sent_at"])
+        self.assertFalse(self.cmd("send_queue_now", dict(id=qid))["ok"])
+        self.assertFalse(self.cmd("send_queue_now", dict(id=qid, retry_failed_at=1))["ok"])
+        self.assertEqual(self.send.call_count, 1)
+        self.send.return_value = (True, "ok")
+        self.assertTrue(self.cmd("send_queue_now", retry)["ok"])
+        self.assertFalse(self.cmd("send_queue_now", retry)["ok"])
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.store.get_queue_item(qid)["status"], "sent")
+
     def test_uncertain_delivery_is_not_replayed_or_pruned(self):
         qid = self.enqueue()
         item = self.store.claim_queue(qid)
@@ -274,7 +310,10 @@ class DeliveryTests(unittest.TestCase):
         self.send.return_value = (False, "unknown: Enter timeout")
         next_id = self.enqueue()
         self.d._dispatch_queue()
-        self.assertEqual(self.store.get_queue_item(next_id)["status"], "unknown")
+        unknown = self.store.get_queue_item(next_id)
+        self.assertEqual(unknown["status"], "unknown")
+        self.assertFalse(self.cmd("send_queue_now", dict(id=next_id, retry_failed_at=unknown["sent_at"]))["ok"])
+        self.assertEqual(self.send.call_count, 1)
 
     def test_remote_queue_restart_and_missing_receipt(self):
         web = self.server()

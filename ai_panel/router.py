@@ -551,7 +551,7 @@ class CommandRouter:
             qid = int(args.get("id", 0))
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid queue id"}
-        return self.queue.deliver(self.store.get_queue_item(qid))
+        return self.queue.deliver(self.store.get_queue_item(qid), retry_failed_at=args.get("retry_failed_at"))
 
     def _cmd_clear_queue_history(self, args: Dict[str, Any], source: str) -> Dict[str, Any]:
         self.store.clear_queue_history()

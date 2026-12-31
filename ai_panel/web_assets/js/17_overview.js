@@ -13,12 +13,32 @@ function drawRightOverview(force) {
   // 1) Live activity & subagents
   const facts=uxFacts?.key===previewKey(p,'facts') ? uxFacts : null;
   const act=facts?.activity || lastLiveActivity || null;
-  const usage=facts?.meta.tokens || act?.last_tokens;
-  const pills=[p.tool, facts?.meta.model, facts?.total && facts.total+' 条消息'];
-  if (usage?.input || usage?.output) pills.push('输入 '+fmtTok(usage.input||0)+' · 输出 '+fmtTok(usage.output||0));
-  parts.push(`<div class="rp-sec"><strong>${esc(uxMeta(p).alias||p.session)}</strong>
+  const usage=sessionUsage?.total_tokens?.input ? sessionUsage.total_tokens :
+    facts?.meta.tokens || act?.last_tokens || sessionUsage?.last_tokens;
+  const choice=recentModelChoice(p);
+  const model=choice?.model || sessionUsage?.model || facts?.meta.model;
+  const effort=choice?.effort || (!choice && sessionUsage?.effort);
+  const ctx=sessionUsage?.context_used_pct;
+  const pills=[p.tool, p.node_id, facts?.total && facts.total+' 条消息'];
+  const stats=[];
+  if (usage?.input || usage?.output) stats.push('输入 '+fmtTok(usage.input||0)+' · 输出 '+fmtTok(usage.output||0)+' tokens');
+  if (sessionUsage?.context_window || ctx>0) stats.push('上下文剩余 '+Math.max(0,100-ctx).toFixed(1)+'%');
+  const policy=sessionUsage?.approval_policy;
+  const permission=skillCache.tool===p.tool && skillCache.commands.some(it=>it.cmd==='/permissions');
+  const git=gitSnapshot ? [gitSnapshot.branch,gitSnapshot.count+' 个文件改动'].filter(Boolean).join(' · ') : '查看工作区改动';
+  parts.push(`<div class="rp-sec session-facts">
+    <div class="rp-sec-title"><strong>${esc(uxMeta(p).alias||p.session)}</strong>${esc(STATE_LABEL[p.status]||p.status)}</div>
     <div class="ux-sub">${esc(pills.filter(Boolean).join(' · '))}</div>
-    <div class="ux-sub">${esc(p.cwd||p.node_id)}</div></div>`);
+    <div class="ux-sub">${esc(p.cwd||'')}</div>
+    <div class="ux-actions">
+      ${harnessControls[p.tool]?`<button class="btn btn-sm" onclick="openModelModal()" title="切换模型与推理强度">${esc([model,effort].filter(Boolean).join(' · ')||'模型与强度')} ↗</button>
+        <button class="btn btn-sm" onclick="openStatusModal()">用量</button>`:''}
+      ${permission?`<button class="btn btn-sm" onclick="openNativeSlashInTerm('/permissions')">权限${policy?' · '+esc(policy):''} ↗</button>`:''}
+    </div>
+    ${policy&&!permission?`<div class="ux-sub">审批策略 · ${esc(policy)}</div>`:''}
+    <div class="ux-sub">${esc(stats.join(' · '))}</div>
+    <button class="btn btn-sm btn-ghost" onclick="openSessionView('git_diff')">${esc(git)} →</button>
+  </div>`);
   const steps=Array.isArray(act?.recent_tools)?act.recent_tools.slice(-8):[];
   if (steps.length) {
     const time=fmtElapsedIso(act.started_at,p.status_since);
@@ -32,7 +52,7 @@ function drawRightOverview(force) {
     actHtml += `<div class="rp-item" style="cursor:default"><div class="rp-item-title">${act.active ? '正在执行' : '最近活动'} · ${act.tool_count || 0} 步</div>${stepTxt ? `<div class="rp-item-sub">${esc(stepTxt)}</div>` : ''}${act.thinking ? `<div class="rp-item-sub" style="white-space:normal;margin-top:4px;font-family:inherit">${esc(act.thinking.slice(0, 140))}</div>` : ''}</div>`;
   }
   if (subagents.length) {
-    actHtml += subagents.slice(0, 8).map(sa => `<div class="rp-item" onclick="switchTab('tool_info')"><div class="rp-item-title">${esc(sa.id)}</div><div class="rp-item-sub">${esc(sa.type || 'subagent')} · ${esc(sa.project || '')}</div></div>`).join('');
+    actHtml += subagents.slice(0, 8).map(sa => `<div class="rp-item" onclick="showHarnessDetails()"><div class="rp-item-title">${esc(sa.id)}</div><div class="rp-item-sub">${esc(sa.type || 'subagent')} · ${esc(sa.project || '')}</div></div>`).join('');
   }
   if (!act && !subagents.length) actHtml += '<div class="rp-empty">暂无活跃子 Agent 或工具调用</div>';
   actHtml += '</div>';
@@ -50,7 +70,7 @@ function drawRightOverview(force) {
     { key: 'media', label: '图片与图表', empty: '' },
     { key: 'code', label: '代码文件', empty: '' },
   ];
-  let refHtml = `<div class="rp-sec"><div class="rp-sec-title"><span>会话文件 (${sessionFileRefs.length})</span><button type="button" class="btn btn-sm btn-ghost" style="height:20px;padding:0 6px;font-size:10.5px" onclick="switchTab('git_diff')">改动</button></div>`;
+  let refHtml = `<div class="rp-sec"><div class="rp-sec-title"><span>会话文件 (${sessionFileRefs.length})</span><button type="button" class="btn btn-sm btn-ghost" style="height:20px;padding:0 6px;font-size:10.5px" onclick="openSessionView('git_diff')">改动</button></div>`;
   if (!sessionFileRefs.length) {
     refHtml += '<div class="rp-empty">回复中引用的文档、表格、JSON、HTML、代码会自动分类汇总到这里</div>';
   } else {
@@ -82,7 +102,7 @@ function drawRightOverview(force) {
         return `<button type="button" class="rp-item" onclick="openArtifact('agy_artifact','${esc(a.name)}','${esc(curConv.id)}')"><div class="rp-item-row"><span class="ft-badge ${m.cls}">${esc(m.tag)}</span><span class="rp-item-title">${esc(a.name)}${a.request_feedback?' · 待确认':''}</span></div>${a.summary?`<div class="rp-item-sub" style="font-family:inherit">${esc(a.summary)}</div>`:''}</button>`;
       }).join('');
     } else if (p.tool === 'claude' && plans.length) {
-      aHtml += plans.slice(0, 8).map(pl => `<button type="button" class="rp-item" onclick="openArtifact('claude_plan','${esc(pl.name)}','')"><div class="rp-item-row"><span class="ft-badge ft-md">PLAN</span><span class="rp-item-title">${esc(pl.name)}</span></div>${pl.preview?`<div class="rp-item-sub" style="font-family:inherit">${esc(pl.preview)}</div>`:''}</button>`).join('');
+      aHtml += plans.slice(0, 8).map(pl => `<button type="button" class="rp-item" data-name="${esc(pl.name)}" onclick="openArtifact('claude_plan',this.dataset.name,'')"><div class="rp-item-row"><span class="ft-badge ft-md">PLAN</span><span class="rp-item-title">${esc(pl.name)}</span></div>${pl.preview?`<div class="rp-item-sub" style="font-family:inherit">${esc(pl.preview)}</div>`:''}</button>`).join('');
     } else {
       aHtml += '<div class="rp-empty">暂无独立产物（点「全部」浏览历史对话产物）</div>';
     }
@@ -201,6 +221,27 @@ function drawRightOverview(force) {
   kuHtml += '</div>';
   parts.push(kuHtml);
 
-  box.innerHTML = parts.join('');
+  setHtmlIfChanged(box,parts.join(''));
   _scheduleKuMetaResolve(mergedKu);
+}
+
+function showHarnessDetails() {
+  const details=uxEl('harnessDetails');
+  details.open=true;
+  details.scrollIntoView({block:'start'});
+}
+function drawHarnessDetails() {
+  const panel=uxEl('toolInfoBox');
+  if (!toolInfoCache || panel._renderedInfo===toolInfoCache) return;
+  panel._renderedInfo=toolInfoCache;
+  let h = '';
+  if ((toolInfoCache.extra_launch_hints||[]).length) h += `<div class="info-sec"><h4>快捷启动命令</h4><div class="row" style="flex-wrap:wrap">` + toolInfoCache.extra_launch_hints.map(x => `<button class="btn" data-value="${esc(x.cmd)}" onclick="insertCommand(this.dataset.value)">${esc(x.label)}: <code>${esc(x.cmd)}</code></button>`).join('') + `</div></div>`;
+  if ((toolInfoCache.plans||[]).length) h += `<div class="info-sec"><h4>Claude Plans (${toolInfoCache.plans.length}) — 点击预览</h4>` + toolInfoCache.plans.map(pl => `<div class="ev-item" style="cursor:pointer" data-name="${esc(pl.name)}" onclick="openArtifact('claude_plan',this.dataset.name,'')"><div class="ev-top"><b style="color:var(--accent)">${esc(pl.name)}</b><span>预览</span></div><div style="color:var(--muted)">${esc(pl.preview)}</div></div>`).join('') + `</div>`;
+  if ((toolInfoCache.subagents||[]).length) h += `<div class="info-sec"><h4>Claude 子 Agent (${toolInfoCache.subagents.length})</h4>` + toolInfoCache.subagents.map(sa => `<div class="ev-item"><div class="ev-top"><b>${esc(sa.id)}</b><span>${esc(sa.type)}</span></div><div style="color:var(--muted)">${esc(sa.project)}</div></div>`).join('') + `</div>`;
+  if ((toolInfoCache.sessions||[]).length) h += `<div class="info-sec"><h4>Claude 会话 (${toolInfoCache.sessions.length})</h4>` + toolInfoCache.sessions.map(s => `<div class="ev-item"><div class="ev-top"><b>${esc(s.name)}</b><span>${esc(s.status)} · v${esc(s.version)}</span></div><div style="color:var(--muted)">${esc(s.cwd)}</div></div>`).join('') + `</div>`;
+  if ((toolInfoCache.models||[]).length) h += `<div class="info-sec"><h4>Codex 可用模型</h4><div class="row" style="flex-wrap:wrap">` + toolInfoCache.models.map(m => `<span class="tool-tag" style="padding:3px 7px;font-size:11.5px;text-transform:none">${esc(m)}</span>`).join('') + `</div></div>`;
+  if ((toolInfoCache.recent_prompts||[]).length) h += `<div class="info-sec"><h4>Codex 近期指令（点击填入）</h4>` + toolInfoCache.recent_prompts.map(rp => `<div class="ev-item" style="cursor:pointer" data-value="${esc(rp.text)}" onclick="insertCommand(this.dataset.value)">${esc(rp.text)}</div>`).join('') + `</div>`;
+  if ((toolInfoCache.conversations||[]).length) h += `<div class="info-sec"><h4>agy 最近对话与 Artifacts <button type="button" class="btn btn-sm" style="margin-left:8px" onclick="openArtifactBrowser()">打开产物浏览器</button></h4>` + toolInfoCache.conversations.map(c => `<div class="ev-item"><div class="ev-top"><b>${esc(c.short_id)}${c.current?' <span class="art-badge cur">当前会话</span>':''}</b><span>${esc(c.id)}</span></div><div class="row" style="flex-wrap:wrap;gap:5px;margin-top:4px">${(c.artifacts||[]).length ? c.artifacts.map(a => `<button class="btn btn-sm" style="padding:2px 7px;font-size:11px" data-name="${esc(a)}" data-conv="${esc(c.id)}" onclick="openArtifact('agy_artifact',this.dataset.name,this.dataset.conv)">${esc(a)}</button>`).join('') : '<span style="color:var(--muted)">(无 .md 产物)</span>'}</div></div>`).join('') + `</div>`;
+  uxEl('harnessDetails').hidden=!h;
+  setHtmlIfChanged(uxEl('toolInfoBox'),h);
 }

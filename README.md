@@ -145,7 +145,9 @@ Open `http://<your-host>:8455` in your desktop or mobile browser.
 ## Desktop & Mobile Web Console
 
 - **Three calm themes**: Graphite (dark), Paper (light), and Slate (cool dark), with per-CLI authentic accent colors.
-- **Unified workspace tabs**: `Chat` (reading-first Markdown transcript) · `Terminal` (ANSI-rendered live pane output with auto-fit/wrap/1:1 modes) · `Diff` (Git changes) · `Details` (plans, sub-agents, artifacts, recent prompts) · `Events` · `Queue`.
+- **Session navigation**. Switch between Chat, Terminal and Diff. Use the prompt outline to revisit earlier questions or search the current view. Mobile keeps these views and Workspace in the bottom bar.
+- **Session tools**. The overview shows model, usage, directory and harness-specific plans, sub-agents and artifacts. Filter activity by errors. Remote activity includes up to 60 status changes observed by the Hub during the current connection.
+- **Send queue**. The composer shows outstanding items for the current session. Confirm a retry after a definite failure. Check the terminal first for unknown outcomes. Open Queue for all sessions and delivery history.
 - **Direct send + optional local staging**: Press `Enter` to send straight to the agent (`Shift+Enter` for newline, `↑`/`↓` to recall unsent/sent history with IME safety). Toggle **Stage** if you want to hold and edit messages locally before sending.
 - **Sub-window & session management**: Spawn new `claude` / `codex` / `agy` / `agent` / `bash` sessions with a visual directory picker (`mkdir` included), split panes horizontally/vertically, zoom, rename, or close.
 - **Sidebar Prompt Outline**: Collapsible list of previous user prompts for the active session — click any item to smoothly scroll and flash-highlight that exact turn, with automatic scroll-position tracking.
@@ -270,9 +272,9 @@ tmux source-file ~/.tmux.conf
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl/Cmd + K` | Open Command Palette (or insert Markdown link when text is selected in composer) |
-| `Ctrl/Cmd + F` | Inline find inside Terminal view |
+| `Ctrl/Cmd + F` | Find in Chat, Terminal or Diff |
 | `Alt + ↑ / ↓` | Previous / next session |
-| `Alt + 1 ~ 6` | Switch tabs (Chat / Terminal / Diff / Info / Events / Queue) |
+| `Alt + 1 ~ 6` | Chat / Terminal / Diff / Overview / Activity / Queue |
 | `Alt + I` | Open Approval Inbox |
 | `?` | Open Keyboard Shortcuts sheet |
 | `/artifact` | Open native Artifacts / Plans browser (`agy` & Claude Code) |

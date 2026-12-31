@@ -202,6 +202,15 @@ def inspect_git_diff(
         return {"ok": False, "error": "invalid file path"}
 
     m_norm = (mode or "work").strip().lower()
+    if m_norm == "summary":
+        # A badge must not compute patches, history or ahead/behind counts.
+        rc, out, _ = _git(repo_root, ["--no-optional-locks", "status", "--porcelain=v1", "-buall"])
+        if rc or not out:
+            return {"ok": False, "error": "无法读取 Git 状态"}
+        lines = out.splitlines()
+        branch = lines[0][3:].split("...", 1)[0]
+        return {"ok": True, "is_git": True, "branch": branch, "changed_count": len(lines) - 1}
+
     if m_norm not in ("work", "last", "commit", "history"):
         m_norm = "work"
 
@@ -309,6 +318,7 @@ def inspect_git_diff(
         "behind": behind,
         "has_upstream": has_upstream,
         "mode": m_norm,
+        "changed_count": len(status_out.splitlines()),
         "counts": counts,
         "recent_commits": recent_commits,
         "last_commit": last_commit,

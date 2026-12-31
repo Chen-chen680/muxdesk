@@ -170,8 +170,13 @@ class QueueService:
             self.last_remote = item["id"]
             self.workers[key] = self.pool.submit(self.deliver, item, True)
 
-    def deliver(self, candidate, auto=False):
-        if not candidate or candidate["status"] != "pending":
+    def deliver(self, candidate, auto=False, retry_failed_at=None):
+        retry = retry_failed_at is not None
+        if retry and (auto or not isinstance(retry_failed_at, (int, float)) or not retry_failed_at):
+            return {"ok": False, "error": "无效的重试记录"}
+        if not candidate or candidate["status"] != ("failed" if retry else "pending"):
+            return {"ok": False, "error": "消息不存在或已被处理"}
+        if retry and candidate["sent_at"] != retry_failed_at:
             return {"ok": False, "error": "消息不存在或已被处理"}
         node, pid, qid = candidate["node"], candidate["target"], candidate["id"]
         lock = self.commands.locks[(node, pid)]
@@ -195,7 +200,7 @@ class QueueService:
                 error = self.commands.check(pane)
                 if error or (auto and pane["status"] not in ("idle", "done")):
                     return {"ok": False, "error": error or "目标忙碌"}
-            item = self.store.claim_queue(qid)
+            item = self.store.claim_queue(qid, retry_failed_at) if retry else self.store.claim_queue(qid)
             if not item:
                 return {"ok": False, "error": "消息已被领取或取消"}
             if terminal:

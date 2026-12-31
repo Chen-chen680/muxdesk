@@ -559,7 +559,7 @@ class TestAnsiSkillsHub(unittest.TestCase):
             # 2) codex transcript: <user_shell_command> becomes a tool note, not a user bubble.
             codex_fp = os.path.join(td, "codex_t.jsonl")
             codex_rows = [
-                {"type": "turn_context", "timestamp": "2026-12-22T01:59:59Z", "payload": {"model": "gpt-6.3-astra", "effort": "high"}},
+                {"type": "turn_context", "timestamp": "2026-12-22T01:59:59Z", "payload": {"model": "gpt-6.3-astra", "effort": "high", "approval_policy": "on-request"}},
                 {"type": "event_msg", "timestamp": "2026-12-22T02:00:00Z", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 2000, "output_tokens": 400, "cached_input_tokens": 1500}}}},
                 {"type": "response_item", "timestamp": "2026-12-22T02:00:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}},
                 {"type": "response_item", "timestamp": "2026-12-22T02:00:02Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<user_shell_command>\n<command>\npwd\n</command>\n<result>\n/tmp\n</result>\n</user_shell_command>"}]}},
@@ -570,6 +570,10 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 for r in codex_rows:
                     f.write(json.dumps(r, ensure_ascii=False) + "\n")
             with mock.patch("ai_panel.transcript._find_codex_rollout", return_value=codex_fp):
+                from ai_panel import cli_control
+                with mock.patch.object(cli_control, "_find_latest_codex_rate_limits", return_value={}):
+                    status = cli_control.get_cli_status("codex", cwd=td)
+                self.assertEqual(status["approval_policy"], "on-request")
                 cres = transcript._parse_codex_transcript(td, limit=20)
             self.assertTrue(cres["ok"] and cres["available"])
             self.assertEqual(len(cres["messages"]), 2)
@@ -4192,7 +4196,13 @@ class TestAnsiSkillsHub(unittest.TestCase):
                 f.write("build artifact\n")
 
             # 1) Work mode grouping, counts, artifacts, recent commits
+            summary = git_view.inspect_git_diff(repo, mode="summary")
+            self.assertEqual(summary["changed_count"], 5)
+            self.assertNotIn("diff", summary)
+            self.assertNotIn("files", summary)
             w = git_view.inspect_git_diff(repo, mode="work")
+            self.assertEqual(summary["branch"], w["branch"])
+            self.assertEqual(summary["changed_count"], w["changed_count"])
             self.assertTrue(w["ok"])
             self.assertTrue(w["is_git"])
             self.assertEqual(w["counts"]["staged"], 1)

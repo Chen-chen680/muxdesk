@@ -237,7 +237,7 @@
         </div>
         <div class="ws-right">
           <span id="uxModelDock"></span>
-          <button type="button" class="ux-phone btn" data-mob-tab="more" onclick="mobNavGo('more')" aria-label="会话菜单">•••</button>
+          <button type="button" class="ux-phone btn nav-tools" data-mob-tab="more" onclick="mobNavGo('more')" aria-label="会话工具">工具</button>
           <button type="button" class="btn btn-sm" id="uxFocusBtn" onclick="uxFocus()">专注</button>
           <div class="ws-btw-pill" id="wsBtwPill" style="display:none" title="检测到终端已开启旁路侧栏">
             <button type="button" class="ws-btw-main" onclick="withBtw(() => openBtwDrawerForPane())" id="wsBtwPillOpen">
@@ -276,14 +276,22 @@
       <!-- Merged tabs + sub-window bar -->
       <div class="tabs">
         <div class="tab-group">
-          <div class="tab active" data-tab="transcript" onclick="switchTab('transcript')">对话</div>
-          <div class="tab" id="termToggleBtn" data-tab="tail" onclick="switchTab('tail')">终端</div>
-          <div class="tab" data-tab="git_diff" onclick="switchTab('git_diff')">改动</div>
-          <div class="tab" data-tab="tool_info" onclick="switchTab('tool_info')">详情</div>
-          <div class="tab" data-tab="events" onclick="switchTab('events')">日志</div>
-          <div class="tab" data-tab="queue" onclick="switchTab('queue')">队列 <span id="qCount" style="color:var(--muted)">0</span></div>
+          <button type="button" class="tab active" data-tab="transcript" onclick="switchTab('transcript')">对话</button>
+          <button type="button" class="tab" id="termToggleBtn" data-tab="tail" onclick="switchTab('tail')">终端</button>
+          <button type="button" class="tab" data-tab="git_diff" onclick="switchTab('git_diff')">改动<span class="change-count" hidden></span></button>
         </div>
-        <div class="row" style="gap:6px">
+        <div id="sessionActions" class="row">
+          <button type="button" class="btn btn-ghost" id="navPrompts" onclick="togglePromptsPanel()" aria-label="提问目录" aria-controls="rpPromptsBody" title="定位历史提问">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1"/></svg><span>提问目录</span>
+          </button>
+          <button type="button" class="btn btn-ghost" id="termFindBtn" onclick="toggleTermSearch()" aria-label="查找" aria-controls="termSearchBar" title="在当前视图查找 (Ctrl/Cmd+F)">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg><span>查找</span>
+          </button>
+          <button type="button" class="btn btn-ghost nav-tools" id="navTools" onclick="toggleSessionTools()" aria-controls="sessionTools">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M3 6h8m6 0h4M3 18h4m6 0h8"/><circle cx="14" cy="6" r="3"/><circle cx="10" cy="18" r="3"/></svg>会话工具
+          </button>
+        </div>
+        <div class="row session-extra">
           <div class="subwin-tabs" id="subwinTabs"></div>
           <div id="termControls" class="row" style="display:none;gap:5px;padding:4px 0">
             <span id="dimBadge" style="font-size:11px;color:var(--muted)"></span>
@@ -292,7 +300,6 @@
               <option value="80">80行</option><option value="160" selected>160行</option>
               <option value="300">300行</option><option value="500">500行</option>
             </select>
-            <button class="btn" id="termFindBtn" style="padding:2px 7px;font-size:11px" onclick="toggleTermSearch()" title="在终端输出中查找 (Ctrl/Cmd+F)">查找</button>
             <button class="btn" style="padding:2px 7px;font-size:11px" onclick="copyPlainTail()">复制</button>
           </div>
           <button class="btn btn-ghost" style="padding:2px 7px;font-size:13px;line-height:1" onclick="refreshActiveTab()" title="刷新当前视图">↻</button>
@@ -322,7 +329,7 @@
       <div class="viewer-wrap">
         <div id="viewNotice" role="status" hidden><span></span><button type="button" class="btn btn-sm" onclick="retryView()">重试</button></div>
         <div class="term-search-bar" id="termSearchBar">
-          <input class="input" id="termSearchInput" placeholder="查找终端文本..." oninput="applyTermSearch(true)">
+          <input class="input" id="termSearchInput" aria-label="查找当前视图" enterkeyhint="search" placeholder="查找终端文本..." oninput="applyTermSearch(true)">
           <span class="term-search-cnt" id="termSearchCnt">0/0</span>
           <button type="button" class="btn btn-sm" onclick="stepTermSearch(-1)" title="上一个 (Shift+Enter)">↑</button>
           <button type="button" class="btn btn-sm" onclick="stepTermSearch(1)" title="下一个 (Enter)">↓</button>
@@ -332,9 +339,6 @@
           <div id="transcriptBox" class="chat-stream"></div>
           <pre class="term" id="tailPre" style="display:none"></pre>
           <div id="gitDiffBox" style="display:none"></div>
-          <div id="toolInfoBox" style="display:none"></div>
-          <div id="eventsBox" style="display:none"></div>
-          <div id="queueBox" style="display:none"></div>
         </div>
         <button class="jump-bottom" id="jumpBottomBtn" onclick="jumpToBottom()">↓ 回到最新</button>
       </div>
@@ -388,9 +392,10 @@
           <div id="uxUndo" hidden role="status">3 秒后发送 <button type="button" class="btn" onclick="cancelUXSend()">撤销发送</button></div>
           <div class="composer-row">
             <button type="button" class="btn mob-quick-btn" id="mobQuickBtn" aria-label="添加上下文与工具" onclick="openMobQuickSheet()" title="添加上下文与工具">＋</button>
+            <button type="button" class="composer-q-pill" id="composerQueuePill" style="display:none" onclick="switchTab('queue')" aria-live="polite"></button>
             <div class="md-inline-wrap send-md-wrap">
               <div class="md-inline-hl send-md-hl" id="sendMdHl" aria-hidden="true"></div>
-              <textarea id="sendText" aria-label="输入指令" enterkeyhint="enter" placeholder="支持 Markdown 实时着色、粘贴/拖入图片（/、$ 调用命令）" title="Enter 发送，Shift+Enter 换行（自动续写列表），粘贴或拖入截图自动上传，Ctrl/Cmd+B/I/E/K 快捷排版，↑/↓ 召回历史"></textarea>
+              <textarea id="sendText" aria-label="输入指令" enterkeyhint="enter" placeholder="输入指令…" title="Enter 发送，Shift+Enter 换行（自动续写列表），粘贴或拖入截图自动上传，Ctrl/Cmd+B/I/E/K 快捷排版，↑/↓ 召回历史"></textarea>
             </div>
             <div class="composer-preview md-view" id="sendPreview" style="display:none" onclick="setMdPreview(false)" title="点击返回编辑"></div>
             <button class="btn btn-primary" id="sendPromptBtn" onclick="sendPrompt()">发送</button>
@@ -417,7 +422,6 @@
               </div>
             </div>
             <div class="composer-bar-right">
-              <button class="composer-q-pill" id="composerQueuePill" style="display:none" onclick="switchTab('queue')" title="待发送队列">排队 0</button>
               <div class="menu-wrap pop-up pop-right" id="compOptsWrap">
                 <button type="button" class="btn btn-sm btn-ghost" id="compOptsBtn" onclick="togglePopMenu('compOptsPop',event)" title="发送选项（暂存 / 贴底）">选项 ▾</button>
                 <div class="menu-pop compact-pop" id="compOptsPop" role="menu">
@@ -444,7 +448,7 @@
         </button>
         <button type="button" class="mob-nav-btn" data-mob-tab="git_diff" onclick="mobNavGo('git_diff')">
           <svg class="ico" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
-          <span>改动</span>
+          <span>改动<span class="change-count" hidden></span></span>
         </button>
         <button type="button" class="mob-nav-btn" data-mob-tab="panel" onclick="mobNavGo('panel')">
           <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="14" y1="3" x2="14" y2="21"/></svg>
@@ -514,7 +518,7 @@
     <div class="rp-resize" id="rpResize" title="拖拽调整宽度"></div>
     <div class="rp-hdr">
       <div class="rp-tabs">
-        <button type="button" class="rp-tab active" id="rpTabOverview" onclick="switchRightTab('overview')">概览</button>
+        <button type="button" class="rp-tab active" id="rpTabOverview" onclick="switchRightTab('overview')">工具</button>
         <button type="button" class="rp-tab" id="rpTabPrompts" onclick="switchRightTab('prompts')">目录 <span class="rp-tab-cnt" id="promptCount">0</span></button>
         <button type="button" class="rp-tab" id="rpTabMemory" onclick="switchRightTab('memory')">记忆 <span class="rp-tab-cnt" id="memPendingBadge" style="display:none;background:var(--wait);color:#111113;font-weight:700">0</span></button>
         <button type="button" class="rp-tab" data-work="files" onclick="switchRightTab('files')">产物</button>
@@ -527,7 +531,25 @@
       </div>
     </div>
     <div class="rp-file-tabs" id="rpFileTabs" style="display:none" role="tablist" aria-label="已打开文件标签"></div>
-    <div class="rp-body" id="rpOverviewBody"></div>
+    <section id="sessionTools" aria-label="会话工具">
+      <div class="tool-switch">
+        <button type="button" onclick="showSessionTool('overview')" data-session-tool="overview">概览</button>
+        <button type="button" onclick="showSessionTool('events')" data-session-tool="events">运行动态</button>
+        <button type="button" onclick="showSessionTool('queue')" data-session-tool="queue">发送队列</button>
+      </div>
+      <div class="rp-body" id="sessionOverview">
+        <div id="rpOverviewBody"></div>
+        <details id="harnessDetails"><summary>更多工具信息</summary><div id="toolInfoBox"></div></details>
+      </div>
+      <div class="rp-body" id="sessionActivity" hidden>
+        <div class="activity-filter">
+          <label><input type="checkbox" id="onlyProblems" onchange="drawActivity()">只看异常</label>
+          <button class="btn btn-sm" onclick="fetchEvents()">刷新</button>
+        </div>
+        <div id="eventsBox"></div>
+      </div>
+      <div class="rp-body" id="queueBox" hidden></div>
+    </section>
     <div class="rp-body" id="uxWork" style="display:none"></div>
     <div class="rp-prompts" id="rpPromptsBody" style="display:none">
       <div class="rp-prompts-bar">
@@ -836,7 +858,7 @@
     <div class="kb-row"><span>全局命令面板</span><span><kbd>Ctrl/Cmd</kbd>+<kbd>K</kbd></span></div>
     <div class="kb-row"><span>终端输出查找</span><span><kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd></span></div>
     <div class="kb-row"><span>切换上一 / 下一会话</span><span><kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd></span></div>
-    <div class="kb-row"><span>切换视图 Tab（对话~队列）</span><span><kbd>Alt</kbd>+<kbd>1</kbd> ~ <kbd>6</kbd></span></div>
+    <div class="kb-row"><span>对话 / 终端 / 改动 / 概览 / 动态 / 队列</span><span><kbd>Alt</kbd>+<kbd>1</kbd> ~ <kbd>6</kbd></span></div>
     <div class="kb-row"><span>打开收件箱</span><span><kbd>Alt</kbd>+<kbd>I</kbd></span></div>
     <div class="kb-row"><span>打开产物浏览器</span><span><code>/artifact</code></span></div>
     <div class="kb-row"><span>输入框发送 / 换行</span><span><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></span></div>
